@@ -12,6 +12,8 @@ pub mod reader;
 pub mod scheduler;
 pub mod thumb;
 pub mod video;
+#[cfg(windows)]
+pub mod wic;
 
 use cache::{Cache, ThumbState};
 use listing::Listing;
@@ -286,6 +288,40 @@ fn open_file(path: String) -> Result<(), String> {
     open::that_detached(&path).map_err(|e| e.to_string())
 }
 
+/// Can this computer make HEIC thumbnails? "ok", or on Windows "missing_heif" /
+/// "missing_hevc" (which Microsoft extension to install) / "failed"; "unsupported"
+/// on other systems.
+#[tauri::command]
+async fn heic_support() -> &'static str {
+    #[cfg(target_os = "macos")]
+    return "ok";
+    #[cfg(windows)]
+    return match wic::probe().support {
+        wic::HeicSupport::Ok => "ok",
+        wic::HeicSupport::MissingHeif => "missing_heif",
+        wic::HeicSupport::MissingHevc => "missing_hevc",
+        wic::HeicSupport::Failed => "failed",
+    };
+    #[allow(unreachable_code)]
+    "unsupported"
+}
+
+/// Microsoft Store pages of the extensions HEIC needs on Windows.
+fn store_url(product: &str) -> Option<&'static str> {
+    match product {
+        "heif" => Some("ms-windows-store://pdp/?ProductId=9PMMSR1CGPWG"),
+        "hevc" => Some("ms-windows-store://pdp/?ProductId=9NMZLZ57R3T7"),
+        _ => None,
+    }
+}
+
+/// Opens the Store page of one of the extensions (only those two pages).
+#[tauri::command]
+fn open_store(product: String) -> Result<(), String> {
+    let url = store_url(&product).ok_or("unknown product")?;
+    open::that_detached(url).map_err(|e| e.to_string())
+}
+
 #[derive(Serialize)]
 struct CacheInfo {
     bytes: i64,
@@ -344,6 +380,12 @@ pub fn run() {
             });
         })
         .setup(|app| {
+            // Find out once, in the background, whether HEIC can be decoded here, so
+            // the first folder rarely has to wait for it.
+            #[cfg(windows)]
+            std::thread::spawn(|| {
+                wic::probe();
+            });
             let dir = cache_dir(app.handle());
             let cache = Arc::new(Cache::open(&dir)?);
             let handle = app.handle().clone();
@@ -369,6 +411,8 @@ pub fn run() {
             list_subdirs,
             folder_status,
             open_file,
+            heic_support,
+            open_store,
             cache_info,
             clear_cache
         ])
@@ -380,6 +424,14 @@ pub fn run() {
 mod tests {
     use super::*;
     use listing::FileEntry;
+
+    #[test]
+    fn only_the_two_store_pages_can_be_opened() {
+        assert!(store_url("heif").unwrap().ends_with("9PMMSR1CGPWG"));
+        assert!(store_url("hevc").unwrap().ends_with("9NMZLZ57R3T7"));
+        assert_eq!(store_url("https://example.com"), None);
+        assert_eq!(store_url(""), None);
+    }
 
     fn l(files: &[(&str, Option<u64>)]) -> Listing {
         Listing {

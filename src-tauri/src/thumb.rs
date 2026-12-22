@@ -50,8 +50,11 @@ impl std::fmt::Display for Error {
 /// Decided *before* reading anything, so unsupported files cost no network traffic.
 pub fn supported(kind: Kind) -> bool {
     match kind {
-        // HEIC needs the OS's HEVC decoder (ImageIO). Windows (WIC + Microsoft's
-        // extensions) is not implemented yet.
+        // HEIC needs the OS's HEVC decoder: ImageIO on macOS; on Windows WIC with
+        // Microsoft's HEIF + HEVC extensions, checked once (`wic::probe`).
+        #[cfg(windows)]
+        Kind::Heic => crate::wic::heic_supported(),
+        #[cfg(not(windows))]
         Kind::Heic => cfg!(target_os = "macos"),
         // Videos: the duration everywhere; the frame needs the OS decoder (macOS for now).
         Kind::Jpeg | Kind::Other | Kind::Video => true,
@@ -63,6 +66,9 @@ pub fn supported(kind: Kind) -> bool {
 /// the file is open.
 pub fn skip_reason(kind: Kind, size: Option<u64>) -> Option<&'static str> {
     if !supported(kind) {
+        if kind == Kind::Heic && cfg!(windows) {
+            return Some("needs the HEIF and HEVC extensions from Microsoft");
+        }
         return Some("unsupported on this platform");
     }
     // Files without a cheap path would have to be read whole.
@@ -76,7 +82,7 @@ pub fn skip_reason(kind: Kind, size: Option<u64>) -> Option<&'static str> {
 pub fn has_fast_path(kind: Kind) -> bool {
     match kind {
         Kind::Jpeg => true,
-        Kind::Heic => cfg!(target_os = "macos"),
+        Kind::Heic => cfg!(any(target_os = "macos", windows)),
         Kind::Other => false,
         // Never read whole: index + one key frame.
         Kind::Video => true,
@@ -100,8 +106,41 @@ pub fn fast(src: &mut Source, kind: Kind) -> Result<Option<Thumb>, Error> {
                 }
             }
         }
+        // Orientation is taken out of the small file and applied here, so the result
+        // does not depend on whether the installed decoder applies it.
+        #[cfg(windows)]
+        Kind::Heic => {
+            let Some((small, transforms)) = crate::heif::extract_thumbnail_plain(src)? else { return Ok(None) };
+            match crate::wic::decode(&small, MAX_SIZE) {
+                Ok(img) if img.width().max(img.height()) >= MIN_EMBEDDED => {
+                    Ok(Some(finish(apply_transforms(img, &transforms), "heic-thumb-wic")))
+                }
+                Ok(_) => Ok(None),
+                Err(e) => {
+                    log::debug!("HEIC thumbnail item not decodable: {e}");
+                    Ok(None)
+                }
+            }
+        }
         _ => Ok(None),
     }
+}
+
+/// Applies HEIF rotation/mirror steps in order.
+pub fn apply_transforms(mut img: RgbImage, transforms: &[crate::heif::Transform]) -> RgbImage {
+    use crate::heif::Transform;
+    for t in transforms {
+        img = match *t {
+            // irot turns counter-clockwise; imageops::rotate90 is clockwise.
+            Transform::Rotate(1) => imageops::rotate270(&img),
+            Transform::Rotate(2) => imageops::rotate180(&img),
+            Transform::Rotate(3) => imageops::rotate90(&img),
+            Transform::Rotate(_) => img,
+            Transform::Mirror(1) => imageops::flip_horizontal(&img),
+            Transform::Mirror(_) => imageops::flip_vertical(&img),
+        };
+    }
+    img
 }
 
 /// What this build can do for video frames. Stored with each video result; a video
@@ -152,6 +191,16 @@ pub fn full(src: &mut Source, kind: Kind) -> Result<Thumb, Error> {
             Err(e) if kind == Kind::Heic => return Err(Error::Decode(e)),
             Err(e) => log::debug!("ImageIO failed ({e}); trying Rust decoders"),
         }
+    }
+    #[cfg(windows)]
+    if kind == Kind::Heic {
+        let img = crate::wic::decode(&data, MAX_SIZE).map_err(|e| Error::Decode(e.to_string()))?;
+        let img = if crate::wic::probe().applies_transforms {
+            img
+        } else {
+            apply_transforms(img, &crate::heif::primary_transforms(&data))
+        };
+        return Ok(finish(img, "wic"));
     }
     match kind {
         Kind::Jpeg => jpeg_scaled(&data).map(|i| finish(i, "jpeg-scaled")),
@@ -501,5 +550,89 @@ mod tests {
             tx.send(all.len()).unwrap();
         });
         assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), DECODE_SLOTS);
+    }
+
+    // ---------------------------------------------------------- HEIF orientation
+
+    use crate::heif::Transform::{self, Mirror, Rotate};
+
+    /// Which of the probe's four colours a pixel is: r(ed), b(lue), g(reen), y(ellow).
+    fn colour(p: &image::Rgb<u8>) -> char {
+        let [r, g, b] = p.0.map(|c| c as i32);
+        let refs = [('r', [230, 40, 40]), ('b', [40, 60, 230]), ('g', [40, 190, 60]), ('y', [240, 220, 40])];
+        refs.iter().min_by_key(|(_, c)| (r - c[0]).pow(2) + (g - c[1]).pow(2) + (b - c[2]).pow(2)).unwrap().0
+    }
+
+    /// Colours of the four quadrant centres: top-left, top-right, bottom-left, bottom-right.
+    fn quadrants(img: &RgbImage) -> String {
+        let (w, h) = img.dimensions();
+        [(w / 4, h / 4), (3 * w / 4, h / 4), (w / 4, 3 * h / 4), (3 * w / 4, 3 * h / 4)]
+            .iter()
+            .map(|&(x, y)| colour(img.get_pixel(x, y)))
+            .collect()
+    }
+
+    fn quad_image() -> RgbImage {
+        RgbImage::from_fn(64, 32, |x, y| {
+            image::Rgb(match (x < 32, y < 16) {
+                (true, true) => [230, 40, 40],
+                (false, true) => [40, 60, 230],
+                (true, false) => [40, 190, 60],
+                (false, false) => [240, 220, 40],
+            })
+        })
+    }
+
+    const CASES: &[&[Transform]] = &[
+        &[],
+        &[Rotate(1)],
+        &[Rotate(2)],
+        &[Rotate(3)],
+        &[Mirror(0)],
+        &[Mirror(1)],
+        &[Mirror(1), Rotate(1)],
+        &[Mirror(0), Rotate(3)],
+    ];
+
+    #[test]
+    fn transforms_turn_and_flip() {
+        let img = quad_image();
+        assert_eq!(quadrants(&img), "rbgy");
+        let got: Vec<(String, (u32, u32))> = CASES
+            .iter()
+            .map(|t| {
+                let o = apply_transforms(img.clone(), t);
+                (quadrants(&o), o.dimensions())
+            })
+            .collect();
+        let want = [
+            ("rbgy", (64, 32)),
+            ("byrg", (32, 64)), // a quarter counter-clockwise: the right side goes up
+            ("ygbr", (64, 32)),
+            ("gryb", (32, 64)),
+            ("gyrb", (64, 32)), // imir 0: top-bottom
+            ("bryg", (64, 32)), // imir 1: left-right
+            ("rgby", (32, 64)),
+            ("rgby", (32, 64)),
+        ];
+        for (i, ((q, d), w)) in got.iter().zip(want).enumerate() {
+            assert_eq!((q.as_str(), *d), w, "case {:?}", CASES[i]);
+        }
+    }
+
+    /// The reference: what ImageIO (macOS) shows for the same file with irot/imir.
+    /// Windows applies the steps itself with `apply_transforms`; both must agree.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn transforms_match_imageio() {
+        let plain = crate::imageio::decode_thumbnail(crate::heif::tests::PROBE, 256).unwrap();
+        assert_eq!(plain.dimensions(), (64, 32));
+        assert_eq!(quadrants(&plain), "rbgy");
+        for t in CASES {
+            let file = crate::heif::with_transforms(crate::heif::tests::PROBE, t).unwrap();
+            let os = crate::imageio::decode_thumbnail(&file, 256).unwrap();
+            let ours = apply_transforms(plain.clone(), t);
+            assert_eq!((quadrants(&ours), ours.dimensions()), (quadrants(&os), os.dimensions()), "case {t:?}");
+        }
     }
 }

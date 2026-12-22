@@ -67,6 +67,11 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
 .cs.cs-none { border: 1.5px solid #6b6d74; }
 .cs.cs-empty, .cs.cs-unknown { visibility: hidden; }
 #bar .cs { margin-right: 0; }
+#notice { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--line); background: #3a3320; color: #f2e3b3; line-height: 1.5; }
+#notice[hidden] { display: none; }
+#notice-text { flex: 1; min-width: 0; }
+#notice-links { display: flex; gap: 6px; flex-wrap: wrap; }
+#notice button { white-space: nowrap; }
 .tile.dir .lbl .cs { vertical-align: 0; }
 #legend { display: flex; gap: 8px; padding: 4px 10px 6px; color: var(--dim); font-size: 10px; }
 #legend .cs { margin-right: 3px; }
