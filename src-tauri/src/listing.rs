@@ -539,7 +539,9 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         assert_eq!(r.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
         let late = stopped.saturating_duration_since(asked);
-        assert!(late < std::time::Duration::from_millis(100), "stopped {late:?} after the cancel");
+        // One lookup is 20 ms here; a whole batch (~200 files) would be ~4 s. The margin
+        // is wide because shared CI machines can pause a thread for 100 ms or more.
+        assert!(late < std::time::Duration::from_millis(500), "stopped {late:?} after the cancel");
     }
 
     #[test]
