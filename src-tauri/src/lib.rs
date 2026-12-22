@@ -288,22 +288,35 @@ fn open_file(path: String) -> Result<(), String> {
     open::that_detached(&path).map_err(|e| e.to_string())
 }
 
-/// Can this computer make HEIC thumbnails? "ok", or on Windows "missing_heif" /
-/// "missing_hevc" (which Microsoft extension to install) / "failed"; "unsupported"
-/// on other systems.
+#[derive(Serialize)]
+struct HeicSupportOut {
+    /// "ok", or on Windows "missing_heif" / "missing_hevc" (which Microsoft extension
+    /// to install) / "failed" (anything else: `detail` says what); "unsupported" on
+    /// other systems.
+    status: &'static str,
+    detail: String,
+}
+
+/// Can this computer make HEIC thumbnails? Waits for the check (a few seconds at most).
 #[tauri::command]
-async fn heic_support() -> &'static str {
+async fn heic_support() -> HeicSupportOut {
     #[cfg(target_os = "macos")]
-    return "ok";
+    return HeicSupportOut { status: "ok", detail: String::new() };
     #[cfg(windows)]
-    return match wic::probe().support {
-        wic::HeicSupport::Ok => "ok",
-        wic::HeicSupport::MissingHeif => "missing_heif",
-        wic::HeicSupport::MissingHevc => "missing_hevc",
-        wic::HeicSupport::Failed => "failed",
-    };
+    return tauri::async_runtime::spawn_blocking(|| {
+        let (s, detail) = wic::support_for_ui();
+        let status = match s {
+            wic::HeicSupport::Ok => "ok",
+            wic::HeicSupport::MissingHeif => "missing_heif",
+            wic::HeicSupport::MissingHevc => "missing_hevc",
+            wic::HeicSupport::Failed => "failed",
+        };
+        HeicSupportOut { status, detail }
+    })
+    .await
+    .unwrap_or(HeicSupportOut { status: "failed", detail: "check crashed".into() });
     #[allow(unreachable_code)]
-    "unsupported"
+    HeicSupportOut { status: "unsupported", detail: String::new() }
 }
 
 /// Microsoft Store pages of the extensions HEIC needs on Windows.
@@ -383,9 +396,7 @@ pub fn run() {
             // Find out once, in the background, whether HEIC can be decoded here, so
             // the first folder rarely has to wait for it.
             #[cfg(windows)]
-            std::thread::spawn(|| {
-                wic::probe();
-            });
+            wic::start();
             let dir = cache_dir(app.handle());
             let cache = Arc::new(Cache::open(&dir)?);
             let handle = app.handle().clone();

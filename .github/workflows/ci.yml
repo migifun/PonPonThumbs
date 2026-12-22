@@ -45,3 +45,8 @@ jobs:
         working-directory: src-tauri
         run: cargo test
 
+      # What this Windows reports for HEIC (extensions present or not, error codes).
+      - name: WIC / HEIC report (Windows)
+        if: runner.os == 'Windows'
+        working-directory: src-tauri
+        run: cargo test wic -- --nocapture --test-threads=1

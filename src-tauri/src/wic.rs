@@ -1,81 +1,193 @@
 //! Windows Imaging Component (WIC): decodes images with the codecs installed in
-//! Windows. HEIC needs two free/paid Microsoft Store extensions:
-//! "HEIF Image Extensions" (the container) and "HEVC Video Extensions" (the pixels).
+//! Windows. HEIC needs two Microsoft Store extensions: "HEIF Image Extensions"
+//! (the container) and "HEVC Video Extensions" (the pixels).
 //!
-//! Whether they are there is found out once, by decoding a tiny built-in HEIC
-//! (`probe`). Without them HEIC files are not read at all (no network traffic).
+//! Whether they work is found out once, in the background at launch, by decoding a
+//! tiny built-in HEIC (`start` / `result` / `wait`). Without them HEIC files are not
+//! read at all (no network traffic). Listings never wait for this check.
 //! Only decodes bytes already in memory; never touches the photo files.
 
+use crate::heif::Transform;
 use image::RgbImage;
-use std::cell::OnceCell;
+use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+use windows::core::{Interface, HRESULT};
+use windows::Win32::Foundation::{
+    WINCODEC_ERR_BADHEADER, WINCODEC_ERR_BADIMAGE, WINCODEC_ERR_BADMETADATAHEADER, WINCODEC_ERR_BADSTREAMDATA,
+    WINCODEC_ERR_COMPONENTNOTFOUND, WINCODEC_ERR_FRAMEMISSING, WINCODEC_ERR_IMAGESIZEOUTOFRANGE,
+    WINCODEC_ERR_STREAMNOTAVAILABLE, WINCODEC_ERR_STREAMREAD, WINCODEC_ERR_UNEXPECTEDSIZE,
+    WINCODEC_ERR_UNKNOWNIMAGEFORMAT,
+};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat24bppRGB, IWICBitmapSource, IWICImagingFactory,
     WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
     WICDecodeMetadataCacheOnDemand,
 };
-use windows::Win32::Foundation::WINCODEC_ERR_COMPONENTNOTFOUND;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
-use windows::core::Interface;
 
 /// Single-image HEVC HEIC, 64×32: red / blue on top, green / yellow below (made with `sips`).
 const PROBE_HEIC: &[u8] = include_bytes!("../assets/probe.heic");
+/// "No suitable transform was found to encode or decode the content" (Media
+/// Foundation): what Windows reports when the HEVC decoder is not installed.
+const MF_E_TOPO_CODEC_NOT_FOUND: HRESULT = HRESULT(0xC00D5212_u32 as i32);
+/// After this, a check that has not finished counts as "HEIC does not work".
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeicSupport {
     Ok,
-    /// No HEIF decoder: "HEIF Image Extensions" (and probably HEVC too) missing.
+    /// No decoder recognises HEIF: "HEIF Image Extensions" missing.
     MissingHeif,
-    /// The HEIF decoder is there but cannot decode HEVC: "HEVC Video Extensions" missing.
+    /// The HEIF decoder is there but reports the HEVC codec missing.
     MissingHevc,
-    /// WIC itself did not work (should not happen on Windows 10/11).
+    /// Anything else (or the check did not finish in time): see `Probe::detail`.
     Failed,
 }
 
 #[derive(Debug)]
 pub struct Probe {
     pub support: HeicSupport,
-    /// The decoder applies `irot`/`imir` itself (seen on the probe: taller than wide).
-    pub applies_transforms: bool,
+    /// The decoder turns the picture by the file's `irot` itself.
+    pub applies_rotation: bool,
+    /// The decoder flips the picture by the file's `imir` itself.
+    pub applies_mirror: bool,
+    /// What happened, with the error code if any (shown in the log and the notice).
+    pub detail: String,
 }
 
 static PROBE: OnceLock<Probe> = OnceLock::new();
+static STARTED: OnceLock<Instant> = OnceLock::new();
 
-/// The result of the one-time check. The first call runs it (tens of ms); the app
-/// starts it in the background at launch so listings rarely wait for it.
-pub fn probe() -> &'static Probe {
-    PROBE.get_or_init(|| {
-        let t = std::time::Instant::now();
-        let p = run_probe(PROBE_HEIC);
-        log::info!("HEIC support: {:?} ({} ms)", p, t.elapsed().as_millis());
-        p
-    })
+/// Starts the check in the background (once).
+pub fn start() {
+    STARTED.get_or_init(|| {
+        std::thread::spawn(|| {
+            PROBE.get_or_init(|| {
+                let t = Instant::now();
+                let p = run_probe(PROBE_HEIC);
+                log::info!("HEIC support: {p:?} ({} ms)", t.elapsed().as_millis());
+                p
+            });
+        });
+        Instant::now()
+    });
 }
 
-pub fn heic_supported() -> bool {
-    probe().support == HeicSupport::Ok
+/// The result if the check has finished.
+pub fn result() -> Option<&'static Probe> {
+    PROBE.get()
 }
 
-fn run_probe(plain: &[u8]) -> Probe {
-    let Some(file) = crate::heif::with_transforms(plain, &[crate::heif::Transform::Rotate(1)]) else {
-        return Probe { support: HeicSupport::Failed, applies_transforms: false };
-    };
-    match decode(&file, 256) {
-        Ok(img) => Probe { support: HeicSupport::Ok, applies_transforms: img.height() > img.width() },
-        Err(e) => Probe { support: e.support(), applies_transforms: false },
+fn timed_out() -> bool {
+    STARTED.get().is_some_and(|t| t.elapsed() > PROBE_TIMEOUT)
+}
+
+/// Waits for the check, at most until `PROBE_TIMEOUT` after it started.
+/// `None`: it did not finish in time. Only thumbnail jobs for HEIC files call this.
+pub fn wait() -> Option<&'static Probe> {
+    start();
+    loop {
+        if let Some(p) = PROBE.get() {
+            return Some(p);
+        }
+        if timed_out() {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
-#[derive(Debug)]
+/// For decisions that must not wait (listings): while the check runs, HEIC files
+/// count as supported (their jobs wait for it); after it, its result decides.
+pub fn heic_supported() -> bool {
+    match result() {
+        Some(p) => p.support == HeicSupport::Ok,
+        None => {
+            start();
+            !timed_out()
+        }
+    }
+}
+
+/// For the UI notice: the support and a detail line.
+pub fn support_for_ui() -> (HeicSupport, String) {
+    match wait() {
+        Some(p) => (p.support, p.detail.clone()),
+        None => (HeicSupport::Failed, format!("the HEIC check did not finish within {} s", PROBE_TIMEOUT.as_secs())),
+    }
+}
+
+fn run_probe(plain: &[u8]) -> Probe {
+    let failed = |detail: String| Probe { support: HeicSupport::Failed, applies_rotation: false, applies_mirror: false, detail };
+    // Mirrored left-right, then a quarter turn counter-clockwise: each combination of
+    // "the decoder applies it or not" gives a different picture.
+    let steps = [Transform::Mirror(1), Transform::Rotate(1)];
+    let Some(file) = crate::heif::with_transforms(plain, &steps) else {
+        return failed("built-in sample not readable".into());
+    };
+    match decode(&file, 256, u64::MAX) {
+        Ok(img) => {
+            let seen = quadrants(&img);
+            let (rot, mir) = match (seen.as_str(), img.width() < img.height()) {
+                ("rgby", true) => (true, true),
+                ("rbgy", false) => (false, false),
+                ("byrg", true) => (true, false),
+                ("bryg", false) => (false, true),
+                _ => {
+                    log::warn!("HEIC sample decoded as {seen} {:?}; assuming no orientation applied", img.dimensions());
+                    (false, false)
+                }
+            };
+            Probe {
+                support: HeicSupport::Ok,
+                applies_rotation: rot,
+                applies_mirror: mir,
+                detail: format!("decoded the sample as {seen} {}x{}", img.width(), img.height()),
+            }
+        }
+        Err(e) => Probe { support: e.missing(), applies_rotation: false, applies_mirror: false, detail: e.to_string() },
+    }
+}
+
+/// Colours of the four quadrant centres of the sample (TL, TR, BL, BR):
+/// r(ed), b(lue), g(reen), y(ellow).
+fn quadrants(img: &RgbImage) -> String {
+    let (w, h) = img.dimensions();
+    let refs = [('r', [230, 40, 40]), ('b', [40, 60, 230]), ('g', [40, 190, 60]), ('y', [240, 220, 40])];
+    [(w / 4, h / 4), (3 * w / 4, h / 4), (w / 4, 3 * h / 4), (3 * w / 4, 3 * h / 4)]
+        .iter()
+        .map(|&(x, y)| {
+            let p = img.get_pixel(x.min(w - 1), y.min(h - 1)).0.map(|c| c as i32);
+            refs.iter()
+                .min_by_key(|(_, c)| (p[0] - c[0]).pow(2) + (p[1] - c[1]).pow(2) + (p[2] - c[2]).pow(2))
+                .unwrap()
+                .0
+        })
+        .collect()
+}
+
+/// Of `transforms` (from the file), the ones the decoder did not apply itself.
+pub fn left_to_apply(transforms: Vec<Transform>, p: &Probe) -> Vec<Transform> {
+    transforms
+        .into_iter()
+        .filter(|t| match t {
+            Transform::Rotate(_) => !p.applies_rotation,
+            Transform::Mirror(_) => !p.applies_mirror,
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
+    /// Setting up WIC.
     Init,
-    /// No decoder for this format.
-    NoDecoder,
-    /// Creating the decoder failed for another reason.
+    /// Finding / creating a decoder for the data.
     Decoder,
-    /// The decoder exists but could not produce pixels (e.g. codec missing).
+    /// Getting the pixels out.
     Pixels,
+    /// More pixels than allowed (checked before decoding).
+    TooLarge,
 }
 
 #[derive(Debug)]
@@ -85,42 +197,83 @@ pub struct Error {
 }
 
 impl Error {
-    fn support(&self) -> HeicSupport {
+    fn code(&self) -> HRESULT {
+        self.hr.code()
+    }
+
+    /// Which extension the error says is missing; `Failed` when it does not say.
+    fn missing(&self) -> HeicSupport {
+        let c = self.code();
         match self.stage {
-            Stage::Init => HeicSupport::Failed,
-            Stage::NoDecoder => HeicSupport::MissingHeif,
-            Stage::Decoder | Stage::Pixels => HeicSupport::MissingHevc,
+            Stage::Decoder if c == WINCODEC_ERR_COMPONENTNOTFOUND || c == WINCODEC_ERR_UNKNOWNIMAGEFORMAT => {
+                HeicSupport::MissingHeif
+            }
+            Stage::Pixels if c == WINCODEC_ERR_COMPONENTNOTFOUND || c == MF_E_TOPO_CODEC_NOT_FOUND => {
+                HeicSupport::MissingHevc
+            }
+            _ => HeicSupport::Failed,
         }
+    }
+
+    /// The data itself is bad (or too big), as opposed to this computer's decoder
+    /// missing or failing. Only such failures may be remembered for the file.
+    pub fn is_bad_data(&self) -> bool {
+        if self.stage == Stage::TooLarge {
+            return true;
+        }
+        [
+            WINCODEC_ERR_BADHEADER,
+            WINCODEC_ERR_BADIMAGE,
+            WINCODEC_ERR_BADMETADATAHEADER,
+            WINCODEC_ERR_BADSTREAMDATA,
+            WINCODEC_ERR_FRAMEMISSING,
+            WINCODEC_ERR_IMAGESIZEOUTOFRANGE,
+            WINCODEC_ERR_STREAMNOTAVAILABLE,
+            WINCODEC_ERR_STREAMREAD,
+            WINCODEC_ERR_UNEXPECTEDSIZE,
+        ]
+        .contains(&self.code())
     }
 }
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "WIC {:?}: {}", self.stage, self.hr)
+        write!(f, "WIC {:?}: 0x{:08X} {}", self.stage, self.code().0 as u32, self.hr.message())
     }
 }
 
 thread_local! {
-    /// COM is set up once per thread (multithreaded apartment). If the thread already
-    /// has another apartment (e.g. the UI thread), WIC works in that one too.
-    static FACTORY: OnceCell<Option<IWICImagingFactory>> = const { OnceCell::new() };
+    static COM_READY: Cell<bool> = const { Cell::new(false) };
+    static FACTORY: RefCell<Option<IWICImagingFactory>> = const { RefCell::new(None) };
 }
 
+/// This thread's WIC factory. A failure is returned with its own error code and is
+/// not remembered: the next call tries again.
 fn factory() -> Result<IWICImagingFactory, Error> {
+    COM_READY.with(|ready| {
+        if !ready.get() {
+            // Multithreaded apartment. S_FALSE (already) or RPC_E_CHANGED_MODE (the
+            // thread has another apartment, e.g. the UI thread) are fine for WIC.
+            let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            ready.set(true);
+        }
+    });
     FACTORY.with(|f| {
-        f.get_or_init(|| unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()
-        })
-        .clone()
-        .ok_or_else(|| Error { stage: Stage::Init, hr: windows::core::Error::from_win32() })
+        if let Some(x) = f.borrow().as_ref() {
+            return Ok(x.clone());
+        }
+        let x: IWICImagingFactory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+            .map_err(|hr| Error { stage: Stage::Init, hr })?;
+        *f.borrow_mut() = Some(x.clone());
+        Ok(x)
     })
 }
 
 /// Decodes the first frame of an image file in memory, scaled down (never up) so the
-/// longest side is at most `max`. Pixels are returned as stored: no rotation applied
-/// by us (the decoder may apply the file's own, see `Probe::applies_transforms`).
-pub fn decode(data: &[u8], max: u32) -> Result<RgbImage, Error> {
+/// longest side is at most `max`. Images with more than `max_pixels` pixels are
+/// refused before decoding. Pixels are returned as the decoder gives them (it may or
+/// may not apply the file's orientation, see `Probe`).
+pub fn decode(data: &[u8], max: u32, max_pixels: u64) -> Result<RgbImage, Error> {
     let f = factory()?;
     let err = |stage| move |hr| Error { stage, hr };
     unsafe {
@@ -128,15 +281,15 @@ pub fn decode(data: &[u8], max: u32) -> Result<RgbImage, Error> {
         stream.InitializeFromMemory(data).map_err(err(Stage::Init))?;
         let decoder = f
             .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
-            .map_err(|hr| {
-                let stage = if hr.code() == WINCODEC_ERR_COMPONENTNOTFOUND { Stage::NoDecoder } else { Stage::Decoder };
-                Error { stage, hr }
-            })?;
+            .map_err(err(Stage::Decoder))?;
         let frame = decoder.GetFrame(0).map_err(err(Stage::Pixels))?;
         let (mut w, mut h) = (0u32, 0u32);
         frame.GetSize(&mut w, &mut h).map_err(err(Stage::Pixels))?;
         if w == 0 || h == 0 {
-            return Err(Error { stage: Stage::Pixels, hr: windows::core::Error::empty() });
+            return Err(Error { stage: Stage::Pixels, hr: WINCODEC_ERR_BADIMAGE.into() });
+        }
+        if w as u64 * h as u64 > max_pixels {
+            return Err(Error { stage: Stage::TooLarge, hr: WINCODEC_ERR_IMAGESIZEOUTOFRANGE.into() });
         }
         let (nw, nh) = fit(w, h, max);
         let source: IWICBitmapSource = if (nw, nh) == (w, h) {
@@ -147,19 +300,12 @@ pub fn decode(data: &[u8], max: u32) -> Result<RgbImage, Error> {
             scaler.cast().map_err(err(Stage::Pixels))?
         };
         let conv = f.CreateFormatConverter().map_err(err(Stage::Pixels))?;
-        conv.Initialize(
-            &source,
-            &GUID_WICPixelFormat24bppRGB,
-            WICBitmapDitherTypeNone,
-            None,
-            0.0,
-            WICBitmapPaletteTypeCustom,
-        )
-        .map_err(err(Stage::Pixels))?;
+        conv.Initialize(&source, &GUID_WICPixelFormat24bppRGB, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)
+            .map_err(err(Stage::Pixels))?;
         let stride = nw * 3;
         let mut buf = vec![0u8; stride as usize * nh as usize];
         conv.CopyPixels(std::ptr::null(), stride, &mut buf).map_err(err(Stage::Pixels))?;
-        RgbImage::from_raw(nw, nh, buf).ok_or(Error { stage: Stage::Pixels, hr: windows::core::Error::empty() })
+        RgbImage::from_raw(nw, nh, buf).ok_or(Error { stage: Stage::Pixels, hr: WINCODEC_ERR_BADIMAGE.into() })
     }
 }
 
@@ -179,54 +325,90 @@ pub fn fit(w: u32, h: u32, max: u32) -> (u32, u32) {
 mod tests {
     //! These run on the Windows CI runner. It has WIC but (normally) not the Store
     //! extensions, so the HEIC part checks whichever case the machine is in.
+    //! Run with `--nocapture` to see what the machine reported.
     use super::*;
 
     fn png(w: u32, h: u32) -> Vec<u8> {
-        let img = RgbImage::from_fn(w, h, |x, _| if x < w / 2 { image::Rgb([230, 40, 40]) } else { image::Rgb([40, 60, 230]) });
+        let img = RgbImage::from_fn(w, h, |x, y| {
+            image::Rgb(match (x < w / 2, y < h / 2) {
+                (true, true) => [230, 40, 40],
+                (false, true) => [40, 60, 230],
+                (true, false) => [40, 190, 60],
+                (false, false) => [240, 220, 40],
+            })
+        });
         let mut out = std::io::Cursor::new(Vec::new());
         img.write_to(&mut out, image::ImageFormat::Png).unwrap();
         out.into_inner()
-    }
-
-    fn reddish(p: &image::Rgb<u8>) -> bool {
-        p[0] > 150 && p[2] < 120
-    }
-    fn bluish(p: &image::Rgb<u8>) -> bool {
-        p[2] > 150 && p[0] < 120
     }
 
     /// The whole WIC path (stream, decoder, scaler, converter, copy) with a codec
     /// every Windows has.
     #[test]
     fn decodes_and_scales_png() {
-        let img = decode(&png(640, 320), 256).expect("WIC decodes PNG");
+        let img = decode(&png(640, 320), 256, u64::MAX).expect("WIC decodes PNG");
         assert_eq!(img.dimensions(), (256, 128));
-        assert!(reddish(img.get_pixel(10, 64)), "{:?}", img.get_pixel(10, 64));
-        assert!(bluish(img.get_pixel(245, 64)), "{:?}", img.get_pixel(245, 64));
+        assert_eq!(quadrants(&img), "rbgy");
         // Small images are not enlarged.
-        assert_eq!(decode(&png(40, 20), 256).unwrap().dimensions(), (40, 20));
+        assert_eq!(decode(&png(40, 20), 256, u64::MAX).unwrap().dimensions(), (40, 20));
     }
 
     #[test]
-    fn garbage_is_an_error_not_a_crash() {
-        let e = decode(b"not an image at all", 256).unwrap_err();
-        assert!(matches!(e.stage, Stage::NoDecoder | Stage::Decoder), "{e}");
-        assert!(decode(&[], 256).is_err());
-        // A HEIC cut in half.
-        assert!(decode(&PROBE_HEIC[..PROBE_HEIC.len() / 2], 256).is_err());
+    fn too_many_pixels_is_refused_before_decoding() {
+        let e = decode(&png(640, 320), 256, 640 * 320 - 1).unwrap_err();
+        assert_eq!(e.stage, Stage::TooLarge);
+        assert!(e.is_bad_data());
+        assert!(decode(&png(640, 320), 256, 640 * 320).is_ok());
+    }
+
+    #[test]
+    fn broken_data_is_an_error_not_a_crash() {
+        for data in [&b"not an image at all"[..], &[], &PROBE_HEIC[..PROBE_HEIC.len() / 2]] {
+            let e = decode(data, 256, u64::MAX).unwrap_err();
+            eprintln!("{} bytes: {e} (bad data: {})", data.len(), e.is_bad_data());
+        }
+        // A PNG cut short: the decoder exists, so this is the file's fault.
+        let p = png(640, 320);
+        let e = decode(&p[..p.len() / 2], 256, u64::MAX).unwrap_err();
+        eprintln!("cut PNG: {e}");
+        assert!(e.is_bad_data(), "{e}");
+    }
+
+    #[test]
+    fn errors_name_the_missing_extension_only_when_they_say_so() {
+        let e = |stage, hr: HRESULT| Error { stage, hr: hr.into() };
+        assert_eq!(e(Stage::Decoder, WINCODEC_ERR_COMPONENTNOTFOUND).missing(), HeicSupport::MissingHeif);
+        assert_eq!(e(Stage::Pixels, MF_E_TOPO_CODEC_NOT_FOUND).missing(), HeicSupport::MissingHevc);
+        assert_eq!(e(Stage::Pixels, WINCODEC_ERR_COMPONENTNOTFOUND).missing(), HeicSupport::MissingHevc);
+        // Anything else is not blamed on an extension.
+        assert_eq!(e(Stage::Pixels, windows::Win32::Foundation::E_OUTOFMEMORY).missing(), HeicSupport::Failed);
+        assert_eq!(e(Stage::Decoder, windows::Win32::Foundation::E_FAIL).missing(), HeicSupport::Failed);
+        assert_eq!(e(Stage::Init, WINCODEC_ERR_COMPONENTNOTFOUND).missing(), HeicSupport::Failed);
+        // A missing codec is not the file's fault.
+        assert!(!e(Stage::Pixels, MF_E_TOPO_CODEC_NOT_FOUND).is_bad_data());
+        assert!(e(Stage::Pixels, WINCODEC_ERR_BADSTREAMDATA).is_bad_data());
+    }
+
+    #[test]
+    fn orientation_left_to_apply() {
+        use Transform::*;
+        let p = |r, m| Probe { support: HeicSupport::Ok, applies_rotation: r, applies_mirror: m, detail: String::new() };
+        let t = vec![Mirror(1), Rotate(1)];
+        assert_eq!(left_to_apply(t.clone(), &p(false, false)), t);
+        assert_eq!(left_to_apply(t.clone(), &p(true, true)), vec![]);
+        assert_eq!(left_to_apply(t.clone(), &p(true, false)), vec![Mirror(1)]);
+        assert_eq!(left_to_apply(t, &p(false, true)), vec![Rotate(1)]);
     }
 
     #[test]
     fn probe_reports_the_machine() {
-        let p = probe();
+        let p = wait().expect("the check finishes within the time limit");
         eprintln!("HEIC on this machine: {p:?}");
-        assert_ne!(p.support, HeicSupport::Failed, "WIC itself must work");
         assert_eq!(heic_supported(), p.support == HeicSupport::Ok);
         if p.support == HeicSupport::Ok {
-            // With the extensions: the plain probe decodes as 64×32, red top-left, blue top-right.
-            let img = decode(PROBE_HEIC, 256).unwrap();
-            assert_eq!(img.dimensions(), (64, 32));
-            assert!(reddish(img.get_pixel(5, 5)) && bluish(img.get_pixel(58, 5)));
+            // With the extensions: the plain sample decodes as 64×32 in its own layout.
+            let img = decode(PROBE_HEIC, 256, u64::MAX).unwrap();
+            assert_eq!((quadrants(&img).as_str(), img.dimensions()), ("rbgy", (64, 32)));
         }
     }
 

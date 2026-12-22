@@ -95,6 +95,9 @@ enum Outcome {
     Broken,
     /// I/O problem (network hiccup, file gone): shown as failed now, retried next time.
     Unreadable,
+    /// The system's decoder is missing or failed (e.g. Windows without the HEVC
+    /// extension): shown as failed now, not stored, tried again next launch.
+    Unavailable,
 }
 
 struct Finished {
@@ -567,6 +570,10 @@ fn run_job(
                 log::info!("cannot read video index of {}: {e}", item.path);
                 JobResult::Done(Outcome::Broken)
             }
+            Err(thumb::Error::Unavailable(e)) => {
+                log::info!("no decoder for {} now: {e}", item.path);
+                JobResult::Done(Outcome::Unavailable)
+            }
             Err(thumb::Error::Io(e)) => io_err(&e),
         };
     }
@@ -574,6 +581,10 @@ fn run_job(
         Phase::Fast => match thumb::fast(&mut src, item.kind) {
             Ok(Some(t)) => JobResult::Done(Outcome::Thumb(t.jpeg)),
             Ok(None) | Err(thumb::Error::Decode(_)) => JobResult::NeedFull,
+            Err(thumb::Error::Unavailable(e)) => {
+                log::info!("no decoder for {} now: {e}", item.path);
+                JobResult::Done(Outcome::Unavailable)
+            }
             Err(thumb::Error::Io(e)) => io_err(&e),
         },
         Phase::Slow => match thumb::full(&mut src, item.kind) {
@@ -581,6 +592,10 @@ fn run_job(
             Err(thumb::Error::Decode(e)) => {
                 log::info!("cannot make thumbnail for {}: {e}", item.path);
                 JobResult::Done(Outcome::Broken)
+            }
+            Err(thumb::Error::Unavailable(e)) => {
+                log::info!("no decoder for {} now: {e}", item.path);
+                JobResult::Done(Outcome::Unavailable)
             }
             Err(thumb::Error::Io(e)) => io_err(&e),
         },
@@ -605,7 +620,7 @@ fn writer(inner: Arc<Inner>, rx: mpsc::Receiver<Finished>, notify: impl Fn(Updat
                 let jpeg = match &f.outcome {
                     Outcome::Thumb(d) => Some(d.as_slice()),
                     Outcome::Broken => None,
-                    Outcome::Unreadable => return None,
+                    Outcome::Unreadable | Outcome::Unavailable => return None,
                 };
                 // Unknown only if the file could not even be opened (or a decoder panicked
                 // before): stored as 0, which the next listing with real sizes won't match.
@@ -962,6 +977,29 @@ mod tests {
         assert_eq!(job_state(&sched, "/x/a.png"), (JobState::Pending, ThumbState::Missing));
         let (_, _, it2, _) = take(&sched);
         assert_eq!((it2.size, it2.mtime), (Some(200), Some(2)));
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    /// "Cannot decode this file" is remembered; "this computer cannot decode it now"
+    /// (e.g. a Windows codec missing or failing) is not, so it is tried again later
+    /// and does not count as done in the folder mark.
+    #[test]
+    fn decoder_trouble_is_not_remembered() {
+        let (sched, d) = manual("unavailable");
+        let gen = sched.begin("/x");
+        let (tx, rx) = mpsc::channel();
+        for (name, outcome) in [("/x/broken.heic", Outcome::Broken), ("/x/later.heic", Outcome::Unavailable)] {
+            tx.send(Finished { gen, dir: "/x".into(), item: item(name, 10, 1), outcome, seq: 1, dur: None }).unwrap();
+        }
+        drop(tx);
+        let seen = std::sync::Mutex::new(Vec::new());
+        writer(sched.inner.clone(), rx, |u| seen.lock().unwrap().extend(u.items.into_iter().map(|t| (t.path, t.state))));
+        let rows = sched.inner.cache.states_for_dir("/x");
+        assert_eq!(rows.get("/x/broken.heic"), Some(&(10, 1, false)));
+        assert_eq!(rows.get("/x/later.heic"), None);
+        // Both are shown as "no thumbnail" for now.
+        let seen = seen.into_inner().unwrap();
+        assert!(seen.iter().all(|(_, st)| *st == ThumbState::Failed) && seen.len() == 2);
         std::fs::remove_dir_all(d).ok();
     }
 

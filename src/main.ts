@@ -8,7 +8,7 @@ import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { formatDuration } from './format.ts'
 import { CacheStatusStore, type CacheStatus } from './cachestatus.ts'
 import { baseName, isUnder, join, looksLikeMediaFile, parentOf } from './paths.ts'
-import { heicNotice, storeLabel, type HeicSupport } from './heicnotice.ts'
+import { heicNotice, storeFailedText, storeLabel, type HeicSupport } from './heicnotice.ts'
 
 /** size/mtime are null while not known yet (the folder was read by names only) */
 type FileInfo = {
@@ -301,9 +301,12 @@ let heicSupport: Promise<HeicSupport> | null = null
 
 async function maybeShowHeicNotice(list: FileInfo[]) {
   if (heicNoticeDone) return
-  heicSupport ??= invoke<HeicSupport>('heic_support').catch(() => 'unsupported' as const)
-  const n = heicNotice(await heicSupport, list.map((f) => f.name))
-  if (!n || heicNoticeDone) return
+  heicSupport ??= invoke<HeicSupport>('heic_support').catch(() => ({ status: 'unsupported' as const, detail: '' }))
+  const support = await heicSupport
+  // The user may have moved to another folder while the check was running.
+  if (list !== files || heicNoticeDone) return
+  const n = heicNotice(support, list.map((f) => f.name))
+  if (!n) return
   heicNoticeDone = true
   $('notice-text').textContent = n.text
   const links = $('notice-links')
@@ -311,7 +314,9 @@ async function maybeShowHeicNotice(list: FileInfo[]) {
   for (const p of n.stores) {
     const b = document.createElement('button')
     b.textContent = `${storeLabel[p]}を開く`
-    b.addEventListener('click', () => invoke('open_store', { product: p }).catch(() => {}))
+    b.addEventListener('click', () =>
+      invoke('open_store', { product: p }).catch(() => ($('notice-text').textContent = `${n.text} ${storeFailedText}`)),
+    )
     links.append(b)
   }
   $('notice').hidden = false

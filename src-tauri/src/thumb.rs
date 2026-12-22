@@ -30,7 +30,11 @@ pub struct Thumb {
 #[derive(Debug)]
 pub enum Error {
     Io(io::Error),
+    /// The file cannot be made into a thumbnail (broken, too big, ...): remembered.
     Decode(String),
+    /// This computer could not decode it right now (a codec missing or failing):
+    /// not remembered, so it is tried again after the codec is installed or works.
+    Unavailable(String),
 }
 impl From<io::Error> for Error {
     fn from(e: io::Error) -> Self {
@@ -42,6 +46,7 @@ impl std::fmt::Display for Error {
         match self {
             Error::Io(e) => write!(f, "io: {e}"),
             Error::Decode(s) => write!(f, "decode: {s}"),
+            Error::Unavailable(s) => write!(f, "decoder unavailable: {s}"),
         }
     }
 }
@@ -110,21 +115,40 @@ pub fn fast(src: &mut Source, kind: Kind) -> Result<Option<Thumb>, Error> {
         // does not depend on whether the installed decoder applies it.
         #[cfg(windows)]
         Kind::Heic => {
+            heic_decoder()?;
             let Some((small, transforms)) = crate::heif::extract_thumbnail_plain(src)? else { return Ok(None) };
-            match crate::wic::decode(&small, MAX_SIZE) {
+            match crate::wic::decode(&small, MAX_SIZE, u64::MAX) {
                 Ok(img) if img.width().max(img.height()) >= MIN_EMBEDDED => {
                     Ok(Some(finish(apply_transforms(img, &transforms), "heic-thumb-wic")))
                 }
                 Ok(_) => Ok(None),
-                Err(e) => {
+                // A broken thumbnail item: try the whole picture.
+                Err(e) if e.is_bad_data() => {
                     log::debug!("HEIC thumbnail item not decodable: {e}");
                     Ok(None)
                 }
+                // The decoder failed: reading the whole file would not help.
+                Err(e) => Err(Error::Unavailable(e.to_string())),
             }
         }
         _ => Ok(None),
     }
 }
+
+/// Windows: HEIC thumbnails need the check (`wic::wait`) to have found a working
+/// decoder. Otherwise the file is left alone and not remembered as broken.
+#[cfg(windows)]
+fn heic_decoder() -> Result<&'static crate::wic::Probe, Error> {
+    match crate::wic::wait() {
+        Some(p) if p.support == crate::wic::HeicSupport::Ok => Ok(p),
+        Some(p) => Err(Error::Unavailable(format!("HEIC: {:?} ({})", p.support, p.detail))),
+        None => Err(Error::Unavailable("HEIC: the check did not finish in time".into())),
+    }
+}
+
+/// Largest HEIC decoded whole on Windows (the decoder holds the full picture).
+#[cfg(windows)]
+const MAX_HEIC_PIXELS: u64 = 100_000_000;
 
 /// Applies HEIF rotation/mirror steps in order.
 pub fn apply_transforms(mut img: RgbImage, transforms: &[crate::heif::Transform]) -> RgbImage {
@@ -176,6 +200,8 @@ pub fn full(src: &mut Source, kind: Kind) -> Result<Thumb, Error> {
     if kind == Kind::Video {
         return Err(Error::Decode("videos are never read whole".into()));
     }
+    #[cfg(windows)]
+    let heic = if kind == Kind::Heic { Some(heic_decoder()?) } else { None };
     let data = match src.read_all() {
         Ok(d) => d,
         Err(e) if e.kind() == io::ErrorKind::FileTooLarge => return Err(Error::Decode(e.to_string())),
@@ -183,7 +209,7 @@ pub fn full(src: &mut Source, kind: Kind) -> Result<Thumb, Error> {
     };
     // PNG/TIFF/… are decoded at full resolution (up to DECODE_LIMIT each); cap how many
     // run at once so the total stays bounded too.
-    let _permit = (kind == Kind::Other).then(DecodePermit::acquire);
+    let _permit = (kind == Kind::Other || (cfg!(windows) && kind == Kind::Heic)).then(DecodePermit::acquire);
     #[cfg(target_os = "macos")]
     {
         match crate::imageio::decode_thumbnail(&data, MAX_SIZE) {
@@ -193,14 +219,16 @@ pub fn full(src: &mut Source, kind: Kind) -> Result<Thumb, Error> {
         }
     }
     #[cfg(windows)]
-    if kind == Kind::Heic {
-        let img = crate::wic::decode(&data, MAX_SIZE).map_err(|e| Error::Decode(e.to_string()))?;
-        let img = if crate::wic::probe().applies_transforms {
-            img
-        } else {
-            apply_transforms(img, &crate::heif::primary_transforms(&data))
-        };
-        return Ok(finish(img, "wic"));
+    if let Some(p) = heic {
+        let img = crate::wic::decode(&data, MAX_SIZE, MAX_HEIC_PIXELS).map_err(|e| {
+            if e.is_bad_data() {
+                Error::Decode(e.to_string())
+            } else {
+                Error::Unavailable(e.to_string())
+            }
+        })?;
+        let steps = crate::wic::left_to_apply(crate::heif::primary_transforms(&data), p);
+        return Ok(finish(apply_transforms(img, &steps), "wic"));
     }
     match kind {
         Kind::Jpeg => jpeg_scaled(&data).map(|i| finish(i, "jpeg-scaled")),
