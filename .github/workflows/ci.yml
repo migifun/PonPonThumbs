@@ -56,4 +56,4 @@ jobs:
       - name: Media Foundation / video frame report (Windows)
         if: runner.os == 'Windows'
         working-directory: src-tauri
-        run: cargo test -- --nocapture --test-threads=1 mf:: video_clips
+        run: cargo test -- --nocapture --test-threads=1 "mf::" video_clips
