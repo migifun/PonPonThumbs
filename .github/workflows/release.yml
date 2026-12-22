@@ -166,16 +166,23 @@ jobs:
             if [ "$draft" = true ]; then gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$id"; fi
           done
           if [ -z "$keep" ]; then
-            gh release create "$TAG" --draft --verify-tag \
-              --title "PonPonThumbs $TAG" --notes-file .github/release-notes.md
-            keep=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
-              --jq ".[] | select(.tag_name == \"$TAG\" and .draft) | .id" | head -1)
+            # The tag must already exist (the API would otherwise create it).
+            gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .ref
+            # The id comes from the reply: a new draft may not be in the list yet.
+            keep=$(gh api -X POST "repos/$GITHUB_REPOSITORY/releases" \
+              -f tag_name="$TAG" -f name="PonPonThumbs $TAG" -F draft=true \
+              -F body=@.github/release-notes.md --jq .id)
+          fi
+          if ! [[ "$keep" =~ ^[0-9]+$ ]]; then
+            echo "::error::could not get the id of the draft release for $TAG (got '$keep'); run the job again"
+            exit 1
           fi
           echo "draft release id: $keep"
           echo "RELEASE_ID=$keep" >> "$GITHUB_ENV"
 
       - name: Attach files (replacing ones with the same name)
         run: |
+          test -n "$RELEASE_ID" || { echo "::error::no draft release id"; exit 1; }
           api="repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID"
           for f in upload/*; do
             name=$(basename "$f")
