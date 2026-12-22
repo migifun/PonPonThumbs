@@ -16,6 +16,11 @@ use std::io;
 
 const MAX_META: u64 = 4 * 1024 * 1024;
 const MAX_THUMB_ITEM: u64 = 2 * 1024 * 1024;
+/// Extents in one file's `iloc`, all items together. Real files have one per item
+/// (an iPhone photo: ~50 tiles + thumbnail + Exif). With offset/length sizes of 0 an
+/// extent takes no bytes in the box, so without a limit a 1 KB file could make us
+/// allocate hundreds of MB.
+const MAX_EXTENTS: usize = 4096;
 
 pub(crate) fn be16(b: &[u8], o: usize) -> Option<u32> {
     b.get(o..o + 2).map(|s| u16::from_be_bytes([s[0], s[1]]) as u32)
@@ -176,6 +181,7 @@ fn parse_meta(m: &[u8]) -> Option<Meta> {
                 let base_size = (b5 >> 4) as usize;
                 let idx_size = if v == 1 || v == 2 { (b5 & 0xF) as usize } else { 0 };
                 let (n, mut o) = if v < 2 { (be16(b, 6)?, 8) } else { (be32(b, 6)?, 10) };
+                let mut total = 0usize;
                 for _ in 0..n {
                     let id = if v < 2 { be16(b, o)? } else { be32(b, o)? };
                     o += if v < 2 { 2 } else { 4 };
@@ -189,6 +195,10 @@ fn parse_meta(m: &[u8]) -> Option<Meta> {
                     o += base_size;
                     let ec = be16(b, o)?;
                     o += 2;
+                    total += ec as usize;
+                    if total > MAX_EXTENTS {
+                        return None;
+                    }
                     let mut ext = Vec::new();
                     for _ in 0..ec {
                         o += idx_size;
@@ -435,6 +445,28 @@ pub(crate) mod tests {
         let r = extract_thumbnail_heic(&mut src);
         std::fs::remove_file(&p).ok();
         r
+    }
+
+    /// A broken `iloc` claiming 65535 empty extents per item must not allocate much.
+    /// (A 1,252-byte file of these used to take about 220 MB.)
+    #[test]
+    fn huge_extent_counts_are_refused() {
+        let items = 200u16;
+        let mut iloc = vec![0, 0, 0, 0, 0x00, 0x00];
+        iloc.extend_from_slice(&items.to_be_bytes());
+        for id in 0..items {
+            iloc.extend_from_slice(&id.to_be_bytes());
+            iloc.extend_from_slice(&[0, 0, 0xFF, 0xFF]); // data_reference_index, 65535 extents
+        }
+        let mut m = vec![0, 0, 0, 0];
+        put_box(&mut m, b"iloc", &iloc);
+        assert!(parse_meta(&m).is_none());
+        // A normal number of extents is still fine.
+        let mut ok = vec![0, 0, 0, 0, 0x44, 0x00, 0, 1, 0, 1, 0, 0, 0, 1];
+        ok.extend_from_slice(&[0, 0, 0, 10, 0, 0, 0, 5]);
+        let mut m = vec![0, 0, 0, 0];
+        put_box(&mut m, b"iloc", &ok);
+        assert_eq!(parse_meta(&m).unwrap().locs.len(), 1);
     }
 
     #[test]
