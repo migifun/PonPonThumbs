@@ -106,8 +106,8 @@ struct Finished {
     item: Item,
     outcome: Outcome,
     seq: u64,
-    /// Videos: duration in ms.
-    dur: Option<u64>,
+    /// Videos: duration and frame version.
+    video: Option<thumb::VideoMeta>,
 }
 
 /// A finished thumbnail, as sent to the UI.
@@ -199,6 +199,14 @@ impl Scheduler {
 
     /// Starts a new folder session (cancelling the previous one). Returns its generation.
     /// Until `set_network` is called the session is treated as a network folder (cautious).
+    /// Lets idle workers look for jobs again, e.g. jobs that were not ready
+    /// (`thumb::ready`) and may be now.
+    pub fn wake(&self) {
+        // Taking the lock orders this after any worker that is about to wait.
+        drop(self.inner.state.lock().unwrap());
+        self.inner.cv.notify_all();
+    }
+
     pub fn begin(&self, dir: &str) -> u64 {
         let mut s = self.inner.state.lock().unwrap();
         s.cancel.store(true, Ordering::Relaxed);
@@ -419,8 +427,8 @@ fn worker(inner: Arc<Inner>) {
                 recharge(&inner, &charged, size);
             }
         };
-        let dur = std::cell::Cell::new(None);
-        let result = guarded(|| run_job(&item, phase, cancel.clone(), &on_open, &dur));
+        let video = std::cell::Cell::new(None);
+        let result = guarded(|| run_job(&item, phase, cancel.clone(), &on_open, &video));
         // What the open file handle said: the real size/time, stored with the thumbnail.
         let mut item = item;
         let charged = charged.get();
@@ -441,7 +449,7 @@ fn worker(inner: Arc<Inner>) {
         let send = finish_job(&inner, gen, token, &item, charged, phase, result);
         inner.cv.notify_all();
         if let Some((outcome, seq)) = send {
-            let _ = inner.tx.lock().unwrap().send(Finished { gen, dir, item, outcome, seq, dur: dur.get() });
+            let _ = inner.tx.lock().unwrap().send(Finished { gen, dir, item, outcome, seq, video: video.get() });
         }
     }
 }
@@ -537,13 +545,13 @@ enum JobResult {
 }
 
 /// `on_open` is told the real size and time as soon as the file is open.
-/// Videos report their duration through `dur`.
+/// Videos report their duration and frame version through `video`.
 fn run_job(
     item: &Item,
     phase: Phase,
     cancel: Arc<AtomicBool>,
     on_open: &dyn Fn(u64, i64),
-    dur: &std::cell::Cell<Option<u64>>,
+    video: &std::cell::Cell<Option<thumb::VideoMeta>>,
 ) -> JobResult {
     use std::io::ErrorKind;
     let mut src = match Source::open(Path::new(&item.path), cancel.clone()) {
@@ -569,8 +577,8 @@ fn run_job(
     if item.kind == Kind::Video {
         // Index + one key frame; never a whole-file read. No frame = shown as a video tile.
         return match thumb::video(&mut src) {
-            Ok((t, ms)) => {
-                dur.set(ms);
+            Ok((t, meta)) => {
+                video.set(Some(meta));
                 JobResult::Done(t.map_or(Outcome::Broken, |t| Outcome::Thumb(t.jpeg)))
             }
             Err(thumb::Error::Decode(e)) => {
@@ -647,7 +655,8 @@ fn writer(inner: Arc<Inner>, rx: mpsc::Receiver<Finished>, notify: impl Fn(Updat
                     size: f.item.size.unwrap_or(0),
                     mtime: f.item.mtime.unwrap_or(0),
                     jpeg,
-                    dur: f.dur,
+                    dur: f.video.and_then(|v| v.dur),
+                    fver: f.video.map(|v| v.fver),
                 })
             })
             .collect();
@@ -666,7 +675,7 @@ fn writer(inner: Arc<Inner>, rx: mpsc::Receiver<Finished>, notify: impl Fn(Updat
                 seq: f.seq,
                 size: f.item.size,
                 mtime: f.item.mtime,
-                dur: f.dur,
+                dur: f.video.and_then(|v| v.dur),
                 path: f.item.path,
             })
             .collect();
@@ -1006,7 +1015,7 @@ mod tests {
         let gen = sched.begin("/x");
         let (tx, rx) = mpsc::channel();
         for (name, outcome) in [("/x/broken.heic", Outcome::Broken), ("/x/later.heic", Outcome::Unavailable)] {
-            tx.send(Finished { gen, dir: "/x".into(), item: item(name, 10, 1), outcome, seq: 1, dur: None }).unwrap();
+            tx.send(Finished { gen, dir: "/x".into(), item: item(name, 10, 1), outcome, seq: 1, video: None }).unwrap();
         }
         drop(tx);
         let seen = std::sync::Mutex::new(Vec::new());

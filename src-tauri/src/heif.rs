@@ -372,6 +372,10 @@ pub fn split_transforms(props: Vec<Vec<u8>>) -> (Vec<Vec<u8>>, Vec<Transform>) {
 /// Parses the top-level `meta` of a whole HEIF file held in memory.
 fn meta_in_memory(file: &[u8]) -> Option<Meta> {
     let (_, s, e) = boxes(file).into_iter().find(|(t, _, _)| t == b"meta")?;
+    // Same limit as when the meta is read from the file.
+    if (e - s) as u64 > MAX_META {
+        return None;
+    }
     parse_meta(&file[s..e])
 }
 
@@ -382,7 +386,7 @@ pub fn primary_transforms(file: &[u8]) -> Vec<Transform> {
 }
 
 /// The property box for one transform.
-fn transform_box(t: Transform) -> Vec<u8> {
+pub(crate) fn transform_box(t: Transform) -> Vec<u8> {
     let mut b = Vec::new();
     match t {
         Transform::Rotate(q) => put_box(&mut b, b"irot", &[q & 3]),
@@ -609,6 +613,18 @@ pub(crate) mod tests {
             let _ = with_transforms(&PROBE[..cut], &[Rotate(1)]);
             let _ = primary_transforms(&PROBE[..cut]);
         }
+        // A meta box over `MAX_META` is not parsed, as when reading from the file.
+        let padded = |pad: usize| {
+            let (_, ms, me) = boxes(&turned).into_iter().find(|(t, _, _)| t == b"meta").unwrap();
+            let mut body = turned[ms..me].to_vec();
+            put_box(&mut body, b"free", &vec![0u8; pad]);
+            let mut f = turned[..ms - 8].to_vec();
+            put_box(&mut f, b"meta", &body);
+            f.extend_from_slice(&turned[me..]);
+            f
+        };
+        assert_eq!(primary_transforms(&padded(1024)), vec![Rotate(1)]);
+        assert!(primary_transforms(&padded(MAX_META as usize)).is_empty());
     }
 
     #[test]

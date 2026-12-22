@@ -14,6 +14,8 @@ pub mod thumb;
 pub mod video;
 #[cfg(windows)]
 pub mod wic;
+#[cfg(windows)]
+pub mod mf;
 
 use cache::{Cache, ThumbState};
 use listing::Listing;
@@ -413,6 +415,12 @@ pub fn run() {
                     elapsed_ms: u.elapsed_ms,
                 };
                 let _ = handle.emit("thumbs", out);
+            });
+            // HEIC jobs wait for the check: start them as soon as it is done.
+            #[cfg(windows)]
+            wic::on_settled({
+                let sched = sched.clone();
+                move || sched.wake()
             });
             app.manage(AppState { cache, sched });
             Ok(())
