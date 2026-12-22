@@ -364,6 +364,10 @@ fn pick(s: &State) -> Option<usize> {
         if photos_left && j.item.kind == Kind::Video {
             continue;
         }
+        // Windows HEIC while the decoder check runs: leave the worker to others.
+        if !thumb::ready(j.item.kind) {
+            continue;
+        }
         // Keep the memory held by whole-file reads bounded.
         if j.phase == Phase::Slow && s.slow_bytes > 0 && s.slow_bytes + charge(&j.item) > SLOW_BYTES_BUDGET {
             continue;
@@ -550,7 +554,10 @@ fn run_job(
     on_open(src.size, src.mtime);
     if let Some(why) = thumb::skip_reason(item.kind, Some(src.size)) {
         log::info!("not making a thumbnail for {}: {why}", item.path);
-        return JobResult::Done(Outcome::Broken);
+        // "Too large" is the file's own; "this computer cannot decode the kind"
+        // (e.g. the HEIC check ended without a decoder after this job was queued)
+        // must not be remembered for the file.
+        return JobResult::Done(skip_outcome(thumb::supported(item.kind)));
     }
     let io_err = |e: &std::io::Error| {
         if e.kind() == ErrorKind::Interrupted || cancel.load(Ordering::Relaxed) {
@@ -599,6 +606,16 @@ fn run_job(
             }
             Err(thumb::Error::Io(e)) => io_err(&e),
         },
+    }
+}
+
+/// What a skipped file ends as: `Broken` (remembered) only if this computer could
+/// decode its kind, i.e. the file itself is the reason.
+fn skip_outcome(kind_supported: bool) -> Outcome {
+    if kind_supported {
+        Outcome::Broken
+    } else {
+        Outcome::Unavailable
     }
 }
 
@@ -1000,6 +1017,32 @@ mod tests {
         // Both are shown as "no thumbnail" for now.
         let seen = seen.into_inner().unwrap();
         assert!(seen.iter().all(|(_, st)| *st == ThumbState::Failed) && seen.len() == 2);
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn skipped_for_lack_of_a_decoder_is_not_broken() {
+        assert!(matches!(skip_outcome(true), Outcome::Broken));
+        assert!(matches!(skip_outcome(false), Outcome::Unavailable));
+    }
+
+    /// Windows: a HEIC job queued while the check ran, run after it found no working
+    /// decoder (the CI runner's case), ends as Unavailable and is not stored.
+    #[cfg(windows)]
+    #[test]
+    fn heic_after_a_failed_check_is_not_remembered() {
+        crate::wic::wait();
+        if thumb::supported(Kind::Heic) {
+            eprintln!("this Windows decodes HEIC; nothing to check");
+            return;
+        }
+        let d = tmp("heic-unavail");
+        let path = d.join("a.heic");
+        std::fs::write(&path, crate::heif::tests::PROBE).unwrap();
+        let it = item(path.to_str().unwrap(), crate::heif::tests::PROBE.len() as u64, 1);
+        assert!(thumb::ready(Kind::Heic));
+        let r = run_job(&it, Phase::Fast, Arc::new(AtomicBool::new(false)), &|_, _| {}, &std::cell::Cell::new(None));
+        assert!(matches!(r, JobResult::Done(Outcome::Unavailable)));
         std::fs::remove_dir_all(d).ok();
     }
 

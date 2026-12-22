@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use windows::core::{Interface, HRESULT};
 use windows::Win32::Foundation::{
     WINCODEC_ERR_BADHEADER, WINCODEC_ERR_BADIMAGE, WINCODEC_ERR_BADMETADATAHEADER, WINCODEC_ERR_BADSTREAMDATA,
-    WINCODEC_ERR_COMPONENTNOTFOUND, WINCODEC_ERR_FRAMEMISSING, WINCODEC_ERR_IMAGESIZEOUTOFRANGE,
+    WINCODEC_ERR_COMPONENTINITIALIZEFAILURE, WINCODEC_ERR_COMPONENTNOTFOUND, WINCODEC_ERR_FRAMEMISSING, WINCODEC_ERR_IMAGESIZEOUTOFRANGE,
     WINCODEC_ERR_STREAMNOTAVAILABLE, WINCODEC_ERR_STREAMREAD, WINCODEC_ERR_UNEXPECTEDSIZE,
     WINCODEC_ERR_UNKNOWNIMAGEFORMAT,
 };
@@ -41,6 +41,12 @@ pub enum HeicSupport {
     MissingHeif,
     /// The HEIF decoder is there but reports the HEVC codec missing.
     MissingHevc,
+    /// Creating the decoder failed to initialise (0x88982F8B): most likely the HEIF
+    /// extension (or HEVC under it) is missing, but the code does not say which.
+    MaybeMissing,
+    /// The decoder was created but getting the pixels failed to initialise
+    /// (0x88982F8B): perhaps the HEVC extension is missing.
+    MaybeHevc,
     /// Anything else (or the check did not finish in time): see `Probe::detail`.
     Failed,
 }
@@ -52,8 +58,10 @@ pub struct Probe {
     pub applies_rotation: bool,
     /// The decoder flips the picture by the file's `imir` itself.
     pub applies_mirror: bool,
-    /// What happened, with the error code if any (shown in the log and the notice).
+    /// What happened, with the error code if any (shown in the log).
     pub detail: String,
+    /// The error code of the failed check, if any (shown in the notice).
+    pub code: Option<u32>,
 }
 
 static PROBE: OnceLock<Probe> = OnceLock::new();
@@ -110,16 +118,22 @@ pub fn heic_supported() -> bool {
     }
 }
 
-/// For the UI notice: the support and a detail line.
-pub fn support_for_ui() -> (HeicSupport, String) {
+/// The check has finished or given up: HEIC jobs no longer need to wait.
+pub fn settled() -> bool {
+    PROBE.get().is_some() || timed_out()
+}
+
+/// For the UI notice: the support, a detail line and the error code.
+pub fn support_for_ui() -> (HeicSupport, String, Option<u32>) {
     match wait() {
-        Some(p) => (p.support, p.detail.clone()),
-        None => (HeicSupport::Failed, format!("the HEIC check did not finish within {} s", PROBE_TIMEOUT.as_secs())),
+        Some(p) => (p.support, p.detail.clone(), p.code),
+        None => (HeicSupport::Failed, format!("the HEIC check did not finish within {} s", PROBE_TIMEOUT.as_secs()), None),
     }
 }
 
 fn run_probe(plain: &[u8]) -> Probe {
-    let failed = |detail: String| Probe { support: HeicSupport::Failed, applies_rotation: false, applies_mirror: false, detail };
+    let failed =
+        |detail: String| Probe { support: HeicSupport::Failed, applies_rotation: false, applies_mirror: false, detail, code: None };
     // Mirrored left-right, then a quarter turn counter-clockwise: each combination of
     // "the decoder applies it or not" gives a different picture.
     let steps = [Transform::Mirror(1), Transform::Rotate(1)];
@@ -144,9 +158,16 @@ fn run_probe(plain: &[u8]) -> Probe {
                 applies_rotation: rot,
                 applies_mirror: mir,
                 detail: format!("decoded the sample as {seen} {}x{}", img.width(), img.height()),
+                code: None,
             }
         }
-        Err(e) => Probe { support: e.missing(), applies_rotation: false, applies_mirror: false, detail: e.to_string() },
+        Err(e) => Probe {
+            support: e.missing(),
+            applies_rotation: false,
+            applies_mirror: false,
+            detail: e.to_string(),
+            code: Some(e.code().0 as u32),
+        },
     }
 }
 
@@ -163,17 +184,6 @@ fn quadrants(img: &RgbImage) -> String {
                 .min_by_key(|(_, c)| (p[0] - c[0]).pow(2) + (p[1] - c[1]).pow(2) + (p[2] - c[2]).pow(2))
                 .unwrap()
                 .0
-        })
-        .collect()
-}
-
-/// Of `transforms` (from the file), the ones the decoder did not apply itself.
-pub fn left_to_apply(transforms: Vec<Transform>, p: &Probe) -> Vec<Transform> {
-    transforms
-        .into_iter()
-        .filter(|t| match t {
-            Transform::Rotate(_) => !p.applies_rotation,
-            Transform::Mirror(_) => !p.applies_mirror,
         })
         .collect()
 }
@@ -201,9 +211,17 @@ impl Error {
         self.hr.code()
     }
 
-    /// Which extension the error says is missing; `Failed` when it does not say.
+    /// Which extension the error says is (or may be) missing; `Failed` when it does
+    /// not say. Only used for the built-in sample, never for a photo's own failure.
     fn missing(&self) -> HeicSupport {
         let c = self.code();
+        if c == WINCODEC_ERR_COMPONENTINITIALIZEFAILURE {
+            return match self.stage {
+                Stage::Decoder => HeicSupport::MaybeMissing,
+                Stage::Pixels => HeicSupport::MaybeHevc,
+                _ => HeicSupport::Failed,
+            };
+        }
         match self.stage {
             Stage::Decoder if c == WINCODEC_ERR_COMPONENTNOTFOUND || c == WINCODEC_ERR_UNKNOWNIMAGEFORMAT => {
                 HeicSupport::MissingHeif
@@ -385,20 +403,13 @@ mod tests {
         assert_eq!(e(Stage::Pixels, windows::Win32::Foundation::E_OUTOFMEMORY).missing(), HeicSupport::Failed);
         assert_eq!(e(Stage::Decoder, windows::Win32::Foundation::E_FAIL).missing(), HeicSupport::Failed);
         assert_eq!(e(Stage::Init, WINCODEC_ERR_COMPONENTNOTFOUND).missing(), HeicSupport::Failed);
+        // "Initialisation failed" (what the Windows CI runner gives): a guess, by stage.
+        assert_eq!(e(Stage::Decoder, WINCODEC_ERR_COMPONENTINITIALIZEFAILURE).missing(), HeicSupport::MaybeMissing);
+        assert_eq!(e(Stage::Pixels, WINCODEC_ERR_COMPONENTINITIALIZEFAILURE).missing(), HeicSupport::MaybeHevc);
+        assert!(!e(Stage::Decoder, WINCODEC_ERR_COMPONENTINITIALIZEFAILURE).is_bad_data());
         // A missing codec is not the file's fault.
         assert!(!e(Stage::Pixels, MF_E_TOPO_CODEC_NOT_FOUND).is_bad_data());
         assert!(e(Stage::Pixels, WINCODEC_ERR_BADSTREAMDATA).is_bad_data());
-    }
-
-    #[test]
-    fn orientation_left_to_apply() {
-        use Transform::*;
-        let p = |r, m| Probe { support: HeicSupport::Ok, applies_rotation: r, applies_mirror: m, detail: String::new() };
-        let t = vec![Mirror(1), Rotate(1)];
-        assert_eq!(left_to_apply(t.clone(), &p(false, false)), t);
-        assert_eq!(left_to_apply(t.clone(), &p(true, true)), vec![]);
-        assert_eq!(left_to_apply(t.clone(), &p(true, false)), vec![Mirror(1)]);
-        assert_eq!(left_to_apply(t, &p(false, true)), vec![Rotate(1)]);
     }
 
     #[test]

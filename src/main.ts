@@ -301,7 +301,7 @@ let heicSupport: Promise<HeicSupport> | null = null
 
 async function maybeShowHeicNotice(list: FileInfo[]) {
   if (heicNoticeDone) return
-  heicSupport ??= invoke<HeicSupport>('heic_support').catch(() => ({ status: 'unsupported' as const, detail: '' }))
+  heicSupport ??= invoke<HeicSupport>('heic_support').catch(() => ({ status: 'unsupported' as const, detail: '', code: '' }))
   const support = await heicSupport
   // The user may have moved to another folder while the check was running.
   if (list !== files || heicNoticeDone) return

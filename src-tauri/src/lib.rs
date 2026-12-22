@@ -295,28 +295,32 @@ struct HeicSupportOut {
     /// other systems.
     status: &'static str,
     detail: String,
+    /// Error code of the failed check, e.g. "0x88982F8B" (empty if none).
+    code: String,
 }
 
 /// Can this computer make HEIC thumbnails? Waits for the check (a few seconds at most).
 #[tauri::command]
 async fn heic_support() -> HeicSupportOut {
     #[cfg(target_os = "macos")]
-    return HeicSupportOut { status: "ok", detail: String::new() };
+    return HeicSupportOut { status: "ok", detail: String::new(), code: String::new() };
     #[cfg(windows)]
     return tauri::async_runtime::spawn_blocking(|| {
-        let (s, detail) = wic::support_for_ui();
+        let (s, detail, code) = wic::support_for_ui();
         let status = match s {
             wic::HeicSupport::Ok => "ok",
             wic::HeicSupport::MissingHeif => "missing_heif",
             wic::HeicSupport::MissingHevc => "missing_hevc",
+            wic::HeicSupport::MaybeMissing => "maybe_missing",
+            wic::HeicSupport::MaybeHevc => "maybe_hevc",
             wic::HeicSupport::Failed => "failed",
         };
-        HeicSupportOut { status, detail }
+        HeicSupportOut { status, detail, code: code.map(|c| format!("0x{c:08X}")).unwrap_or_default() }
     })
     .await
-    .unwrap_or(HeicSupportOut { status: "failed", detail: "check crashed".into() });
+    .unwrap_or(HeicSupportOut { status: "failed", detail: "check crashed".into(), code: String::new() });
     #[allow(unreachable_code)]
-    HeicSupportOut { status: "unsupported", detail: String::new() }
+    HeicSupportOut { status: "unsupported", detail: String::new(), code: String::new() }
 }
 
 /// Microsoft Store pages of the extensions HEIC needs on Windows.

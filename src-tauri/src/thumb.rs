@@ -117,7 +117,7 @@ pub fn fast(src: &mut Source, kind: Kind) -> Result<Option<Thumb>, Error> {
         Kind::Heic => {
             heic_decoder()?;
             let Some((small, transforms)) = crate::heif::extract_thumbnail_plain(src)? else { return Ok(None) };
-            match crate::wic::decode(&small, MAX_SIZE, u64::MAX) {
+            match crate::wic::decode(&small, MAX_SIZE, MAX_HEIC_PIXELS) {
                 Ok(img) if img.width().max(img.height()) >= MIN_EMBEDDED => {
                     Ok(Some(finish(apply_transforms(img, &transforms), "heic-thumb-wic")))
                 }
@@ -149,6 +149,43 @@ fn heic_decoder() -> Result<&'static crate::wic::Probe, Error> {
 /// Largest HEIC decoded whole on Windows (the decoder holds the full picture).
 #[cfg(windows)]
 const MAX_HEIC_PIXELS: u64 = 100_000_000;
+
+/// Can a job of this kind run now? Windows: HEIC jobs wait (without holding a
+/// worker) until the HEIC check has finished; everything else runs at once.
+pub fn ready(kind: Kind) -> bool {
+    #[cfg(windows)]
+    if kind == Kind::Heic {
+        return crate::wic::settled();
+    }
+    let _ = kind;
+    true
+}
+
+/// What is left to do after a decoder that applied only some of a file's steps
+/// (rotations if `rotated`, mirrors if `mirrored`): undo what it did, then do all
+/// of them. (A mirror before a quarter turn is not the same mirror after it, so
+/// the missing steps alone would be wrong.)
+pub fn remaining_steps(
+    file: &[crate::heif::Transform],
+    rotated: bool,
+    mirrored: bool,
+) -> Vec<crate::heif::Transform> {
+    use crate::heif::Transform::{Mirror, Rotate};
+    if !rotated && !mirrored {
+        return file.to_vec();
+    }
+    let done = file.iter().filter(|t| match t {
+        Rotate(_) => rotated,
+        Mirror(_) => mirrored,
+    });
+    let undo = done.rev().map(|t| match *t {
+        Rotate(q) => Rotate((4 - q % 4) % 4),
+        Mirror(m) => Mirror(m),
+    });
+    let mut steps: Vec<_> = undo.collect();
+    steps.extend_from_slice(file);
+    steps
+}
 
 /// Applies HEIF rotation/mirror steps in order.
 pub fn apply_transforms(mut img: RgbImage, transforms: &[crate::heif::Transform]) -> RgbImage {
@@ -227,7 +264,7 @@ pub fn full(src: &mut Source, kind: Kind) -> Result<Thumb, Error> {
                 Error::Unavailable(e.to_string())
             }
         })?;
-        let steps = crate::wic::left_to_apply(crate::heif::primary_transforms(&data), p);
+        let steps = remaining_steps(&crate::heif::primary_transforms(&data), p.applies_rotation, p.applies_mirror);
         return Ok(finish(apply_transforms(img, &steps), "wic"));
     }
     match kind {
@@ -645,6 +682,45 @@ mod tests {
         ];
         for (i, ((q, d), w)) in got.iter().zip(want).enumerate() {
             assert_eq!((q.as_str(), *d), w, "case {:?}", CASES[i]);
+        }
+    }
+
+    /// A decoder that applied only some steps, fixed up by `remaining_steps`, ends
+    /// where all steps applied would.
+    #[test]
+    fn remaining_steps_finish_the_job() {
+        let img = quad_image();
+        for t in CASES {
+            let want = apply_transforms(img.clone(), t);
+            for (rot, mir) in [(false, false), (true, false), (false, true), (true, true)] {
+                let applied: Vec<_> = t
+                    .iter()
+                    .copied()
+                    .filter(|s| matches!((s, rot, mir), (Rotate(_), true, _) | (Mirror(_), _, true)))
+                    .collect();
+                let by_decoder = apply_transforms(img.clone(), &applied);
+                let ours = apply_transforms(by_decoder, &remaining_steps(t, rot, mir));
+                assert_eq!(ours, want, "case {t:?}, decoder applied rotation {rot} mirror {mir}");
+            }
+        }
+        // Applied everything: nothing left; applied nothing: everything left.
+        let t = [Mirror(1), Rotate(1)];
+        assert_eq!(apply_transforms(quad_image(), &remaining_steps(&t, true, true)), quad_image());
+        assert_eq!(remaining_steps(&t, false, false), t.to_vec());
+    }
+
+    /// The same, with ImageIO's picture as the reference (macOS): a decoder that
+    /// turns but does not flip, then our fix-up, equals ImageIO with both.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn remaining_steps_match_imageio() {
+        let plain = crate::imageio::decode_thumbnail(crate::heif::tests::PROBE, 256).unwrap();
+        for t in CASES {
+            let file = crate::heif::with_transforms(crate::heif::tests::PROBE, t).unwrap();
+            let os = crate::imageio::decode_thumbnail(&file, 256).unwrap();
+            let rotated_only: Vec<_> = t.iter().copied().filter(|s| matches!(s, Rotate(_))).collect();
+            let ours = apply_transforms(apply_transforms(plain.clone(), &rotated_only), &remaining_steps(t, true, false));
+            assert_eq!((quadrants(&ours), ours.dimensions()), (quadrants(&os), os.dimensions()), "case {t:?}");
         }
     }
 
