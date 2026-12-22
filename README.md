@@ -7,17 +7,37 @@
 
 - 写真のフォルダには**読むだけ**です。書き込み・変更・移動・削除はしません（隠しファイルも作りません）。
 - サムネイルはこのパソコンの中（キャッシュ）に保存します。上限は 2GB で、古いものから自動で消えます。
-- 写真をクリックすると、OS標準のアプリ（Macならプレビュー）で開きます。
+- 写真をクリックすると、OS標準のアプリ（Macならプレビュー、Windowsならフォト）で開きます。
 
-## 使い方（Mac）
+## ダウンロード
 
-### できあがったアプリを使う
+[Releases](https://github.com/migifun/PonPonThumbs/releases) の最新版から、使うパソコンに合うファイルを選びます。
 
-```
-src-tauri/target/release/bundle/macos/PonPonThumbs.app
-```
+| パソコン | ファイル |
+|---|---|
+| Mac（Apple シリコン・Intel どちらも） | `PonPonThumbs_<版>_mac.dmg` または `…_mac.zip` |
+| Windows 10 / 11（64ビット） | `PonPonThumbs_<版>_windows_x64-setup.exe` |
 
-をダブルクリックします（「アプリケーション」フォルダにコピーしてもかまいません）。
+### 初めて開くとき
+
+このアプリは Apple や Microsoft の「署名」をしていないため、初めて開くときに警告が出ます。
+
+**Mac**
+
+1. dmg を開いて PonPonThumbs を「アプリケーション」フォルダにドラッグします（zip のときはダブルクリックで展開）。
+2. PonPonThumbs を**右クリック（control＋クリック）→「開く」**を選び、出てきた画面でもう一度「開く」を押します。
+3. macOS 15（Sequoia）以降で「開く」が出ないとき：一度ダブルクリックして警告を閉じ、
+   **システム設定 →「プライバシーとセキュリティ」**の下のほうにある「このまま開く」を押して、パスワードを入れます。
+
+2回目からは普通にダブルクリックで開けます。
+
+**Windows**
+
+1. `…-setup.exe` をダブルクリックします。
+2. 「Windows によって PC が保護されました」（SmartScreen）と出たら、**「詳細情報」→「実行」**を押します。
+3. インストールはこのユーザーだけに入り、管理者の権限はいりません。
+
+## 使い方
 
 1. 左上の「フォルダを選ぶ」で、写真の入ったフォルダ（HDDのフォルダなど）を選びます。
    ウィンドウにフォルダをドラッグ＆ドロップしても開けます。
@@ -25,25 +45,48 @@ src-tauri/target/release/bundle/macos/PonPonThumbs.app
 3. 右上のスライダーでサムネイルの大きさを変えられます。「↻」で読み直します。
 4. 上の行に「一覧 ○秒」「サムネイル ○ / ○」「○枚 ✓ ○秒」と、かかった時間が出ます。
 5. 動画（MOV / MP4 / M4V、Live Photo の .MOV も）は ▶ と長さのついたマスで出ます。クリックすると QuickTime などで開きます。
-   動画の絵は、写真のサムネイルが全部できてから、動画の最初の1コマだけを読んで作ります（1本あたり約0.2〜0.35MB）。
+   動画の絵は、写真のサムネイルが全部できてから、動画の最初の1コマだけを読んで作ります（1本あたり約0.2〜0.35MB。いまは Mac だけ）。
 6. フォルダ名の横の丸は、そのフォルダのサムネイルがキャッシュにどれだけあるかです（そのフォルダの写真と動画だけ。サブフォルダは含みません）。
    ● 緑 = 全部キャッシュ済み（すぐ見られる）、◐ 黄 = 一部だけ、○ = まだ。
    前に見たときの状態で、HDDには問い合わせません。左のツリー・一覧の中のフォルダ・上の行（今のフォルダ）に出ます。
 
-初めてネットワークのドライブを開くとき、macOS が「ネットワーク上のボリュームにあるファイルへのアクセス」を
+Mac で初めてネットワークのドライブを開くとき、macOS が「ネットワーク上のボリュームにあるファイルへのアクセス」を
 求めてくることがあります。「許可」を押してください。
+Windows では `\\サーバー名\共有名` のネットワークの場所も、ドライブ文字（`Z:` など）をつけたものも開けます。
 
 次に起動したときは、前回のフォルダが開きます。
 
-### アプリを作り直す（開発者向け）
+### Windows 版でまだできないこと
 
-必要なもの：Node.js 22 以上、Rust（rustup）、Xcode のコマンドラインツール。
+- **HEIC（iPhone の写真）**のサムネイルはまだ出ません（形式名のマスになります）。
+- **動画**は ▶ と長さだけで、絵はまだ出ません。
+
+今後の方針は [DESIGN.md](DESIGN.md) の「Windows 版の方針」にあります。
+
+## 自分でビルドする
+
+必要なもの：Node.js 22.6 以上、Rust（rustup）。
+Mac は Xcode のコマンドラインツール、Windows は Visual Studio Build Tools（「C++ によるデスクトップ開発」）も必要です。
 
 ```sh
 npm install
-npm run tauri build -- --bundles app   # → src-tauri/target/release/bundle/macos/PonPonThumbs.app
-npm run tauri dev                      # 開発用に起動（変更すると自動で作り直す）
+npm run tauri build -- --bundles app    # Mac → src-tauri/target/release/bundle/macos/PonPonThumbs.app
+npm run tauri build -- --bundles nsis   # Windows → src-tauri/target/release/bundle/nsis/PonPonThumbs_<版>_x64-setup.exe
+npm run tauri dev                       # 開発用に起動（変更すると自動で作り直す）
 ```
+
+テスト：
+
+```sh
+npm test                       # 画面側
+(cd src-tauri && cargo test)   # Rust 側
+```
+
+### リリースの作り方
+
+`src-tauri/tauri.conf.json`・`package.json`・`src-tauri/Cargo.toml` の版をそろえて上げ、`v0.3.0` のようなタグを push します。
+GitHub Actions（`.github/workflows/release.yml`）が Mac と Windows のアプリを作り、**下書き**のリリースに添付します。
+リリースの文章（`.github/release-notes.md` が元）の「変わったこと」を書いてから「Publish」を押します。
 
 ## 速さを調べるための道具
 
@@ -61,6 +104,7 @@ cargo run --release --example bench -- "/Volumes/photos/album" 4
 ## キャッシュの場所
 
 - Mac: `~/Library/Caches/fun.migi.ponponthumbs/cache.sqlite3`
+- Windows: `%LOCALAPPDATA%\fun.migi.ponponthumbs\cache.sqlite3`
 - アプリ左下の「消す」で空にできます（写真そのものは消えません）。
 
 ## 対応している形式
@@ -68,7 +112,7 @@ cargo run --release --example bench -- "/Volumes/photos/album" 4
 | 形式 | サムネイルの作り方 |
 |---|---|
 | JPEG | 写真に入っている小さなサムネイル（EXIF）を、先頭の32KBほどだけ読んで使う。ないときは全体を読む |
-| HEIC（iPhone） | ファイルの中の小さなサムネイル画像だけを読んで（約0.1MB）、Mac標準の仕組みで開く。ないときは全体を読む |
+| HEIC（iPhone） | ファイルの中の小さなサムネイル画像だけを読んで（約0.1MB）、Mac標準の仕組みで開く。ないときは全体を読む（Windows はまだ） |
 | PNG / GIF / WebP / BMP / TIFF | 全体を読む（後回しにして、見えているものを優先） |
 
 詳しい作りは [DESIGN.md](DESIGN.md)、技術の選び方は [TECH_SELECTION.md](TECH_SELECTION.md) を見てください。

@@ -1,0 +1,119 @@
+# Builds the Mac and Windows apps and attaches them to a draft GitHub release.
+#
+# - Push a tag like `v0.2.0` (same as "version" in src-tauri/tauri.conf.json):
+#   both apps are built and a *draft* release is made with them attached.
+#   Check it on GitHub, then press "Publish".
+# - Run it by hand (Actions → Release → Run workflow), or change this file in a
+#   pull request: the apps are built and kept as workflow artifacts only.
+#
+# The apps are not signed by Apple or Microsoft (the Mac app is ad-hoc signed),
+# so the first launch needs the steps in .github/release-notes.md.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .github/release-notes.md
+      - src-tauri/tauri.conf.json
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            name: mac
+          - os: windows-latest
+            name: windows
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tag matches the app version
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          want="v$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          if [ "$want" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match tauri.conf.json version ($want)"
+            exit 1
+          fi
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Rust
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          if [ "${{ matrix.name }}" = mac ]; then
+            rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          fi
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - run: npm ci
+
+      # One app for both Apple silicon and Intel Macs. .app is zipped with ditto
+      # (keeps the signature and attributes); the .dmg is made by Tauri.
+      - name: Build (Mac)
+        if: matrix.name == 'mac'
+        run: |
+          npm run tauri build -- --target universal-apple-darwin --bundles app,dmg
+          ver=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          out=src-tauri/target/universal-apple-darwin/release/bundle
+          mkdir -p upload
+          ditto -c -k --keepParent "$out/macos/PonPonThumbs.app" "upload/PonPonThumbs_${ver}_mac.zip"
+          cp "$out"/dmg/*.dmg "upload/PonPonThumbs_${ver}_mac.dmg"
+          ls -l upload
+
+      # Installer for the current user (no administrator rights needed).
+      - name: Build (Windows)
+        if: matrix.name == 'windows'
+        shell: bash
+        run: |
+          npm run tauri build -- --bundles nsis
+          ver=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          mkdir -p upload
+          cp src-tauri/target/release/bundle/nsis/*-setup.exe "upload/PonPonThumbs_${ver}_windows_x64-setup.exe"
+          ls -l upload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PonPonThumbs-${{ matrix.name }}
+          path: upload/*
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: upload
+          merge-multiple: true
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -l upload
+          gh release create "$GITHUB_REF_NAME" upload/* \
+            --draft --title "PonPonThumbs $GITHUB_REF_NAME" \
+            --notes-file .github/release-notes.md
