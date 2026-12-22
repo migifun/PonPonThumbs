@@ -16,6 +16,15 @@ use std::io;
 
 const MAX_META: u64 = 4 * 1024 * 1024;
 const MAX_THUMB_ITEM: u64 = 2 * 1024 * 1024;
+/// Extents in one file's `iloc` boxes, all items and boxes together. Real files have one per item
+/// (an iPhone photo: ~50 tiles + thumbnail + Exif). With offset/length sizes of 0 an
+/// extent takes no bytes in the box, so without a limit a 1 KB file could make us
+/// allocate hundreds of MB.
+const MAX_EXTENTS: usize = 4096;
+/// Bytes of property boxes copied for one item. Real ones are a few KB (hvcC, colr
+/// with an ICC profile, ispe, ...). `ipma` may point at the same big property up to
+/// 255 times, so this is checked before copying.
+const MAX_ITEM_PROPS: usize = 1024 * 1024;
 
 pub(crate) fn be16(b: &[u8], o: usize) -> Option<u32> {
     b.get(o..o + 2).map(|s| u16::from_be_bytes([s[0], s[1]]) as u32)
@@ -94,6 +103,8 @@ fn parse_meta(m: &[u8]) -> Option<Meta> {
         locs: vec![],
         idat: vec![],
     };
+    // Counted over every iloc box: a file may (wrongly) have many.
+    let mut extents = 0usize;
     for (t, s, e) in boxes(m.get(4..)?) {
         let (s, e) = (s + 4, e + 4);
         let b = &m[s..e];
@@ -189,6 +200,10 @@ fn parse_meta(m: &[u8]) -> Option<Meta> {
                     o += base_size;
                     let ec = be16(b, o)?;
                     o += 2;
+                    extents += ec as usize;
+                    if extents > MAX_EXTENTS {
+                        return None;
+                    }
                     let mut ext = Vec::new();
                     for _ in 0..ec {
                         o += idx_size;
@@ -306,10 +321,11 @@ fn thumbnail_parts(src: &mut Source) -> io::Result<Option<(Vec<Vec<u8>>, Vec<u8>
 
     // Properties of the thumbnail. If it has no rotation/mirror of its own, inherit the primary's
     // (encoders write orientation on both, but be safe).
-    let mut props = props_of(&meta, thumb);
+    let Some(mut props) = props_of(&meta, thumb) else { return Ok(None) };
     let has = |ps: &Vec<Vec<u8>>, t: &[u8]| ps.iter().any(|p| p.get(4..8) == Some(t));
     if !has(&props, b"irot") && !has(&props, b"imir") {
-        for p in props_of(&meta, meta.primary) {
+        let Some(primary) = props_of(&meta, meta.primary) else { return Ok(None) };
+        for p in primary {
             if matches!(p.get(4..8), Some(b"irot") | Some(b"imir")) {
                 props.push(p);
             }
@@ -359,18 +375,10 @@ fn meta_in_memory(file: &[u8]) -> Option<Meta> {
     parse_meta(&file[s..e])
 }
 
-fn props_of(meta: &Meta, id: u32) -> Vec<Vec<u8>> {
-    meta.assoc
-        .iter()
-        .find(|(i, _)| *i == id)
-        .map(|(_, idx)| idx.iter().filter_map(|&k| prop(meta, k).cloned()).collect())
-        .unwrap_or_default()
-}
-
 /// Rotation/mirror of the primary image of a whole HEIF file in memory.
 pub fn primary_transforms(file: &[u8]) -> Vec<Transform> {
     let Some(meta) = meta_in_memory(file) else { return Vec::new() };
-    props_of(&meta, meta.primary).iter().filter_map(|p| transform_of(p)).collect()
+    props_of(&meta, meta.primary).unwrap_or_default().iter().filter_map(|p| transform_of(p)).collect()
 }
 
 /// The property box for one transform.
@@ -399,9 +407,27 @@ pub fn with_transforms(file: &[u8], transforms: &[Transform]) -> Option<Vec<u8>>
         let src = if *method == 1 { &meta.idat } else if *method == 0 { file } else { return None };
         data.extend_from_slice(src.get(s..s.checked_add(l)?)?);
     }
-    let (mut props, _) = split_transforms(props_of(&meta, meta.primary));
+    let (mut props, _) = split_transforms(props_of(&meta, meta.primary)?);
     props.extend(transforms.iter().map(|&t| transform_box(t)));
     (props.len() <= 127).then(|| build_heic(&props, &data))
+}
+
+/// Copies of an item's property boxes, in order. `None` if there are more than our
+/// small file can index (127) or they add up to more than `MAX_ITEM_PROPS` bytes:
+/// checked before copying anything.
+fn props_of(meta: &Meta, id: u32) -> Option<Vec<Vec<u8>>> {
+    let Some((_, idx)) = meta.assoc.iter().find(|(i, _)| *i == id) else { return Some(Vec::new()) };
+    if idx.len() > 127 {
+        return None;
+    }
+    let mut bytes = 0usize;
+    for &k in idx {
+        bytes += prop(meta, k).map_or(0, |p| p.len());
+        if bytes > MAX_ITEM_PROPS {
+            return None;
+        }
+    }
+    Some(idx.iter().filter_map(|&k| prop(meta, k).cloned()).collect())
 }
 
 pub(crate) fn put_box(out: &mut Vec<u8>, typ: &[u8; 4], body: &[u8]) {
@@ -592,6 +618,58 @@ pub(crate) mod tests {
         let (rest, t) = split_transforms(props);
         assert_eq!(t, vec![Rotate(1), Mirror(0)]);
         assert_eq!(rest.len(), 1);
+    }
+
+    /// A broken `iloc` claiming 65535 empty extents per item must not allocate much.
+    /// (A 1,252-byte file of these used to take about 220 MB.)
+    #[test]
+    fn huge_extent_counts_are_refused() {
+        let items = 200u16;
+        let mut iloc = vec![0, 0, 0, 0, 0x00, 0x00];
+        iloc.extend_from_slice(&items.to_be_bytes());
+        for id in 0..items {
+            iloc.extend_from_slice(&id.to_be_bytes());
+            iloc.extend_from_slice(&[0, 0, 0xFF, 0xFF]); // data_reference_index, 65535 extents
+        }
+        let mut m = vec![0, 0, 0, 0];
+        put_box(&mut m, b"iloc", &iloc);
+        assert!(parse_meta(&m).is_none());
+        // Counted over the whole file: many small iloc boxes add up too.
+        let mut m = vec![0, 0, 0, 0];
+        for _ in 0..3 {
+            let mut iloc = vec![0, 0, 0, 0, 0x00, 0x00, 0, 1, 0, 1, 0, 0];
+            iloc.extend_from_slice(&2000u16.to_be_bytes());
+            put_box(&mut m, b"iloc", &iloc);
+        }
+        assert!(parse_meta(&m).is_none());
+        // A normal number of extents is still fine.
+        let mut ok = vec![0, 0, 0, 0, 0x44, 0x00, 0, 1, 0, 1, 0, 0, 0, 1];
+        ok.extend_from_slice(&[0, 0, 0, 10, 0, 0, 0, 5]);
+        let mut m = vec![0, 0, 0, 0];
+        put_box(&mut m, b"iloc", &ok);
+        assert_eq!(parse_meta(&m).unwrap().locs.len(), 1);
+    }
+
+    /// `ipma` pointing at one big property 255 times must not copy it 255 times.
+    #[test]
+    fn big_repeated_properties_are_not_copied() {
+        let big = {
+            let mut b = Vec::new();
+            put_box(&mut b, b"colr", &vec![7u8; 600 * 1024]);
+            b
+        };
+        let mut meta = parse_meta(&{
+            let mut m = vec![0, 0, 0, 0];
+            put_box(&mut m, b"pitm", &[0, 0, 0, 0, 0, 1]);
+            m
+        })
+        .unwrap();
+        meta.props = vec![big.clone()];
+        meta.assoc = vec![(1, vec![1; 255]), (2, vec![1]), (3, vec![1; 128])];
+        assert!(props_of(&meta, 1).is_none(), "255 × 600 KB refused");
+        assert_eq!(props_of(&meta, 2).unwrap(), vec![big]);
+        assert!(props_of(&meta, 3).is_none(), "more than 127 properties");
+        assert_eq!(props_of(&meta, 9).unwrap().len(), 0);
     }
 
     #[test]
