@@ -30,6 +30,11 @@ fn main() {
                     }
                     Err(e) => out = format!("decode failed: {e}"),
                 }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = (n, &heic);
+                    out = "key frame found (decoding it is macOS-only for now)".into();
+                }
             } else {
                 out = "no decodable frame (codec not supported)".into();
             }

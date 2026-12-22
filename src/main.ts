@@ -7,6 +7,7 @@ import { open as openDialog, ask } from '@tauri-apps/plugin-dialog'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { formatDuration } from './format.ts'
 import { CacheStatusStore, type CacheStatus } from './cachestatus.ts'
+import { baseName, isUnder, join, looksLikeMediaFile, parentOf } from './paths.ts'
 
 /** size/mtime are null while not known yet (the folder was read by names only) */
 type FileInfo = {
@@ -36,30 +37,6 @@ type ThumbItem = [string, number, number, number | null, number | null, number |
 type ThumbsOut = { gen: number; items: ThumbItem[]; done: number; total: number; elapsed_ms: number }
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T
-
-// ------------------------------------------------------------------ paths
-
-const sepOf = (p: string) => (p.includes('\\') && !p.includes('/') ? '\\' : '/')
-function join(dir: string, name: string) {
-  const s = sepOf(dir)
-  return dir.endsWith(s) ? dir + name : dir + s + name
-}
-function baseName(p: string) {
-  const s = sepOf(p)
-  const t = p.length > 1 && p.endsWith(s) ? p.slice(0, -1) : p
-  return t.slice(t.lastIndexOf(s) + 1) || t
-}
-function parentOf(p: string): string | null {
-  const s = sepOf(p)
-  const t = p.length > 1 && p.endsWith(s) ? p.slice(0, -1) : p
-  const i = t.lastIndexOf(s)
-  if (i < 0 || t === s || /^[A-Za-z]:$/.test(t)) return null
-  if (i === 0) return s
-  const r = t.slice(0, i)
-  return /^[A-Za-z]:$/.test(r) ? r + '\\' : r
-}
-const isUnder = (p: string, root: string) =>
-  p === root || p.startsWith(root.endsWith(sepOf(root)) ? root : root + sepOf(root))
 
 // ------------------------------------------------------------------ state
 
@@ -589,7 +566,7 @@ document.addEventListener('keydown', (e) => {
 getCurrentWebview().onDragDropEvent((e) => {
   if (e.payload.type !== 'drop' || !e.payload.paths.length) return
   const p = e.payload.paths[0]
-  const looksLikeFile = /\.(jpe?g|heic|heif|png|gif|webp|bmp|tiff?)$/i.test(p)
+  const looksLikeFile = looksLikeMediaFile(p)
   openFolder(looksLikeFile ? parentOf(p) ?? p : p, { reroot: true })
 })
 
