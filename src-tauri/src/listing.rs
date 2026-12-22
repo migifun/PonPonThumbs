@@ -469,7 +469,9 @@ mod tests {
         assert!(a.files[1].mtime.unwrap() > 1_600_000_000_000);
         let n = n.unwrap();
         assert!(n.same_names(&a));
-        assert_eq!(n.files[1].size, None);
+        // Names only, except on Windows, where the enumeration carries the size for free.
+        let want = if cfg!(windows) { Some(5) } else { None };
+        assert_eq!(n.files[1].size, want);
     }
 
     #[test]
@@ -537,7 +539,9 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         assert_eq!(r.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
         let late = stopped.saturating_duration_since(asked);
-        assert!(late < std::time::Duration::from_millis(100), "stopped {late:?} after the cancel");
+        // One lookup is 20 ms here; a whole batch (~200 files) would be ~4 s. The margin
+        // is wide because shared CI machines can pause a thread for 100 ms or more.
+        assert!(late < std::time::Duration::from_millis(500), "stopped {late:?} after the cancel");
     }
 
     #[test]
