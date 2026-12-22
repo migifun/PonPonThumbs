@@ -1,13 +1,17 @@
 # Builds the Mac and Windows apps and attaches them to a draft GitHub release.
 #
-# - Push a tag like `v0.2.0` (same as "version" in src-tauri/tauri.conf.json):
-#   both apps are built and a *draft* release is made with them attached.
-#   Check it on GitHub, then press "Publish".
+# - Push a tag like `v0.2.0` (the version in src-tauri/tauri.conf.json, package.json
+#   and src-tauri/Cargo.toml, on a commit that is in main): both apps are built and
+#   a *draft* release is made with the three files. Check it on GitHub, then "Publish".
+#   Running it again for the same tag reuses that draft (files are replaced, the
+#   text you edited is kept). A release that is already published is never changed.
 # - Run it by hand (Actions → Release → Run workflow), or change this file in a
 #   pull request: the apps are built and kept as workflow artifacts only.
 #
 # The apps are not signed by Apple or Microsoft (the Mac app is ad-hoc signed),
 # so the first launch needs the steps in .github/release-notes.md.
+#
+# Actions are pinned to commits (the comment says which version).
 name: Release
 
 on:
@@ -23,8 +27,45 @@ on:
 permissions:
   contents: read
 
+# One run per tag (or branch) at a time; a second one waits instead of racing.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Versions agree (and match the tag)
+        run: |
+          conf=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          pkg=$(node -p "require('./package.json').version")
+          cargo=$(sed -n 's/^version = "\(.*\)"$/\1/p' src-tauri/Cargo.toml | head -1)
+          echo "tauri.conf.json $conf, package.json $pkg, Cargo.toml $cargo"
+          if [ "$conf" != "$pkg" ] || [ "$conf" != "$cargo" ]; then
+            echo "::error::versions differ: tauri.conf.json $conf, package.json $pkg, Cargo.toml $cargo"
+            exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "v$conf" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match the app version (v$conf)"
+            exit 1
+          fi
+
+      - name: Tagged commit is in main
+        if: github.ref_type == 'tag'
+        run: |
+          git fetch --quiet origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::tag $GITHUB_REF_NAME points to a commit that is not in main"
+            exit 1
+          fi
+
   build:
+    needs: check
     strategy:
       fail-fast: false
       matrix:
@@ -35,19 +76,9 @@ jobs:
             name: windows
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Tag matches the app version
-        if: startsWith(github.ref, 'refs/tags/')
-        shell: bash
-        run: |
-          want="v$(node -p "require('./src-tauri/tauri.conf.json').version")"
-          if [ "$want" != "$GITHUB_REF_NAME" ]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match tauri.conf.json version ($want)"
-            exit 1
-          fi
-
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -61,7 +92,7 @@ jobs:
             rustup target add aarch64-apple-darwin x86_64-apple-darwin
           fi
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
 
@@ -91,29 +122,72 @@ jobs:
           cp src-tauri/target/release/bundle/nsis/*-setup.exe "upload/PonPonThumbs_${ver}_windows_x64-setup.exe"
           ls -l upload
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: PonPonThumbs-${{ matrix.name }}
           path: upload/*
           if-no-files-found: error
 
   release:
-    if: startsWith(github.ref, 'refs/tags/')
+    # Only for a pushed tag (not when run by hand, even with a tag selected).
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: upload
           merge-multiple: true
-      - name: Draft release
-        env:
-          GH_TOKEN: ${{ github.token }}
+
+      - name: Exactly three files to attach
         run: |
           ls -l upload
-          gh release create "$GITHUB_REF_NAME" upload/* \
-            --draft --title "PonPonThumbs $GITHUB_REF_NAME" \
-            --notes-file .github/release-notes.md
+          test "$(ls upload | wc -l)" -eq 3
+
+      - name: Draft release (create, or reuse this tag's draft)
+        run: |
+          # Releases for this tag: "id draft" per line (drafts are only visible in this list).
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq ".[] | select(.tag_name == \"$TAG\") | \"\(.id) \(.draft)\"" > existing.txt
+          cat existing.txt
+          if grep -q ' false$' existing.txt; then
+            echo "::error::release $TAG is already published; it is left as it is"
+            exit 1
+          fi
+          keep=$(head -1 existing.txt | cut -d' ' -f1)
+          # Leftovers of earlier failed runs: keep one draft, delete the others (drafts only).
+          tail -n +2 existing.txt | while read -r id draft; do
+            if [ "$draft" = true ]; then gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$id"; fi
+          done
+          if [ -z "$keep" ]; then
+            gh release create "$TAG" --draft --verify-tag \
+              --title "PonPonThumbs $TAG" --notes-file .github/release-notes.md
+            keep=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+              --jq ".[] | select(.tag_name == \"$TAG\" and .draft) | .id" | head -1)
+          fi
+          echo "draft release id: $keep"
+          echo "RELEASE_ID=$keep" >> "$GITHUB_ENV"
+
+      - name: Attach files (replacing ones with the same name)
+        run: |
+          api="repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID"
+          for f in upload/*; do
+            name=$(basename "$f")
+            old=$(gh api "$api/assets" --jq ".[] | select(.name == \"$name\") | .id")
+            if [ -n "$old" ]; then gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$old"; fi
+            url=$(gh api "$api" --jq .upload_url | sed 's/{.*}//')
+            gh api -X POST "$url?name=$name" --input "$f" -H "Content-Type: application/octet-stream" --jq .name
+          done
+
+      - name: The draft has the three files
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets" --jq '.[].name' | sort > attached.txt
+          ls upload | sort > expected.txt
+          cat attached.txt
+          diff expected.txt attached.txt

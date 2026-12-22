@@ -32,6 +32,8 @@ test('windows network share (UNC) paths', () => {
   // `\\nas` alone is not a folder that can be listed: the share is the top.
   assert.equal(parentOf('\\\\nas\\photos'), null)
   assert.equal(parentOf('\\\\nas\\photos\\'), null)
+  assert.equal(parentOf('\\\\nas'), null)
+  assert.equal(parentOf('\\\\nas\\'), null)
   assert.equal(baseName('\\\\nas\\photos\\album'), 'album')
   assert.equal(join('\\\\nas\\photos', 'album'), '\\\\nas\\photos\\album')
   assert.ok(isUnder('\\\\nas\\photos\\album', '\\\\nas\\photos'))

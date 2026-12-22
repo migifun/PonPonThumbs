@@ -5,6 +5,8 @@ export const sepOf = (p: string) => (p.includes('\\') && !p.includes('/') ? '\\'
 
 /** `\\server\share` (optionally with a trailing `\`): the top of a network share. */
 const isUncRoot = (p: string) => /^\\\\[^\\]+\\[^\\]+\\?$/.test(p)
+/** `\\server` (or `\\` alone): above any share, nothing to go up to. */
+const isUncServer = (p: string) => /^\\\\[^\\]*\\?$/.test(p)
 const isDriveRoot = (p: string) => /^[A-Za-z]:\\?$/.test(p)
 
 export function join(dir: string, name: string) {
@@ -18,9 +20,9 @@ export function baseName(p: string) {
   return t.slice(t.lastIndexOf(s) + 1) || t
 }
 
-/** The folder above `p`, or null at the top (`/`, `C:\`, `\\server\share`). */
+/** The folder above `p`, or null at the top (`/`, `C:\`, `\\server\share`, `\\server`). */
 export function parentOf(p: string): string | null {
-  if (isDriveRoot(p) || isUncRoot(p)) return null
+  if (isDriveRoot(p) || isUncRoot(p) || isUncServer(p)) return null
   const s = sepOf(p)
   const t = p.length > 1 && p.endsWith(s) ? p.slice(0, -1) : p
   const i = t.lastIndexOf(s)
