@@ -1,0 +1,477 @@
+//! Minimal HEIF/HEIC container reader for "thumbnail only" access.
+//!
+//! iPhone HEIC files carry a small (≈320 px) HEVC-coded thumbnail item. ImageIO and
+//! WIC would read the *whole* file to get it, so instead we:
+//!
+//! 1. read the `meta` box from the start of the file (≈30–40 KB),
+//! 2. find the item that is a `thmb` (thumbnail) of the primary image,
+//! 3. read just that item's bytes,
+//! 4. wrap them in a tiny stand-alone HEIC file (thumbnail as the primary image),
+//! 5. hand that to the OS decoder (which knows HEVC).
+//!
+//! Only reads the source file.
+
+use crate::reader::Source;
+use std::io;
+
+const MAX_META: u64 = 4 * 1024 * 1024;
+const MAX_THUMB_ITEM: u64 = 2 * 1024 * 1024;
+
+pub(crate) fn be16(b: &[u8], o: usize) -> Option<u32> {
+    b.get(o..o + 2).map(|s| u16::from_be_bytes([s[0], s[1]]) as u32)
+}
+pub(crate) fn be32(b: &[u8], o: usize) -> Option<u32> {
+    b.get(o..o + 4).map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+}
+fn byte(b: &[u8], o: usize) -> Option<u8> {
+    b.get(o).copied()
+}
+pub(crate) fn ben(b: &[u8], o: usize, n: usize) -> Option<u64> {
+    if n > 8 {
+        return None;
+    }
+    let s = b.get(o..o + n)?;
+    Some(s.iter().fold(0u64, |a, &x| (a << 8) | x as u64))
+}
+
+/// Iterates child boxes in `b`: yields (type, payload_start, payload_end) relative to `b`.
+pub(crate) fn boxes(b: &[u8]) -> Vec<([u8; 4], usize, usize)> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + 8 <= b.len() {
+        let size = be32(b, i).unwrap() as u64;
+        let typ: [u8; 4] = b[i + 4..i + 8].try_into().unwrap();
+        let (hdr, size) = match size {
+            1 => match ben(b, i + 8, 8) {
+                Some(s) => (16usize, s),
+                None => break,
+            },
+            0 => (8, (b.len() - i) as u64),
+            s => (8, s),
+        };
+        if size < hdr as u64 || i as u64 + size > b.len() as u64 {
+            break;
+        }
+        out.push((typ, i + hdr, i + size as usize));
+        i += size as usize;
+    }
+    out
+}
+
+/// Property by 1-based index (0 means "none" in HEIF).
+fn prop(meta: &Meta, k: u16) -> Option<&Vec<u8>> {
+    meta.props.get((k as usize).checked_sub(1)?).filter(|p| p.len() >= 8)
+}
+
+struct Extent {
+    offset: u64,
+    length: u64,
+}
+
+struct Meta {
+    primary: u32,
+    /// (item_id, item_type)
+    items: Vec<(u32, [u8; 4])>,
+    /// (ref_type, from, to)
+    refs: Vec<([u8; 4], u32, u32)>,
+    /// raw property boxes (with header), 1-based index = position + 1
+    props: Vec<Vec<u8>>,
+    /// item -> property indices
+    assoc: Vec<(u32, Vec<u16>)>,
+    /// item -> (construction_method, extents)
+    locs: Vec<(u32, u8, Vec<Extent>)>,
+    idat: Vec<u8>,
+}
+
+fn parse_meta(m: &[u8]) -> Option<Meta> {
+    // `m` is the meta payload *including* its FullBox version/flags.
+    let mut meta = Meta {
+        primary: 0,
+        items: vec![],
+        refs: vec![],
+        props: vec![],
+        assoc: vec![],
+        locs: vec![],
+        idat: vec![],
+    };
+    for (t, s, e) in boxes(m.get(4..)?) {
+        let (s, e) = (s + 4, e + 4);
+        let b = &m[s..e];
+        match &t {
+            b"pitm" => meta.primary = if byte(b, 0)? == 0 { be16(b, 4)? } else { be32(b, 4)? },
+            b"iinf" => {
+                let start = if byte(b, 0)? == 0 { 6 } else { 8 };
+                for (it, is, ie) in boxes(b.get(start..)?) {
+                    if &it != b"infe" {
+                        continue;
+                    }
+                    let x = &b[start + is..start + ie];
+                    let Some(v) = byte(x, 0) else { continue };
+                    if v >= 2 {
+                        let (id, o) = if v == 2 { (be16(x, 4)?, 6) } else { (be32(x, 4)?, 8) };
+                        let typ: [u8; 4] = x.get(o + 2..o + 6)?.try_into().ok()?;
+                        meta.items.push((id, typ));
+                    }
+                }
+            }
+            b"iref" => {
+                let wide = byte(b, 0)? != 0;
+                for (rt, rs, re) in boxes(b.get(4..)?) {
+                    let x = &b[4 + rs..4 + re];
+                    let (from, mut o) = if wide { (be32(x, 0)?, 4) } else { (be16(x, 0)?, 2) };
+                    let n = be16(x, o)?;
+                    o += 2;
+                    for _ in 0..n {
+                        let to = if wide { be32(x, o)? } else { be16(x, o)? };
+                        o += if wide { 4 } else { 2 };
+                        meta.refs.push((rt, from, to));
+                    }
+                }
+            }
+            b"iprp" => {
+                for (pt, ps, pe) in boxes(b) {
+                    let x = &b[ps..pe];
+                    match &pt {
+                        b"ipco" => {
+                            // keep full boxes (header included) so they can be copied verbatim
+                            let base = ps;
+                            let mut i = 0;
+                            for (_, _, ce) in boxes(x) {
+                                meta.props.push(b[base + i..base + ce].to_vec());
+                                i = ce;
+                            }
+                        }
+                        b"ipma" => {
+                            let v = byte(x, 0)?;
+                            let flags = be32(x, 0)? & 0xFF_FFFF;
+                            let n = be32(x, 4)?;
+                            let mut o = 8;
+                            for _ in 0..n {
+                                let id = if v < 1 { be16(x, o)? } else { be32(x, o)? };
+                                o += if v < 1 { 2 } else { 4 };
+                                let cnt = *x.get(o)?;
+                                o += 1;
+                                let mut idx = Vec::new();
+                                for _ in 0..cnt {
+                                    if flags & 1 != 0 {
+                                        idx.push((be16(x, o)? & 0x7FFF) as u16);
+                                        o += 2;
+                                    } else {
+                                        idx.push((*x.get(o)? & 0x7F) as u16);
+                                        o += 1;
+                                    }
+                                }
+                                meta.assoc.push((id, idx));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            b"iloc" => {
+                let v = byte(b, 0)?;
+                let (b4, b5) = (byte(b, 4)?, byte(b, 5)?);
+                let off_size = (b4 >> 4) as usize;
+                let len_size = (b4 & 0xF) as usize;
+                let base_size = (b5 >> 4) as usize;
+                let idx_size = if v == 1 || v == 2 { (b5 & 0xF) as usize } else { 0 };
+                let (n, mut o) = if v < 2 { (be16(b, 6)?, 8) } else { (be32(b, 6)?, 10) };
+                for _ in 0..n {
+                    let id = if v < 2 { be16(b, o)? } else { be32(b, o)? };
+                    o += if v < 2 { 2 } else { 4 };
+                    let mut method = 0u8;
+                    if v == 1 || v == 2 {
+                        method = (be16(b, o)? & 0xF) as u8;
+                        o += 2;
+                    }
+                    o += 2; // data_reference_index
+                    let base = ben(b, o, base_size)?;
+                    o += base_size;
+                    let ec = be16(b, o)?;
+                    o += 2;
+                    let mut ext = Vec::new();
+                    for _ in 0..ec {
+                        o += idx_size;
+                        let eo = ben(b, o, off_size)?;
+                        o += off_size;
+                        let el = ben(b, o, len_size)?;
+                        o += len_size;
+                        ext.push(Extent { offset: base.checked_add(eo)?, length: el });
+                    }
+                    meta.locs.push((id, method, ext));
+                }
+            }
+            b"idat" => meta.idat = b.to_vec(),
+            _ => {}
+        }
+    }
+    Some(meta)
+}
+
+/// Reads the HEIC thumbnail item and returns it as a small, self-contained HEIC file.
+/// `Ok(None)` if the file has no usable thumbnail.
+pub fn extract_thumbnail_heic(src: &mut Source) -> io::Result<Option<Vec<u8>>> {
+    // Find the top-level meta box.
+    let mut pos = 0u64;
+    let mut meta_range = None;
+    for _ in 0..8 {
+        let h = src.read_range(pos, 16)?;
+        if h.len() < 8 {
+            break;
+        }
+        let mut size = be32(&h, 0).unwrap() as u64;
+        let mut hdr = 8;
+        if size == 1 {
+            size = ben(&h, 8, 8).unwrap_or(0);
+            hdr = 16;
+        }
+        if size < hdr {
+            break;
+        }
+        if &h[4..8] == b"meta" {
+            if size > MAX_META {
+                return Ok(None);
+            }
+            meta_range = Some((pos + hdr, size - hdr));
+            break;
+        }
+        let Some(next) = pos.checked_add(size) else { break };
+        pos = next;
+    }
+    let Some((mstart, mlen)) = meta_range else { return Ok(None) };
+    let mbytes = src.read_range(mstart, mlen as usize)?;
+    let Some(meta) = parse_meta(&mbytes) else { return Ok(None) };
+
+    // Thumbnail = item with a 'thmb' reference to the primary item, coded as a single HEVC image.
+    let mut cands: Vec<u32> = meta
+        .refs
+        .iter()
+        .filter(|(t, _, to)| t == b"thmb" && *to == meta.primary)
+        .map(|(_, from, _)| *from)
+        .filter(|id| meta.items.iter().any(|(i, t)| i == id && t == b"hvc1"))
+        .collect();
+    cands.dedup();
+    // Prefer the largest one (by ispe) if several.
+    let dims = |id: u32| -> u32 {
+        meta.assoc
+            .iter()
+            .find(|(i, _)| *i == id)
+            .and_then(|(_, idx)| {
+                idx.iter().find_map(|&k| {
+                    let p = prop(&meta, k)?;
+                    (p.get(4..8)? == b"ispe").then(|| be32(p, 12).unwrap_or(0).max(be32(p, 16).unwrap_or(0)))
+                })
+            })
+            .unwrap_or(0)
+    };
+    cands.sort_by_key(|&id| std::cmp::Reverse(dims(id)));
+    let Some(&thumb) = cands.first() else { return Ok(None) };
+
+    let Some((_, method, extents)) = meta.locs.iter().find(|(i, _, _)| *i == thumb) else { return Ok(None) };
+    let mut data = Vec::new();
+    for e in extents {
+        // A thumbnail is tens of KB; anything big means a broken or unusual file.
+        if e.length == 0 || data.len() as u64 + e.length > MAX_THUMB_ITEM || e.offset.checked_add(e.length).is_none() {
+            return Ok(None);
+        }
+        match method {
+            0 => data.extend_from_slice(&src.read_range(e.offset, e.length as usize)?),
+            1 => data.extend_from_slice(
+                meta.idat
+                    .get(e.offset as usize..e.offset.saturating_add(e.length) as usize)
+                    .unwrap_or_default(),
+            ),
+            _ => return Ok(None),
+        }
+    }
+    if data.is_empty() {
+        return Ok(None);
+    }
+
+    // Properties of the thumbnail. If it has no rotation/mirror of its own, inherit the primary's
+    // (encoders write orientation on both, but be safe).
+    let props_of = |id: u32| -> Vec<Vec<u8>> {
+        meta.assoc
+            .iter()
+            .find(|(i, _)| *i == id)
+            .map(|(_, idx)| idx.iter().filter_map(|&k| prop(&meta, k).cloned()).collect())
+            .unwrap_or_default()
+    };
+    let mut props = props_of(thumb);
+    let has = |ps: &Vec<Vec<u8>>, t: &[u8]| ps.iter().any(|p| p.get(4..8) == Some(t));
+    if !has(&props, b"irot") && !has(&props, b"imir") {
+        for p in props_of(meta.primary) {
+            if matches!(p.get(4..8), Some(b"irot") | Some(b"imir")) {
+                props.push(p);
+            }
+        }
+    }
+    // Our tiny file indexes properties with 7 bits; real thumbnails have a handful.
+    if !has(&props, b"hvcC") || props.len() > 127 {
+        return Ok(None);
+    }
+    Ok(Some(build_heic(&props, &data)))
+}
+
+pub(crate) fn put_box(out: &mut Vec<u8>, typ: &[u8; 4], body: &[u8]) {
+    out.extend_from_slice(&((body.len() + 8) as u32).to_be_bytes());
+    out.extend_from_slice(typ);
+    out.extend_from_slice(body);
+}
+
+/// Builds a minimal single-image HEIC file.
+pub(crate) fn build_heic(props: &[Vec<u8>], data: &[u8]) -> Vec<u8> {
+    build_heif(b"hvc1", props, data)
+}
+
+/// Builds a minimal single-image HEIF file whose image item is coded as `item_type`
+/// (`hvc1` = HEVC, `avc1` = H.264).
+pub(crate) fn build_heif(item_type: &[u8; 4], props: &[Vec<u8>], data: &[u8]) -> Vec<u8> {
+    let mut ftyp = Vec::new();
+    if item_type == b"avc1" {
+        put_box(&mut ftyp, b"ftyp", b"avci\0\0\0\0mif1avci");
+    } else {
+        put_box(&mut ftyp, b"ftyp", b"heic\0\0\0\0mif1heic");
+    }
+
+    let build_meta = |mdat_data_offset: u32| -> Vec<u8> {
+        let mut m = vec![0, 0, 0, 0]; // FullBox v0
+        let mut hb = vec![0, 0, 0, 0, 0, 0, 0, 0];
+        hb.extend_from_slice(b"pict");
+        hb.extend_from_slice(&[0u8; 12]);
+        hb.push(0);
+        put_box(&mut m, b"hdlr", &hb);
+        put_box(&mut m, b"pitm", &[0, 0, 0, 0, 0, 1]);
+        let mut infe = vec![2, 0, 0, 0, 0, 1, 0, 0];
+        infe.extend_from_slice(item_type);
+        infe.push(0);
+        let mut iinf = vec![0, 0, 0, 0, 0, 1];
+        put_box(&mut iinf, b"infe", &infe);
+        put_box(&mut m, b"iinf", &iinf);
+        let mut ipco = Vec::new();
+        for p in props {
+            ipco.extend_from_slice(p);
+        }
+        let mut ipma = vec![0, 0, 0, 0, 0, 0, 0, 1, 0, 1, props.len() as u8];
+        for (i, p) in props.iter().enumerate() {
+            let essential = matches!(p.get(4..8), Some(b"hvcC" | b"avcC" | b"irot" | b"imir"));
+            ipma.push(((i + 1) as u8) | if essential { 0x80 } else { 0 });
+        }
+        let mut iprp = Vec::new();
+        put_box(&mut iprp, b"ipco", &ipco);
+        put_box(&mut iprp, b"ipma", &ipma);
+        put_box(&mut m, b"iprp", &iprp);
+        let mut iloc = vec![0, 0, 0, 0, 0x44, 0x00, 0, 1, 0, 1, 0, 0, 0, 1];
+        iloc.extend_from_slice(&mdat_data_offset.to_be_bytes());
+        iloc.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        put_box(&mut m, b"iloc", &iloc);
+        let mut out = Vec::new();
+        put_box(&mut out, b"meta", &m);
+        out
+    };
+    // Meta size does not depend on the offset value, so build twice.
+    let meta_len = build_meta(0).len();
+    let offset = (ftyp.len() + meta_len + 8) as u32;
+    let mut out = ftyp;
+    out.extend_from_slice(&build_meta(offset));
+    put_box(&mut out, b"mdat", data);
+    out
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    /// A HEIC-shaped file: primary item 1, thumbnail item 2 (`thmb` -> 1) whose data is `thumb`.
+    pub(crate) fn sample_heic(thumb: &[u8]) -> Vec<u8> {
+        let mut ftyp = Vec::new();
+        put_box(&mut ftyp, b"ftyp", b"heic\0\0\0\0mif1heic");
+        let build = |data_off: u32| {
+            let mut m = vec![0, 0, 0, 0];
+            let mut hb = vec![0u8; 8];
+            hb.extend_from_slice(b"pict");
+            hb.extend_from_slice(&[0u8; 13]);
+            put_box(&mut m, b"hdlr", &hb);
+            put_box(&mut m, b"pitm", &[0, 0, 0, 0, 0, 1]);
+            let mut iinf = vec![0, 0, 0, 0, 0, 2];
+            for id in [1u8, 2] {
+                let mut infe = vec![2, 0, 0, 0, 0, id, 0, 0];
+                infe.extend_from_slice(b"hvc1");
+                infe.push(0);
+                put_box(&mut iinf, b"infe", &infe);
+            }
+            put_box(&mut m, b"iinf", &iinf);
+            let mut iref = vec![0, 0, 0, 0];
+            put_box(&mut iref, b"thmb", &[0, 2, 0, 1, 0, 1]);
+            put_box(&mut m, b"iref", &iref);
+            let mut ipco = Vec::new();
+            put_box(&mut ipco, b"hvcC", &[1, 2, 3, 4]);
+            put_box(&mut ipco, b"ispe", &[0, 0, 0, 0, 0, 0, 1, 64, 0, 0, 0, 240]);
+            let mut iprp = Vec::new();
+            put_box(&mut iprp, b"ipco", &ipco);
+            put_box(&mut iprp, b"ipma", &[0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 2, 0x81, 0x02]);
+            put_box(&mut m, b"iprp", &iprp);
+            let mut iloc = vec![0, 0, 0, 0, 0x44, 0x00, 0, 1, 0, 2, 0, 0, 0, 1];
+            iloc.extend_from_slice(&data_off.to_be_bytes());
+            iloc.extend_from_slice(&(thumb.len() as u32).to_be_bytes());
+            put_box(&mut m, b"iloc", &iloc);
+            let mut out = Vec::new();
+            put_box(&mut out, b"meta", &m);
+            out
+        };
+        let off = (ftyp.len() + build(0).len() + 8) as u32;
+        let mut out = ftyp;
+        out.extend_from_slice(&build(off));
+        put_box(&mut out, b"mdat", thumb);
+        out
+    }
+
+    fn extract(bytes: &[u8], name: &str) -> io::Result<Option<Vec<u8>>> {
+        let p = std::env::temp_dir().join(format!("pv-heif-{}-{name}", std::process::id()));
+        std::fs::write(&p, bytes).unwrap();
+        let mut src = Source::open(&p, Arc::new(AtomicBool::new(false))).unwrap();
+        let r = extract_thumbnail_heic(&mut src);
+        std::fs::remove_file(&p).ok();
+        r
+    }
+
+    #[test]
+    fn finds_thumbnail_item() {
+        let file = sample_heic(b"THUMBDATA");
+        let small = extract(&file, "ok").unwrap().expect("thumbnail");
+        // The rebuilt file carries exactly the thumbnail bytes in its mdat.
+        assert!(small.ends_with(b"THUMBDATA"));
+        assert!(small.windows(4).any(|w| w == b"hvcC"));
+    }
+
+    /// Truncated or scribbled-over files must never panic (that used to kill a worker thread).
+    #[test]
+    fn broken_files_do_not_panic() {
+        let good = sample_heic(b"THUMBDATA-THUMBDATA");
+        for cut in 0..good.len() {
+            let _ = extract(&good[..cut], "cut");
+        }
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..3000 {
+            let mut f = good.clone();
+            for _ in 0..1 + rnd() % 4 {
+                let i = (rnd() % f.len() as u64) as usize;
+                f[i] = match rnd() % 4 {
+                    0 => 0,
+                    1 => 0xFF,
+                    2 => 1,
+                    _ => rnd() as u8,
+                };
+            }
+            let _ = extract(&f, "fuzz");
+        }
+    }
+}

@@ -1,0 +1,701 @@
+//! Thumbnail + folder-listing cache in a single SQLite file on the local disk
+//! (app data folder). Nothing is ever written next to the photos.
+//!
+//! * A thumbnail is valid while the photo's path, size and modification time match.
+//! * Everything stored counts toward the cap (2 GB): thumbnail data of every format,
+//!   "could not make one" markers, per-row overhead and cached folder listings.
+//!   Least recently viewed folders go first.
+
+use crate::listing::Listing;
+use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Mutex;
+
+pub const LIMIT_BYTES: i64 = 2 * 1024 * 1024 * 1024;
+const MAX_DIR_ROWS: i64 = 20_000;
+/// Approximate SQLite cost of a row besides its blob and path (key, index entries, integers).
+const ROW_OVERHEAD: i64 = 96;
+
+pub struct Cache {
+    write: Mutex<Connection>,
+    read: Mutex<Connection>,
+    total: AtomicI64,
+    limit: i64,
+}
+
+fn row_bytes(path: &str, data: Option<&[u8]>) -> i64 {
+    data.map_or(0, |d| d.len() as i64) + path.len() as i64 * 2 + ROW_OVERHEAD
+}
+
+/// Both sums are answered from the (atime, bytes) indexes, never touching the
+/// image data, so this stays cheap even for a full 2 GB cache.
+const TOTAL_SQL: &str = "SELECT (SELECT COALESCE(SUM(bytes),0) FROM thumbs INDEXED BY thumbs_atime_bytes)
+     + (SELECT COALESCE(SUM(bytes),0) FROM dirs INDEXED BY dirs_atime_bytes)";
+
+fn listing_bytes(dir: &str, json: &str) -> i64 {
+    // UTF-8 byte lengths, same as `length(CAST(x AS BLOB))` in SQL.
+    json.len() as i64 + dir.len() as i64 + ROW_OVERHEAD
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ThumbState {
+    Missing,
+    Ready,
+    Failed,
+}
+
+pub struct NewThumb<'a> {
+    pub path: &'a str,
+    pub dir: &'a str,
+    pub size: u64,
+    pub mtime: i64,
+    /// None = could not make a thumbnail (remembered so we don't retry until the file changes)
+    pub jpeg: Option<&'a [u8]>,
+    /// Videos: duration in ms.
+    pub dur: Option<u64>,
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn open_conn(path: &Path) -> rusqlite::Result<Connection> {
+    let c = Connection::open(path)?;
+    c.busy_timeout(std::time::Duration::from_secs(5))?;
+    c.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=NORMAL;
+         PRAGMA cache_size=-16000;",
+    )?;
+    Ok(c)
+}
+
+impl Cache {
+    pub fn open(dir: &Path) -> rusqlite::Result<Self> {
+        Self::open_with_limit(dir, LIMIT_BYTES)
+    }
+
+    pub fn open_with_limit(dir: &Path, limit: i64) -> rusqlite::Result<Self> {
+        std::fs::create_dir_all(dir).ok();
+        let file = dir.join("cache.sqlite3");
+        let write = open_conn(&file)?;
+        write.execute_batch(
+            "CREATE TABLE IF NOT EXISTS thumbs(
+                path  TEXT PRIMARY KEY,
+                dir   TEXT NOT NULL,
+                size  INTEGER NOT NULL,
+                mtime INTEGER NOT NULL,
+                data  BLOB,
+                bytes INTEGER NOT NULL,
+                atime INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS thumbs_dir ON thumbs(dir);
+             DROP INDEX IF EXISTS thumbs_atime;
+             CREATE INDEX IF NOT EXISTS thumbs_atime_bytes ON thumbs(atime, bytes);
+             CREATE TABLE IF NOT EXISTS dirs(
+                path  TEXT PRIMARY KEY,
+                data  TEXT NOT NULL,
+                atime INTEGER NOT NULL
+             );",
+        )?;
+        // Older caches have no `bytes` column on dirs: add it and fill it once.
+        let has_bytes: bool = write
+            .prepare("SELECT 1 FROM pragma_table_info('dirs') WHERE name='bytes'")?
+            .exists([])?;
+        if !has_bytes {
+            write.execute_batch(
+                "ALTER TABLE dirs ADD COLUMN bytes INTEGER NOT NULL DEFAULT 0;
+                 UPDATE dirs SET bytes = length(CAST(data AS BLOB)) + length(CAST(path AS BLOB)) + 96;",
+            )?;
+        }
+        write.execute_batch("CREATE INDEX IF NOT EXISTS dirs_atime_bytes ON dirs(atime, bytes);")?;
+        // Older caches have no video duration column.
+        let has_dur: bool = write.prepare("SELECT 1 FROM pragma_table_info('thumbs') WHERE name='dur'")?.exists([])?;
+        if !has_dur {
+            write.execute_batch("ALTER TABLE thumbs ADD COLUMN dur INTEGER;")?;
+        }
+        // ...nor the video frame version (see `crate::thumb::VIDEO_FRAME_VERSION`).
+        let has_fver: bool = write.prepare("SELECT 1 FROM pragma_table_info('thumbs') WHERE name='fver'")?.exists([])?;
+        if !has_fver {
+            write.execute_batch("ALTER TABLE thumbs ADD COLUMN fver INTEGER;")?;
+        }
+        let total: i64 = write.query_row(TOTAL_SQL, [], |r| r.get(0))?;
+        let read = open_conn(&file)?;
+        Ok(Self { write: Mutex::new(write), read: Mutex::new(read), total: AtomicI64::new(total), limit })
+    }
+
+    pub fn limit(&self) -> i64 {
+        self.limit
+    }
+
+    pub fn total_bytes(&self) -> i64 {
+        self.total.load(Ordering::Relaxed)
+    }
+
+    pub fn get_listing(&self, dir: &str) -> Option<Listing> {
+        let c = self.read.lock().unwrap();
+        let s: Option<String> = c
+            .query_row("SELECT data FROM dirs WHERE path=?", [dir], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten();
+        s.and_then(|s| serde_json::from_str(&s).ok())
+    }
+
+    pub fn put_listing(&self, dir: &str, l: &Listing) {
+        let mut c = self.write.lock().unwrap();
+        let json = serde_json::to_string(l).unwrap_or_default();
+        let old: i64 = c
+            .query_row("SELECT bytes FROM dirs WHERE path=?", [dir], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or(0);
+        let bytes = listing_bytes(dir, &json);
+        if c
+            .execute(
+                "INSERT INTO dirs(path,data,atime,bytes) VALUES(?,?,?,?)
+                 ON CONFLICT(path) DO UPDATE SET data=excluded.data, atime=excluded.atime, bytes=excluded.bytes",
+                params![dir, json, now(), bytes],
+            )
+            .is_ok()
+        {
+            let delta = bytes - old;
+            if self.total.fetch_add(delta, Ordering::Relaxed) + delta > self.limit {
+                self.evict(&mut c);
+            }
+        }
+    }
+
+    /// Thumbnail state for every file of a folder, keyed by full path, checked against size+mtime.
+    /// Also marks the folder as recently used (protects it from eviction).
+    pub fn states_for_dir(&self, dir: &str) -> HashMap<String, (u64, i64, bool)> {
+        {
+            let c = self.write.lock().unwrap();
+            let t = now();
+            let _ = c.execute("UPDATE thumbs SET atime=? WHERE dir=? AND atime<?", params![t, dir, t - 60]);
+            let _ = c.execute("UPDATE dirs SET atime=? WHERE path=?", params![t, dir]);
+        }
+        self.rows_for_dir(dir)
+    }
+
+    /// Like `states_for_dir`, but only reads (doesn't count as viewing the folder).
+    fn rows_for_dir(&self, dir: &str) -> HashMap<String, (u64, i64, bool)> {
+        let c = self.read.lock().unwrap();
+        let mut out = HashMap::new();
+        if let Ok(mut st) = c.prepare_cached(
+            // A video recorded "without a frame" by an app that could not make frames
+            // yet counts as not done, so it is tried again once we can.
+            "SELECT path,size,mtime,data IS NOT NULL FROM thumbs WHERE dir=?1
+               AND NOT (data IS NULL AND dur IS NOT NULL AND COALESCE(fver,0) < ?2)",
+        ) {
+            if let Ok(rows) = st.query_map(params![dir, crate::thumb::VIDEO_FRAME_VERSION], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)?, r.get::<_, bool>(3)?))
+            }) {
+                for (p, s, m, ok) in rows.flatten() {
+                    out.insert(p, (s, m, ok));
+                }
+            }
+        }
+        out
+    }
+
+    /// Video durations (ms) stored for a folder.
+    pub fn durations_for_dir(&self, dir: &str) -> HashMap<String, u64> {
+        let c = self.read.lock().unwrap();
+        let mut out = HashMap::new();
+        if let Ok(mut st) = c.prepare_cached("SELECT path,dur FROM thumbs WHERE dir=? AND dur IS NOT NULL") {
+            if let Ok(rows) = st.query_map([dir], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
+                for (p, d) in rows.flatten() {
+                    out.insert(p, d.max(0) as u64);
+                }
+            }
+        }
+        out
+    }
+
+    /// How much of a folder's thumbnails are cached, judged only from the cache
+    /// (the folder listing and thumbnails as they were when last seen). Never
+    /// touches the folder itself.
+    pub fn folder_status(&self, dir: &str) -> FolderStatus {
+        match self.get_listing(dir) {
+            None => FolderStatus::None,
+            Some(l) => folder_status_of(dir, &l, &self.rows_for_dir(dir)),
+        }
+    }
+
+    pub fn get_thumb(&self, path: &str) -> Option<Vec<u8>> {
+        let c = self.read.lock().unwrap();
+        c.query_row("SELECT data FROM thumbs WHERE path=? AND data IS NOT NULL", [path], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    /// Stores a batch in one transaction, then evicts if over the limit.
+    pub fn put_thumbs(&self, items: &[NewThumb]) {
+        let mut c = self.write.lock().unwrap();
+        let t = now();
+        let mut delta = 0i64;
+        if let Ok(tx) = c.transaction() {
+            for it in items {
+                let old: i64 = tx
+                    .query_row("SELECT bytes FROM thumbs WHERE path=?", [it.path], |r| r.get(0))
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .unwrap_or(0);
+                let bytes = row_bytes(it.path, it.jpeg);
+                if tx
+                    .execute(
+                        "INSERT OR REPLACE INTO thumbs(path,dir,size,mtime,data,bytes,atime,dur,fver) VALUES(?,?,?,?,?,?,?,?,?)",
+                        params![
+                            it.path,
+                            it.dir,
+                            it.size as i64,
+                            it.mtime,
+                            it.jpeg,
+                            bytes,
+                            t,
+                            it.dur.map(|d| d as i64),
+                            it.dur.map(|_| crate::thumb::VIDEO_FRAME_VERSION)
+                        ],
+                    )
+                    .is_ok()
+                {
+                    delta += bytes - old;
+                }
+            }
+            if tx.commit().is_err() {
+                return;
+            }
+        }
+        let total = self.total.fetch_add(delta, Ordering::Relaxed) + delta;
+        if total > self.limit {
+            self.evict(&mut c);
+        }
+    }
+
+    /// Deletes the least recently viewed thumbnails (and old listings) until we are
+    /// at 90% of the limit, in one transaction. The total is counted once before and
+    /// once after (both from indexes); in between, the sizes of the deleted rows are
+    /// subtracted, so this never re-scans the cache. Called with the write lock held.
+    fn evict(&self, c: &mut Connection) {
+        let target = self.limit / 10 * 9;
+        let before = c.query_row(TOTAL_SQL, [], |r| r.get::<_, i64>(0)).unwrap_or(0);
+        let mut over = before - target;
+        let mut removed = 0usize;
+        if over > 0 {
+            let Ok(tx) = c.transaction() else { return };
+            // Listings beyond the row cap go first (cheap, rarely matters).
+            let extra: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(SUM(bytes),0) FROM (SELECT bytes FROM dirs INDEXED BY dirs_atime_bytes
+                     ORDER BY atime DESC LIMIT -1 OFFSET ?)",
+                    [MAX_DIR_ROWS],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if extra > 0 {
+                let _ = tx.execute(
+                    "DELETE FROM dirs WHERE path IN (SELECT path FROM dirs ORDER BY atime DESC LIMIT -1 OFFSET ?)",
+                    [MAX_DIR_ROWS],
+                );
+                over -= extra;
+            }
+            // Oldest thumbnails, walking the (atime, bytes) index only.
+            let mut victims: Vec<i64> = Vec::new();
+            if over > 0 {
+                if let Ok(mut st) = tx.prepare("SELECT rowid, bytes FROM thumbs INDEXED BY thumbs_atime_bytes ORDER BY atime") {
+                    if let Ok(mut rows) = st.query([]) {
+                        while over > 0 {
+                            let Ok(Some(r)) = rows.next() else { break };
+                            let (id, b): (i64, i64) = (r.get(0).unwrap_or(0), r.get(1).unwrap_or(0));
+                            victims.push(id);
+                            over -= b;
+                        }
+                    }
+                }
+                if let Ok(mut del) = tx.prepare("DELETE FROM thumbs WHERE rowid=?") {
+                    for id in &victims {
+                        let _ = del.execute([id]);
+                    }
+                }
+                removed = victims.len();
+            }
+            // Still over (almost no thumbnails left): drop old listings too.
+            if over > 0 {
+                let mut gone = Vec::new();
+                if let Ok(mut st) = tx.prepare("SELECT rowid, bytes FROM dirs INDEXED BY dirs_atime_bytes ORDER BY atime") {
+                    if let Ok(mut rows) = st.query([]) {
+                        while over > 0 {
+                            let Ok(Some(r)) = rows.next() else { break };
+                            gone.push(r.get::<_, i64>(0).unwrap_or(0));
+                            over -= r.get::<_, i64>(1).unwrap_or(0);
+                        }
+                    }
+                }
+                if let Ok(mut del) = tx.prepare("DELETE FROM dirs WHERE rowid=?") {
+                    for id in &gone {
+                        let _ = del.execute([id]);
+                    }
+                }
+            }
+            if tx.commit().is_err() {
+                return;
+            }
+        }
+        let after = c.query_row(TOTAL_SQL, [], |r| r.get::<_, i64>(0)).unwrap_or(0);
+        self.total.store(after, Ordering::Relaxed);
+        log::info!("cache: evicted {removed} thumbnails, {before} -> {after} bytes");
+    }
+
+    pub fn clear(&self) {
+        let c = self.write.lock().unwrap();
+        let _ = c.execute_batch("DELETE FROM thumbs; DELETE FROM dirs;");
+        let _ = c.execute_batch("VACUUM;");
+        self.total.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Cache status of one folder (its own photos, not subfolders).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FolderStatus {
+    /// Never opened, or no thumbnail cached yet.
+    None,
+    /// Some thumbnails cached.
+    Partial,
+    /// Every photo has its thumbnail (or is known to have none).
+    Full,
+    /// Opened before and has no photos we would make thumbnails for.
+    Empty,
+}
+
+pub fn folder_status_of(dir: &str, l: &Listing, rows: &HashMap<String, (u64, i64, bool)>) -> FolderStatus {
+    let (mut total, mut done) = (0usize, 0usize);
+    for f in &l.files {
+        let kind = crate::listing::image_kind(&f.name).unwrap_or(crate::listing::Kind::Other);
+        // Files we never read (e.g. HEIC on Windows, huge PNG) never get a thumbnail:
+        // they count neither way.
+        if crate::thumb::skip_reason(kind, f.size).is_some() {
+            continue;
+        }
+        total += 1;
+        let path = Path::new(dir).join(&f.name).to_string_lossy().into_owned();
+        if state_of(rows.get(&path), f.size, f.mtime) != ThumbState::Missing {
+            done += 1;
+        }
+    }
+    match done {
+        _ if total == 0 => FolderStatus::Empty,
+        0 => FolderStatus::None,
+        n if n == total => FolderStatus::Full,
+        _ => FolderStatus::Partial,
+    }
+}
+
+/// `size`/`mtime` unknown (names-only listing) means "trust the cached row for now";
+/// the background check with real sizes corrects it if the file changed.
+pub fn state_of(entry: Option<&(u64, i64, bool)>, size: Option<u64>, mtime: Option<i64>) -> ThumbState {
+    match entry {
+        Some(&(s, m, ok)) if size.is_none_or(|x| x == s) && mtime.is_none_or(|x| x == m) => {
+            if ok {
+                ThumbState::Ready
+            } else {
+                ThumbState::Failed
+            }
+        }
+        _ => ThumbState::Missing,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("pv-cache-{name}-{}", std::process::id()));
+        std::fs::remove_dir_all(&d).ok();
+        d
+    }
+
+    fn exact_total(c: &Cache) -> i64 {
+        c.write.lock().unwrap().query_row(TOTAL_SQL, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn roundtrip_and_validity() {
+        let dir = tmp("rt");
+        let c = Cache::open(&dir).unwrap();
+        c.put_thumbs(&[NewThumb { path: "/x/a.jpg", dir: "/x", size: 10, mtime: 5, jpeg: Some(b"abc"), dur: None }]);
+        let st = c.states_for_dir("/x");
+        assert_eq!(state_of(st.get("/x/a.jpg"), Some(10), Some(5)), ThumbState::Ready);
+        // Not listed yet: the cached row counts for now.
+        assert_eq!(state_of(st.get("/x/a.jpg"), None, None), ThumbState::Ready);
+        assert_eq!(state_of(st.get("/x/zz.jpg"), None, None), ThumbState::Missing);
+        assert_eq!(state_of(st.get("/x/a.jpg"), Some(11), Some(5)), ThumbState::Missing);
+        assert_eq!(c.get_thumb("/x/a.jpg").unwrap(), b"abc");
+        assert_eq!(c.total_bytes(), exact_total(&c));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn clear_removes_everything() {
+        let dir = tmp("clear");
+        let c = Cache::open(&dir).unwrap();
+        c.put_thumbs(&[NewThumb { path: "/x/a.jpg", dir: "/x", size: 1, mtime: 1, jpeg: Some(b"abc"), dur: None }]);
+        c.put_listing("/x", &Listing { dirs: vec!["sub".into()], files: vec![] });
+        assert!(c.total_bytes() > 0);
+        c.clear();
+        assert_eq!(c.total_bytes(), 0);
+        assert_eq!(exact_total(&c), 0);
+        assert!(c.get_thumb("/x/a.jpg").is_none());
+        assert!(c.get_listing("/x").is_none());
+        // Still usable afterwards, and reopening sees the same (empty) state.
+        c.put_thumbs(&[NewThumb { path: "/x/b.jpg", dir: "/x", size: 1, mtime: 1, jpeg: Some(b"z"), dur: None }]);
+        drop(c);
+        let c = Cache::open(&dir).unwrap();
+        assert!(c.get_thumb("/x/b.jpg").is_some());
+        assert_eq!(c.total_bytes(), exact_total(&c));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Everything counts toward the limit, failures and listings included, and eviction
+    /// removes the least recently used folder first.
+    #[test]
+    fn eviction_keeps_under_limit() {
+        let dir = tmp("evict");
+        let limit = 200_000;
+        let c = Cache::open_with_limit(&dir, limit).unwrap();
+        let blob = vec![7u8; 3000];
+        for folder in 0..10 {
+            let d = format!("/photos/{folder}");
+            let paths: Vec<String> = (0..10).map(|i| format!("{d}/{i}.heic")).collect();
+            let rows: Vec<NewThumb> = paths
+                .iter()
+                .enumerate()
+                .map(|(i, p)| NewThumb { path: p, dir: &d, size: 1, mtime: 1, jpeg: (i % 5 != 0).then_some(&blob[..]), dur: None })
+                .collect();
+            // Make older folders look older.
+            c.put_thumbs(&rows);
+            c.write.lock().unwrap().execute("UPDATE thumbs SET atime=? WHERE dir=?", params![folder, d]).unwrap();
+            c.put_listing(&d, &Listing { dirs: vec![], files: vec![] });
+        }
+        assert!(c.total_bytes() <= limit, "{} > {limit}", c.total_bytes());
+        assert_eq!(c.total_bytes(), exact_total(&c));
+        assert!(c.get_thumb("/photos/0/1.heic").is_none(), "oldest folder should be gone");
+        assert!(c.get_thumb("/photos/9/1.heic").is_some(), "newest folder should stay");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn concurrent_writers_keep_exact_total() {
+        let dir = tmp("conc");
+        let c = std::sync::Arc::new(Cache::open_with_limit(&dir, 400_000).unwrap());
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let c = c.clone();
+                std::thread::spawn(move || {
+                    let blob = vec![t as u8; 1000 + t * 100];
+                    for round in 0..30 {
+                        let d = format!("/t{t}");
+                        let paths: Vec<String> = (0..5).map(|i| format!("{d}/{}.jpg", (round * 5 + i) % 40)).collect();
+                        let rows: Vec<NewThumb> = paths
+                            .iter()
+                            .map(|p| NewThumb { path: p, dir: &d, size: 1, mtime: round, jpeg: Some(&blob[..]), dur: None })
+                            .collect();
+                        c.put_thumbs(&rows);
+                        if round % 7 == 0 {
+                            c.put_listing(&d, &Listing { dirs: vec![format!("r{round}")], files: vec![] });
+                        }
+                        let _ = c.states_for_dir(&d);
+                        let _ = c.get_thumb(&paths[0]);
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(c.total_bytes(), exact_total(&c));
+        assert!(c.total_bytes() <= 400_000);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The size sums must come from the small indexes, never from the image data.
+    #[test]
+    fn totals_use_covering_indexes() {
+        let dir = tmp("plan");
+        let c = Cache::open(&dir).unwrap();
+        let w = c.write.lock().unwrap();
+        let mut st = w.prepare(&format!("EXPLAIN QUERY PLAN {TOTAL_SQL}")).unwrap();
+        let plan: Vec<String> = st.query_map([], |r| r.get::<_, String>(3)).unwrap().flatten().collect();
+        let joined = plan.join(" | ");
+        assert!(joined.contains("COVERING INDEX thumbs_atime_bytes"), "{joined}");
+        assert!(joined.contains("COVERING INDEX dirs_atime_bytes"), "{joined}");
+        drop(st);
+        drop(w);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A big cache shrinks quickly (the old code re-counted all data every 500 rows,
+    /// holding the write lock for seconds on a 2 GB cache).
+    #[test]
+    fn eviction_of_large_cache_is_fast() {
+        let dir = tmp("bigevict");
+        let blob = vec![42u8; 40 * 1024];
+        {
+            let c = Cache::open_with_limit(&dir, i64::MAX).unwrap();
+            for batch in 0..60 {
+                let d = format!("/big/{batch}");
+                let paths: Vec<String> = (0..100).map(|i| format!("{d}/IMG_{i:04}.HEIC")).collect();
+                let rows: Vec<NewThumb> =
+                    paths.iter().map(|p| NewThumb { path: p, dir: &d, size: 1, mtime: 1, jpeg: Some(&blob[..]), dur: None }).collect();
+                c.put_thumbs(&rows);
+                c.write.lock().unwrap().execute("UPDATE thumbs SET atime=? WHERE dir=?", params![batch, d]).unwrap();
+            }
+        }
+        // ~240 MB of thumbnails; now pretend the limit is 100 MB.
+        let limit = 100 * 1024 * 1024;
+        let c = Cache::open_with_limit(&dir, limit).unwrap();
+        assert!(c.total_bytes() > 2 * limit);
+        let t = std::time::Instant::now();
+        c.put_thumbs(&[NewThumb { path: "/new/a.jpg", dir: "/new", size: 1, mtime: 1, jpeg: Some(b"x"), dur: None }]);
+        let took = t.elapsed();
+        eprintln!("eviction of ~240 MB cache took {took:?}");
+        // Old algorithm: ~370 ms here; new: ~40 ms.
+        assert!(took < std::time::Duration::from_millis(250), "eviction took {took:?}");
+        assert!(c.total_bytes() <= limit / 10 * 9, "{}", c.total_bytes());
+        assert_eq!(c.total_bytes(), exact_total(&c));
+        assert!(c.get_thumb("/big/0/IMG_0000.HEIC").is_none());
+        assert!(c.get_thumb("/big/59/IMG_0000.HEIC").is_some());
+        assert!(c.get_thumb("/new/a.jpg").is_some());
+        drop(c);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Listing sizes are counted in bytes on both sides (Japanese names are 3 bytes/char).
+    #[test]
+    fn listing_bytes_match_sql_for_japanese_names() {
+        let dir = tmp("jp");
+        let c = Cache::open(&dir).unwrap();
+        let l = Listing {
+            dirs: vec!["旅行".into()],
+            files: vec![crate::listing::FileEntry { name: "写真_一枚目.jpg".into(), size: Some(1), mtime: Some(1) }],
+        };
+        for _ in 0..5 {
+            c.put_listing("/写真/アルバム", &l);
+        }
+        assert_eq!(c.total_bytes(), exact_total(&c));
+        let sql_bytes: i64 = c
+            .write
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT length(CAST(data AS BLOB)) + length(CAST(path AS BLOB)) + 96 FROM dirs",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(c.total_bytes(), sql_bytes);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Caches written by the previous version (no `bytes` on dirs) are upgraded in place.
+    #[test]
+    fn old_cache_is_migrated() {
+        let dir = tmp("migrate");
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let c = Connection::open(dir.join("cache.sqlite3")).unwrap();
+            c.execute_batch(
+                "CREATE TABLE thumbs(path TEXT PRIMARY KEY, dir TEXT NOT NULL, size INTEGER NOT NULL,
+                   mtime INTEGER NOT NULL, data BLOB, bytes INTEGER NOT NULL, atime INTEGER NOT NULL);
+                 CREATE INDEX thumbs_atime ON thumbs(atime);
+                 CREATE TABLE dirs(path TEXT PRIMARY KEY, data TEXT NOT NULL, atime INTEGER NOT NULL);
+                 INSERT INTO dirs VALUES('/写真', '{\"dirs\":[],\"files\":[]}', 1);
+                 INSERT INTO thumbs VALUES('/写真/a.jpg', '/写真', 1, 1, x'0102', 2, 1);",
+            )
+            .unwrap();
+        }
+        let c = Cache::open(&dir).unwrap();
+        assert_eq!(c.total_bytes(), exact_total(&c));
+        assert_eq!(c.total_bytes(), 2 + listing_bytes("/写真", "{\"dirs\":[],\"files\":[]}"));
+        assert!(c.get_listing("/写真").is_some());
+        // The video duration column was added: old rows have none, new ones keep theirs.
+        assert!(c.durations_for_dir("/写真").is_empty());
+        c.put_thumbs(&[
+            NewThumb { path: "/写真/v.MOV", dir: "/写真", size: 9, mtime: 9, jpeg: Some(b"f"), dur: Some(83_500) },
+            NewThumb { path: "/写真/w.mp4", dir: "/写真", size: 9, mtime: 9, jpeg: None, dur: Some(2_000) },
+        ]);
+        let d = c.durations_for_dir("/写真");
+        assert_eq!((d.len(), d["/写真/v.MOV"], d["/写真/w.mp4"]), (2, 83_500, 2_000));
+        // A video stored without a frame counts as done for this version...
+        let st = c.states_for_dir("/写真");
+        assert_eq!(st.get("/写真/w.mp4"), Some(&(9, 9, false)));
+        // ...but one stored by a version that could not make frames is tried again
+        // (only matters where this version can, i.e. macOS today).
+        c.write.lock().unwrap().execute("UPDATE thumbs SET fver=NULL WHERE path='/写真/w.mp4'", []).unwrap();
+        let st = c.states_for_dir("/写真");
+        assert_eq!(st.contains_key("/写真/w.mp4"), crate::thumb::VIDEO_FRAME_VERSION == 0);
+        assert!(st.contains_key("/写真/v.MOV"), "made frames stay");
+        assert!(st.contains_key("/写真/a.jpg"), "photos are not affected");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Judged only from the cache: the folders here don't even exist on disk.
+    #[test]
+    fn folder_status_from_cache_only() {
+        use crate::listing::FileEntry;
+        let dir = tmp("status");
+        let c = Cache::open(&dir).unwrap();
+        let d = "/nowhere/写真";
+        assert_eq!(c.folder_status(d), FolderStatus::None, "never opened");
+        let e = |n: &str, s: Option<u64>| FileEntry { name: n.into(), size: s, mtime: s.map(|s| s as i64) };
+        let mut l = Listing { dirs: vec!["sub".into()], files: vec![e("a.jpg", Some(1)), e("b.jpg", None), e("c.png", Some(3))] };
+        c.put_listing(d, &l);
+        assert_eq!(c.folder_status(d), FolderStatus::None, "nothing cached yet");
+        let p = |n: &str| Path::new(d).join(n).to_string_lossy().into_owned();
+        let (pa, pb, pc) = (p("a.jpg"), p("b.jpg"), p("c.png"));
+        c.put_thumbs(&[NewThumb { path: &pa, dir: d, size: 1, mtime: 1, jpeg: Some(b"a"), dur: None }]);
+        assert_eq!(c.folder_status(d), FolderStatus::Partial);
+        // b's size is unknown in the listing: the cached row counts. c "could not be made" counts too.
+        c.put_thumbs(&[
+            NewThumb { path: &pb, dir: d, size: 2, mtime: 2, jpeg: Some(b"b"), dur: None },
+            NewThumb { path: &pc, dir: d, size: 3, mtime: 3, jpeg: None, dur: None },
+        ]);
+        assert_eq!(c.folder_status(d), FolderStatus::Full);
+        // a changed since its thumbnail was made.
+        l.files[0] = e("a.jpg", Some(9));
+        c.put_listing(d, &l);
+        assert_eq!(c.folder_status(d), FolderStatus::Partial);
+        // A huge PNG is never read: it counts neither way.
+        l.files[0] = e("a.jpg", Some(1));
+        let huge = Some(crate::reader::MAX_FULL_READ + 1);
+        l.files.push(e("huge.png", huge));
+        c.put_listing(d, &l);
+        assert_eq!(c.folder_status(d), FolderStatus::Full);
+        // ...so a folder of only such files has no mark, even with no thumbnail at all
+        // (also what HEIC-only folders look like on Windows).
+        let only = Listing { dirs: vec![], files: vec![e("huge.png", huge), e("huge2.tif", huge)] };
+        c.put_listing("/nowhere/only-huge", &only);
+        assert_eq!(c.folder_status("/nowhere/only-huge"), FolderStatus::Empty);
+        let mixed = Listing { dirs: vec![], files: vec![e("huge.png", huge), e("new.jpg", Some(1))] };
+        c.put_listing("/nowhere/mixed", &mixed);
+        assert_eq!(c.folder_status("/nowhere/mixed"), FolderStatus::None, "no thumbnail yet: not partial");
+        // Evicted / cleared thumbnails: back to "none".
+        c.clear();
+        c.put_listing(d, &l);
+        assert_eq!(c.folder_status(d), FolderStatus::None);
+        c.put_listing("/nowhere/empty", &Listing { dirs: vec!["x".into()], files: vec![] });
+        assert_eq!(c.folder_status("/nowhere/empty"), FolderStatus::Empty);
+        assert_eq!(serde_json::to_string(&FolderStatus::Partial).unwrap(), "\"partial\"");
+        std::fs::remove_dir_all(dir).ok();
+    }
+}

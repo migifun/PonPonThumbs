@@ -1,0 +1,467 @@
+//! Videos (MOV / MP4 / M4V): duration and one still frame, reading as little as possible.
+//!
+//! A video file is mostly `mdat` (the frames); the index (`moov`) says where each
+//! frame is. We:
+//!
+//! 1. walk the top-level boxes (one small read each; `moov` is often at the end),
+//! 2. read `moov` (tens of KB for a short clip),
+//! 3. find the first key frame of the video track and read just that frame,
+//! 4. for HEVC (iPhone): wrap frame + decoder settings as a tiny HEIC still and let
+//!    the OS decoder make the thumbnail (same as for HEIC photos).
+//!
+//! Only reads the source file.
+
+use crate::heif::{be16, be32, ben, boxes};
+use crate::reader::Source;
+use std::io;
+
+/// Bigger `moov` boxes (very long recordings) are not read.
+pub const MAX_MOOV: u64 = 8 * 1024 * 1024;
+/// Bigger key frames are not read.
+pub const MAX_FRAME: u64 = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VideoInfo {
+    pub duration_ms: u64,
+    /// Sample entry type of the video track, e.g. `hvc1`, `avc1`.
+    pub codec: [u8; 4],
+    pub width: u32,
+    pub height: u32,
+    /// Clockwise rotation from the track matrix (0, 90, 180, 270), applied after `mirror`.
+    pub rotation: u16,
+    /// Flipped left-right (selfie-style recordings), before the rotation.
+    pub mirror: bool,
+    /// Decoder configuration box (`hvcC` / `avcC`) including its 8-byte header.
+    pub config: Vec<u8>,
+    /// (offset, size) of the first key frame in the file.
+    pub keyframe: Option<(u64, u64)>,
+}
+
+fn child<'a>(b: &'a [u8], typ: &[u8; 4]) -> Option<&'a [u8]> {
+    boxes(b).into_iter().find(|(t, _, _)| t == typ).map(|(_, s, e)| &b[s..e])
+}
+
+fn path<'a>(b: &'a [u8], p: &[&[u8; 4]]) -> Option<&'a [u8]> {
+    p.iter().try_fold(b, |b, t| child(b, t))
+}
+
+/// Finds the top-level `moov` box: (payload offset, payload length).
+fn find_moov(src: &mut Source) -> io::Result<Option<(u64, u64)>> {
+    let mut pos = 0u64;
+    for _ in 0..32 {
+        let h = src.read_range(pos, 16)?;
+        if h.len() < 8 {
+            break;
+        }
+        let mut size = be32(&h, 0).unwrap() as u64;
+        let mut hdr = 8;
+        if size == 1 {
+            size = ben(&h, 8, 8).unwrap_or(0);
+            hdr = 16;
+        } else if size == 0 {
+            size = src.size.saturating_sub(pos);
+        }
+        if size < hdr {
+            break;
+        }
+        if &h[4..8] == b"moov" {
+            return Ok(Some((pos + hdr, size - hdr)));
+        }
+        let Some(next) = pos.checked_add(size) else { break };
+        pos = next;
+    }
+    Ok(None)
+}
+
+/// Reads the index and returns what we need. `Ok(None)` = not a video we understand.
+pub fn probe(src: &mut Source) -> io::Result<Option<VideoInfo>> {
+    let Some((start, len)) = find_moov(src)? else { return Ok(None) };
+    if len > MAX_MOOV {
+        return Ok(None);
+    }
+    let moov = src.read_range(start, len as usize)?;
+    Ok(parse_moov(&moov))
+}
+
+pub fn parse_moov(moov: &[u8]) -> Option<VideoInfo> {
+    let mvhd = child(moov, b"mvhd")?;
+    let (timescale, duration) = match mvhd.first()? {
+        1 => (be32(mvhd, 20)? as u64, ben(mvhd, 24, 8)?),
+        _ => (be32(mvhd, 12)? as u64, be32(mvhd, 16)? as u64),
+    };
+    let duration_ms = if timescale > 0 { duration.saturating_mul(1000) / timescale } else { 0 };
+    for (t, s, e) in boxes(moov) {
+        if &t != b"trak" {
+            continue;
+        }
+        let trak = &moov[s..e];
+        let hdlr = path(trak, &[b"mdia", b"hdlr"])?;
+        if hdlr.get(8..12) != Some(b"vide") {
+            continue;
+        }
+        let stbl = path(trak, &[b"mdia", b"minf", b"stbl"])?;
+        let stsd = child(stbl, b"stsd")?;
+        // FullBox(4) + entry_count(4), then the first sample entry box.
+        let entry_box = stsd.get(8..)?;
+        let (codec, es, ee) = boxes(entry_box).into_iter().next()?;
+        let entry = &entry_box[es..ee];
+        // VisualSampleEntry: 6 reserved + 2 index + 16 pre-defined, then width/height.
+        let width = be16(entry, 24)?;
+        let height = be16(entry, 26)?;
+        let config = boxes(entry.get(78..)?)
+            .into_iter()
+            .find(|(t, _, _)| t == b"hvcC" || t == b"avcC")
+            .map(|(_, s, e)| entry[78 + s - 8..78 + e].to_vec())
+            .unwrap_or_default();
+        let (rotation, mirror) = child(trak, b"tkhd").map(orientation_of).unwrap_or((0, false));
+        let keyframe = keyframe(stbl);
+        return Some(VideoInfo { duration_ms, codec, width, height, rotation, mirror, config, keyframe });
+    }
+    None
+}
+
+/// Orientation from the tkhd matrix `{a b u / c d v / x y w}` (points are row
+/// vectors: p' = p·M). Only right angles, optionally mirrored: a mirrored matrix
+/// is a left-right flip followed by the rotation of `[-a -b / c d]`.
+fn orientation_of(tkhd: &[u8]) -> (u16, bool) {
+    let off = if tkhd.first() == Some(&1) { 4 + 8 + 8 + 4 + 4 + 8 } else { 4 + 4 + 4 + 4 + 4 + 4 };
+    // + reserved(8) + layer(2) + alt group(2) + volume(2) + reserved(2)
+    let m = off + 16;
+    let v = |k: usize| be32(tkhd, m + 4 * k).map(|x| (x as i32).signum());
+    let (Some(a), Some(b), Some(c), Some(d)) = (v(0), v(1), v(3), v(4)) else { return (0, false) };
+    let mirror = a * d - b * c < 0;
+    let (a, b) = if mirror { (-a, -b) } else { (a, b) };
+    let rotation = match (a, b) {
+        (0, 1) => 90,
+        (-1, 0) => 180,
+        (0, -1) => 270,
+        _ => 0,
+    };
+    (rotation, mirror)
+}
+
+/// Location of the first sync sample (or the first sample if every sample is a sync sample).
+fn keyframe(stbl: &[u8]) -> Option<(u64, u64)> {
+    let sample = match child(stbl, b"stss") {
+        Some(stss) if be32(stss, 4)? > 0 => be32(stss, 8)?, // 1-based
+        _ => 1,
+    };
+    let stsz = child(stbl, b"stsz")?;
+    let fixed = be32(stsz, 4)?;
+    let count = be32(stsz, 8)?;
+    if sample == 0 || sample > count {
+        return None;
+    }
+    let size_of = |n: u32| -> Option<u64> {
+        if fixed != 0 {
+            Some(fixed as u64)
+        } else {
+            be32(stsz, 12 + 4 * (n as usize - 1)).map(|s| s as u64)
+        }
+    };
+    // Chunk offsets.
+    let (chunks, wide) = match (child(stbl, b"stco"), child(stbl, b"co64")) {
+        (Some(c), _) => (c, false),
+        (None, Some(c)) => (c, true),
+        _ => return None,
+    };
+    let nchunks = be32(chunks, 4)?;
+    let chunk_off = |c: u32| -> Option<u64> {
+        if c == 0 || c > nchunks {
+            return None;
+        }
+        if wide {
+            ben(chunks, 8 + 8 * (c as usize - 1), 8)
+        } else {
+            be32(chunks, 8 + 4 * (c as usize - 1)).map(|o| o as u64)
+        }
+    };
+    // Sample-to-chunk runs: (first_chunk, samples_per_chunk).
+    let stsc = child(stbl, b"stsc")?;
+    let runs: Vec<(u32, u32)> = (0..be32(stsc, 4)? as usize)
+        .map_while(|i| Some((be32(stsc, 8 + 12 * i)?, be32(stsc, 12 + 12 * i)?)))
+        .collect();
+    let mut first_sample = 1u32; // first sample in the current chunk
+    for (k, &(first_chunk, per)) in runs.iter().enumerate() {
+        let next_chunk = runs.get(k + 1).map_or(nchunks + 1, |r| r.0);
+        if per == 0 || next_chunk <= first_chunk {
+            return None;
+        }
+        let n = next_chunk - first_chunk;
+        let in_run = n.checked_mul(per)?;
+        if sample < first_sample.checked_add(in_run)? {
+            let idx = (sample - first_sample) / per;
+            let chunk = first_chunk + idx;
+            let first_in_chunk = first_sample + idx * per;
+            let before = sample - first_in_chunk; // samples before ours in its chunk
+            let off = chunk_off(chunk)?;
+            let off = if fixed != 0 {
+                off.checked_add((fixed as u64).checked_mul(before as u64)?)?
+            } else {
+                // Each size is read from the index itself, so a real file can't have
+                // more than it holds; a bogus one must not make us loop for long.
+                if before > 1_000_000 {
+                    return None;
+                }
+                (first_in_chunk..sample).try_fold(off, |o, s| o.checked_add(size_of(s)?))?
+            };
+            return Some((off, size_of(sample)?));
+        }
+        first_sample = first_sample.checked_add(in_run)?;
+    }
+    None
+}
+
+/// Key frame as a one-image HEIF file the OS decoder can make a thumbnail from.
+pub fn frame_as_heic(info: &VideoInfo, frame: &[u8]) -> Option<Vec<u8>> {
+    let item_type = match (&info.codec, info.config.get(4..8)) {
+        (b"hvc1" | b"hev1", Some(b"hvcC")) => b"hvc1",
+        (b"avc1" | b"avc3", Some(b"avcC")) => b"avc1",
+        _ => return None,
+    };
+    let mut ispe = vec![0, 0, 0, 0];
+    ispe.extend_from_slice(&info.width.to_be_bytes());
+    ispe.extend_from_slice(&info.height.to_be_bytes());
+    let mut ispe_box = Vec::new();
+    crate::heif::put_box(&mut ispe_box, b"ispe", &ispe);
+    let mut props = vec![info.config.clone(), ispe_box];
+    // Transformations apply in the order listed: mirror first, then rotate.
+    if info.mirror {
+        // imir mode 1 = left-right flip (mode 0 is top-bottom). Checked against
+        // ImageIO with a real clip: [imir 1, irot] == rotate(flip_left_right(frame)).
+        let mut imir = Vec::new();
+        crate::heif::put_box(&mut imir, b"imir", &[1]);
+        props.push(imir);
+    }
+    if info.rotation != 0 {
+        // HEIF irot is counter-clockwise in steps of 90°.
+        let mut irot = Vec::new();
+        crate::heif::put_box(&mut irot, b"irot", &[((360 - info.rotation) / 90 % 4) as u8]);
+        props.push(irot);
+    }
+    Some(crate::heif::build_heif(item_type, &props, frame))
+}
+
+/// Reads the first key frame. `Ok(None)` if there is none we can read cheaply.
+pub fn read_keyframe(src: &mut Source, info: &VideoInfo) -> io::Result<Option<Vec<u8>>> {
+    let Some((off, len)) = info.keyframe else { return Ok(None) };
+    if len == 0 || len > MAX_FRAME || off.saturating_add(len) > src.size {
+        return Ok(None);
+    }
+    Ok(Some(src.read_range(off, len as usize)?))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::heif::put_box;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    fn full_box(typ: &[u8; 4], version: u8, body: &[u8]) -> Vec<u8> {
+        let mut b = vec![version, 0, 0, 0];
+        b.extend_from_slice(body);
+        let mut out = Vec::new();
+        put_box(&mut out, typ, &b);
+        out
+    }
+    fn boxed(typ: &[u8; 4], parts: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        put_box(&mut out, typ, &parts.concat());
+        out
+    }
+    fn u32s(v: &[u32]) -> Vec<u8> {
+        v.iter().flat_map(|x| x.to_be_bytes()).collect()
+    }
+
+    /// A small MOV-like file: `mdat` (frames) first, `moov` (index) at the end, like
+    /// phone recordings. 3 chunks of 2 samples; sync samples 3 and 5.
+    /// Returns (file, offset of sample 3, size of sample 3).
+    pub(crate) fn sample_video(mdat_len: usize, rotation_90: bool, co64: bool) -> (Vec<u8>, u64, u64) {
+        let sizes = [100u32, 200, 300, 400, 500, 600];
+        let mut ftyp = Vec::new();
+        put_box(&mut ftyp, b"ftyp", b"qt  \0\0\0\0qt  ");
+        let mut mdat_body = vec![0u8; mdat_len];
+        let data_start = (ftyp.len() + 8) as u64;
+        // chunk offsets inside mdat
+        let chunk_rel = [0u64, 1000, 3000];
+        for (i, &c) in chunk_rel.iter().enumerate() {
+            let mut o = c as usize;
+            for s in &sizes[i * 2..i * 2 + 2] {
+                for b in &mut mdat_body[o..o + *s as usize] {
+                    *b = (*s / 100) as u8;
+                }
+                o += *s as usize;
+            }
+        }
+        let mut mdat = Vec::new();
+        put_box(&mut mdat, b"mdat", &mdat_body);
+
+        let mvhd = full_box(b"mvhd", 0, &u32s(&[0, 0, 600, 600 * 83 + 300]));
+        // tkhd v0: times, id, reserved, duration, reserved(8), layer/alt/vol/res(8), matrix
+        let (a, b) = if rotation_90 { (0u32, 0x0001_0000u32) } else { (0x0001_0000, 0) };
+        let c = if rotation_90 { (-0x0001_0000i32) as u32 } else { 0 };
+        let d = if rotation_90 { 0 } else { 0x0001_0000 };
+        let mut tk = u32s(&[0, 0, 1, 0, 0, 0, 0, 0, 0]);
+        tk.extend(u32s(&[a, b, 0, c, d, 0, 0, 0, 0x4000_0000]));
+        tk.extend(u32s(&[1920 << 16, 1080 << 16]));
+        let tkhd = full_box(b"tkhd", 0, &tk);
+        let mut hd = vec![0u8; 4];
+        hd.extend_from_slice(b"vide");
+        hd.extend_from_slice(&[0u8; 13]);
+        let hdlr = full_box(b"hdlr", 0, &hd);
+        // avc1 sample entry with an avcC child
+        let mut entry = vec![0u8; 6];
+        entry.extend_from_slice(&[0, 1]);
+        entry.extend_from_slice(&[0u8; 16]);
+        entry.extend_from_slice(&1920u16.to_be_bytes());
+        entry.extend_from_slice(&1080u16.to_be_bytes());
+        entry.extend_from_slice(&[0u8; 50]);
+        assert_eq!(entry.len(), 78);
+        put_box(&mut entry, b"avcC", &[1, 0x64, 0, 0x28, 0xFF, 0xE0, 0x00]);
+        let mut sample_entry = Vec::new();
+        put_box(&mut sample_entry, b"avc1", &entry);
+        let mut sd = u32s(&[1]);
+        sd.extend(sample_entry);
+        let stsd = full_box(b"stsd", 0, &sd);
+        let stss = full_box(b"stss", 0, &u32s(&[2, 3, 5]));
+        let mut sz = u32s(&[0, 6]);
+        sz.extend(u32s(&sizes));
+        let stsz = full_box(b"stsz", 0, &sz);
+        let stsc = full_box(b"stsc", 0, &u32s(&[1, 1, 2, 1]));
+        let chunks = if co64 {
+            let mut v = u32s(&[3]);
+            for c in chunk_rel {
+                v.extend((data_start + c).to_be_bytes());
+            }
+            full_box(b"co64", 0, &v)
+        } else {
+            let mut v = vec![3u32];
+            v.extend(chunk_rel.iter().map(|c| (data_start + c) as u32));
+            full_box(b"stco", 0, &u32s(&v))
+        };
+        let stbl = boxed(b"stbl", &[stsd, stss, stsz, stsc, chunks]);
+        let minf = boxed(b"minf", &[stbl]);
+        let mdhd = full_box(b"mdhd", 0, &u32s(&[0, 0, 600, 0, 0]));
+        let mdia = boxed(b"mdia", &[mdhd, hdlr, minf]);
+        let trak = boxed(b"trak", &[tkhd, mdia]);
+        let moov = boxed(b"moov", &[mvhd, trak]);
+        let file = [ftyp, mdat, moov].concat();
+        (file, data_start + 1000, 300)
+    }
+
+    fn open(bytes: &[u8], name: &str) -> (Source, std::path::PathBuf) {
+        let p = std::env::temp_dir().join(format!("pv-video-{name}-{}", std::process::id()));
+        std::fs::write(&p, bytes).unwrap();
+        (Source::open(&p, Arc::new(AtomicBool::new(false))).unwrap(), p)
+    }
+
+    #[test]
+    fn finds_duration_rotation_and_first_keyframe() {
+        for co64 in [false, true] {
+            let (file, off, len) = sample_video(8 << 20, true, co64);
+            let (mut src, p) = open(&file, &format!("probe{co64}"));
+            let info = probe(&mut src).unwrap().unwrap();
+            assert_eq!(info.duration_ms, 83_500);
+            assert_eq!(&info.codec, b"avc1");
+            assert_eq!((info.width, info.height, info.rotation), (1920, 1080, 90));
+            assert_eq!(info.config.get(4..8), Some(&b"avcC"[..]));
+            assert_eq!(info.keyframe, Some((off, len)));
+            let frame = read_keyframe(&mut src, &info).unwrap().unwrap();
+            assert_eq!(frame, vec![3u8; 300], "sample 3 is the first sync sample");
+            // An 8 MB file: only the box headers, the index and the frame are read.
+            assert!(src.bytes_read < 100 * 1024, "read {} bytes", src.bytes_read);
+            let still = frame_as_heic(&info, &frame).unwrap();
+            assert_eq!(&still[4..12], b"ftypavci");
+            std::fs::remove_file(p).ok();
+        }
+    }
+
+    #[test]
+    fn broken_videos_do_not_panic() {
+        let (file, _, _) = sample_video(8192, false, false);
+        let moov_at = file.windows(4).position(|w| w == b"moov").unwrap() - 4;
+        let moov = &file[moov_at + 8..];
+        assert_eq!(parse_moov(moov).unwrap().rotation, 0);
+        // Every truncation and some corruption of the index.
+        for cut in 0..moov.len() {
+            let _ = parse_moov(&moov[..cut]);
+        }
+        for i in 0..moov.len() {
+            let mut m = moov.to_vec();
+            m[i] ^= 0xA5;
+            let _ = parse_moov(&m);
+            m[i] = 0xFF;
+            let _ = parse_moov(&m);
+        }
+        // Not a video at all / empty.
+        let (mut src, p) = open(b"hello, not a video", "junk");
+        assert!(probe(&mut src).unwrap().is_none());
+        std::fs::remove_file(p).ok();
+        let (mut src, p) = open(b"", "empty");
+        assert!(probe(&mut src).unwrap().is_none());
+        std::fs::remove_file(p).ok();
+    }
+
+    fn tkhd_with(m: [i32; 4]) -> Vec<u8> {
+        let [a, b, c, d] = m;
+        let mut tk = u32s(&[0, 0, 1, 0, 0, 0, 0, 0, 0]);
+        tk.extend(u32s(&[a as u32, b as u32, 0, c as u32, d as u32, 0, 0, 0, 0x4000_0000]));
+        let full = full_box(b"tkhd", 0, &tk);
+        full[8..].to_vec()
+    }
+
+    #[test]
+    fn orientation_with_and_without_mirroring() {
+        const ONE: i32 = 0x0001_0000;
+        assert_eq!(orientation_of(&tkhd_with([ONE, 0, 0, ONE])), (0, false));
+        assert_eq!(orientation_of(&tkhd_with([0, ONE, -ONE, 0])), (90, false));
+        assert_eq!(orientation_of(&tkhd_with([-ONE, 0, 0, -ONE])), (180, false));
+        assert_eq!(orientation_of(&tkhd_with([0, -ONE, ONE, 0])), (270, false));
+        // Left-right flip only (front camera), and flip + 90°.
+        assert_eq!(orientation_of(&tkhd_with([-ONE, 0, 0, ONE])), (0, true));
+        assert_eq!(orientation_of(&tkhd_with([0, -ONE, -ONE, 0])), (90, true));
+        assert_eq!(orientation_of(&tkhd_with([ONE, 0, 0, -ONE])), (180, true));
+        // The still gets the flip first, then the rotation.
+        let (file, _, _) = sample_video(8192, true, false);
+        let moov_at = file.windows(4).position(|w| w == b"moov").unwrap() - 4;
+        let mut info = parse_moov(&file[moov_at + 8..]).unwrap();
+        info.mirror = true;
+        let heif = frame_as_heic(&info, b"frame").unwrap();
+        let at = |t: &[u8]| heif.windows(4).position(|w| w == t).unwrap();
+        assert!(at(b"imir") < at(b"irot"));
+        assert_eq!(heif[at(b"imir") + 4], 1, "left-right");
+    }
+
+    /// A bogus index must not make us count through billions of samples.
+    #[test]
+    fn huge_sample_numbers_are_cheap() {
+        let stbl = |fixed: u32, sample: u32, per: u32| -> Vec<u8> {
+            let stss = full_box(b"stss", 0, &u32s(&[1, sample]));
+            let stsz = full_box(b"stsz", 0, &u32s(&[fixed, u32::MAX]));
+            let stsc = full_box(b"stsc", 0, &u32s(&[1, 1, per, 1]));
+            let stco = full_box(b"stco", 0, &u32s(&[1, 1000]));
+            [stss, stsz, stsc, stco].concat()
+        };
+        let t = std::time::Instant::now();
+        // Fixed-size samples: computed, not counted.
+        assert_eq!(keyframe(&stbl(100, 4_000_000_000, 4_000_000_000)), Some((1000 + 100 * 3_999_999_999, 100)));
+        // Variable sizes with no table behind them: gives up at once.
+        assert_eq!(keyframe(&stbl(0, 4_000_000_000, 4_000_000_000)), None);
+        assert!(t.elapsed() < std::time::Duration::from_millis(200), "{:?}", t.elapsed());
+    }
+
+    /// Fragmented MP4 and the like: no duration in the index means "unknown", not 0:00.
+    #[test]
+    fn zero_duration_is_unknown() {
+        let (mut file, _, _) = sample_video(8192, false, false);
+        let at = file.windows(4).position(|w| w == b"mvhd").unwrap() + 4;
+        file[at + 16..at + 20].copy_from_slice(&0u32.to_be_bytes()); // duration
+        let (mut src, p) = open(&file, "nodur");
+        assert_eq!(probe(&mut src).unwrap().unwrap().duration_ms, 0);
+        let (mut src, _) = (Source::open(&p, Arc::new(AtomicBool::new(false))).unwrap(), ());
+        let (_, dur) = crate::thumb::video(&mut src).unwrap();
+        assert_eq!(dur, None);
+        std::fs::remove_file(p).ok();
+    }
+}

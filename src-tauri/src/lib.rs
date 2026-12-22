@@ -1,0 +1,405 @@
+//! PonPonThumbs backend.
+//!
+//! The photo folders are only ever read. Thumbnails and folder listings are cached in
+//! the app's own data folder on the local disk.
+
+pub mod cache;
+pub mod heif;
+#[cfg(target_os = "macos")]
+pub mod imageio;
+pub mod listing;
+pub mod reader;
+pub mod scheduler;
+pub mod thumb;
+pub mod video;
+
+use cache::{Cache, ThumbState};
+use listing::Listing;
+use scheduler::{Item, Scheduler};
+use serde::Serialize;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use tauri::{AppHandle, Emitter, Manager, State};
+
+struct AppState {
+    cache: Arc<Cache>,
+    sched: Scheduler,
+}
+
+#[derive(Serialize, Clone)]
+struct FileOut {
+    path: String,
+    name: String,
+    /// null = not known yet (the folder was read by names only)
+    size: Option<u64>,
+    mtime: Option<i64>,
+    /// 0 = not yet, 1 = ready, 2 = failed (for videos: no frame, shown as a video tile)
+    state: u8,
+    video: bool,
+    /// Videos: duration in ms, once known.
+    dur: Option<u64>,
+}
+
+#[derive(Serialize, Clone)]
+struct ListingOut {
+    gen: u64,
+    path: String,
+    dirs: Vec<String>,
+    files: Vec<FileOut>,
+    /// true = from the local cache (may be outdated); false = just read from the folder
+    cached: bool,
+    list_ms: u64,
+    /// Thumbnail results with a higher `seq` happened after this listing was made.
+    seq: u64,
+}
+
+#[derive(Serialize, Clone)]
+struct OpenOut {
+    gen: u64,
+    cached: Option<ListingOut>,
+}
+
+#[derive(Serialize, Clone)]
+struct ThumbsOut {
+    gen: u64,
+    /// (path, state, seq, size, mtime, dur) — size/mtime as seen when the file was
+    /// opened; dur = video duration in ms
+    items: Vec<(String, u8, u64, Option<u64>, Option<i64>, Option<u64>)>,
+    done: usize,
+    total: usize,
+    elapsed_ms: u64,
+}
+
+#[derive(Serialize, Clone)]
+struct ErrorOut {
+    gen: u64,
+    path: String,
+    message: String,
+}
+
+#[derive(Serialize, Clone)]
+struct SubdirsOut {
+    path: String,
+    dirs: Vec<String>,
+}
+
+fn state_code(s: ThumbState) -> u8 {
+    match s {
+        ThumbState::Missing => 0,
+        ThumbState::Ready => 1,
+        ThumbState::Failed => 2,
+    }
+}
+
+fn join(dir: &str, name: &str) -> String {
+    Path::new(dir).join(name).to_string_lossy().into_owned()
+}
+
+/// Combines a listing with what the cache already has, and hands the work to the scheduler.
+fn prepare(st: &AppState, gen: u64, dir: &str, l: &Listing, cached: bool, list_ms: u64) -> ListingOut {
+    let known = st.cache.states_for_dir(dir);
+    let durs = st.cache.durations_for_dir(dir);
+    let mut files = Vec::with_capacity(l.files.len());
+    let mut items = Vec::with_capacity(l.files.len());
+    for f in &l.files {
+        let path = join(dir, &f.name);
+        let kind = listing::image_kind(&f.name).unwrap_or(listing::Kind::Other);
+        let row = known.get(&path);
+        let state = match thumb::skip_reason(kind, f.size) {
+            // e.g. HEIC on Windows, or a huge PNG: shown as "no thumbnail" without reading it.
+            Some(_) => ThumbState::Failed,
+            None => cache::state_of(row, f.size, f.mtime),
+        };
+        // Size/time not listed yet: take the ones stored with the cached thumbnail
+        // (the background check corrects them if the file has changed since).
+        let (size, mtime) = match (f.size, f.mtime, row) {
+            (None, None, Some(&(s, m, _))) if state != ThumbState::Missing => (Some(s), Some(m)),
+            _ => (f.size, f.mtime),
+        };
+        items.push(Item { path: path.clone(), size, mtime, kind, state });
+        let video = kind == listing::Kind::Video;
+        let dur = if video && state != ThumbState::Missing { durs.get(&path).copied() } else { None };
+        files.push(FileOut { path, name: f.name.clone(), size, mtime, state: state_code(state), video, dur });
+    }
+    // What the scheduler already knows wins: e.g. a photo that could not be read this
+    // time has no cache row but is finished (shown as failed, not as loading).
+    let seq = match st.sched.set_items(gen, items) {
+        Some((seq, states)) => {
+            for (f, s) in files.iter_mut().zip(states) {
+                f.state = state_code(s);
+            }
+            seq
+        }
+        None => 0,
+    };
+    ListingOut { gen, path: dir.to_string(), dirs: l.dirs.clone(), files, cached, list_ms, seq }
+}
+
+/// After the background size check (`full`, same names as `shown`): did any file
+/// change? Compared with the size/time we showed, or, where that was unknown, the
+/// one stored with the cached thumbnail.
+fn files_changed(dir: &str, shown: &Listing, full: &Listing, rows: &HashMap<String, (u64, i64, bool)>) -> bool {
+    shown.files.iter().zip(&full.files).any(|(a, b)| {
+        let known = match (a.size, a.mtime) {
+            (Some(s), Some(m)) => Some((s, m)),
+            _ => rows.get(&join(dir, &a.name)).map(|&(s, m, _)| (s, m)),
+        };
+        known.is_some_and(|k| Some(k) != b.size.zip(b.mtime))
+    })
+}
+
+/// Opens a folder. Returns at once with the previously cached listing (if any);
+/// the fresh listing from the drive arrives later as a `listing` event.
+#[tauri::command]
+async fn open_folder(app: AppHandle, path: String) -> Result<OpenOut, String> {
+    let st = app.state::<AppState>();
+    // Nothing here touches the drive, so a cached folder shows even if the drive is offline.
+    let gen = st.sched.begin(&path);
+
+    let prev = st.cache.get_listing(&path);
+    let cached = prev.as_ref().map(|l| prepare(&st, gen, &path, l, true, 0));
+
+    let app2 = app.clone();
+    let path2 = path.clone();
+    std::thread::spawn(move || {
+        let st = app2.state::<AppState>();
+        let t = std::time::Instant::now();
+        st.sched.set_network(gen, listing::is_network_path(Path::new(&path2)));
+        let Some(cancel) = st.sched.cancel_flag(gen) else { return }; // already moved on
+        // 1. Names only: one quick round trip, so the tiles appear at once. Sizes and
+        //    times are learned by the thumbnail workers when they open each file.
+        let names = match listing::list_names_cancellable(Path::new(&path2), &cancel) {
+            Ok(l) => l.with_known_from(prev.as_ref()),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return, // user moved on
+            Err(e) => {
+                let _ = app2.emit("listing-error", ErrorOut { gen, path: path2, message: e.to_string() });
+                return;
+            }
+        };
+        let list_ms = t.elapsed().as_millis() as u64;
+        eprintln!("[pv] listed {} ({} dirs, {} images) in {list_ms} ms", path2, names.dirs.len(), names.files.len());
+        let current = names;
+        if prev.as_ref().is_some_and(|p| p.same_names(&current)) {
+            // Same names as last time: just confirm.
+            let _ = app2.emit("listing-confirmed", serde_json::json!({ "gen": gen, "list_ms": list_ms }));
+        } else {
+            st.cache.put_listing(&path2, &current);
+            let out = prepare(&st, gen, &path2, &current, false, list_ms);
+            let _ = app2.emit("listing", out);
+        }
+
+        // 2. Files can change without their names changing. Checking sizes/times is
+        //    slow on some servers (one disk lookup per file), so it waits until the
+        //    thumbnails are done and gives way as soon as the user opens another folder.
+        //    Not needed the first time: everything is read then anyway.
+        if prev.is_none() || !st.sched.wait_idle(gen) {
+            return;
+        }
+        let t = std::time::Instant::now();
+        let Ok(full) = listing::list_sizes_cancellable(Path::new(&path2), &cancel) else { return };
+        eprintln!("[pv] checked sizes in {} in {} ms", path2, t.elapsed().as_millis());
+        if !full.same_names(&current) {
+            // Changed again meanwhile; the next visit sorts it out.
+            st.cache.put_listing(&path2, &full);
+            return;
+        }
+        let changed = files_changed(&path2, &current, &full, &st.cache.states_for_dir(&path2));
+        if full != current {
+            st.cache.put_listing(&path2, &full);
+        }
+        if changed {
+            let out = prepare(&st, gen, &path2, &full, false, list_ms);
+            let _ = app2.emit("listing", out);
+        }
+    });
+    Ok(OpenOut { gen, cached })
+}
+
+#[tauri::command]
+fn set_visible(state: State<'_, AppState>, gen: u64, first: usize, last: usize) {
+    state.sched.set_visible(gen, first, last);
+}
+
+/// Subfolders for the tree. Cached answer first; a refresh in the background
+/// sends a `subdirs` event if anything changed.
+#[tauri::command]
+async fn list_subdirs(app: AppHandle, path: String) -> Result<Vec<String>, String> {
+    let st = app.state::<AppState>();
+    if let Some(l) = st.cache.get_listing(&path) {
+        let app2 = app.clone();
+        let p = path.clone();
+        let dirs = l.dirs.clone();
+        std::thread::spawn(move || {
+            // Names only (fast); sizes we already know are kept.
+            if let Ok(fresh) = listing::list_names_cancellable(Path::new(&p), &AtomicBool::new(false)) {
+                let st = app2.state::<AppState>();
+                if !fresh.same_names(&l) {
+                    let fresh = fresh.with_known_from(Some(&l));
+                    st.cache.put_listing(&p, &fresh);
+                    if fresh.dirs != l.dirs {
+                        let _ = app2.emit("subdirs", SubdirsOut { path: p, dirs: fresh.dirs });
+                    }
+                }
+            }
+        });
+        return Ok(dirs);
+    }
+    let p = PathBuf::from(&path);
+    let l = tauri::async_runtime::spawn_blocking(move || listing::list_names_cancellable(&p, &AtomicBool::new(false)))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    st.cache.put_listing(&path, &l);
+    Ok(l.dirs)
+}
+
+/// Cache status (`none` / `partial` / `full` / `empty`) of each folder, from the
+/// cache only: no access to the drive.
+#[tauri::command]
+async fn folder_status(app: AppHandle, paths: Vec<String>) -> Vec<cache::FolderStatus> {
+    let st = app.state::<AppState>();
+    paths.iter().map(|p| st.cache.folder_status(p)).collect()
+}
+
+/// Folder given on the command line (e.g. `PonPonThumbs /Volumes/photos/album`), if any.
+#[tauri::command]
+fn initial_folder() -> Option<String> {
+    std::env::args().skip(1).find(|a| !a.starts_with('-') && Path::new(a).is_dir())
+}
+
+/// Development aid: `--selftest` makes the UI scroll around and report what it shows.
+#[tauri::command]
+fn selftest_enabled() -> bool {
+    std::env::args().any(|a| a == "--selftest")
+}
+
+#[tauri::command]
+fn ui_log(msg: String) {
+    eprintln!("[ui] {msg}");
+}
+
+#[tauri::command]
+fn open_file(path: String) -> Result<(), String> {
+    // Hands the file to the OS default app (Preview / Photos). We never modify it.
+    open::that_detached(&path).map_err(|e| e.to_string())
+}
+
+#[derive(Serialize)]
+struct CacheInfo {
+    bytes: i64,
+    limit: i64,
+    location: String,
+}
+
+#[tauri::command]
+fn cache_info(app: AppHandle, state: State<'_, AppState>) -> CacheInfo {
+    CacheInfo {
+        bytes: state.cache.total_bytes(),
+        limit: state.cache.limit(),
+        location: cache_dir(&app).to_string_lossy().into_owned(),
+    }
+}
+
+#[tauri::command]
+async fn clear_cache(app: AppHandle) {
+    app.state::<AppState>().cache.clear();
+}
+
+fn cache_dir(app: &AppHandle) -> PathBuf {
+    app.path().app_cache_dir().unwrap_or_else(|_| std::env::temp_dir().join("ponponthumbs"))
+}
+
+
+fn thumb_response(state: &AppState, uri: &str) -> tauri::http::Response<Vec<u8>> {
+    use tauri::http::Response;
+    // thumb://localhost/<percent-encoded path>?v=...
+    let after_scheme = uri.split_once("://").map(|x| x.1).unwrap_or(uri);
+    let path_part = after_scheme.split_once('/').map(|x| x.1).unwrap_or("");
+    let path_part = path_part.split('?').next().unwrap_or("");
+    let path = percent_encoding::percent_decode_str(path_part).decode_utf8_lossy().into_owned();
+    match state.cache.get_thumb(&path) {
+        Some(data) => Response::builder()
+            .status(200)
+            .header("Content-Type", "image/jpeg")
+            .header("Cache-Control", "max-age=31536000, immutable")
+            .header("Access-Control-Allow-Origin", "*")
+            .body(data)
+            .unwrap(),
+        None => Response::builder().status(404).body(Vec::new()).unwrap(),
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .register_asynchronous_uri_scheme_protocol("thumb", |ctx, request, responder| {
+            let app = ctx.app_handle().clone();
+            let uri = request.uri().to_string();
+            tauri::async_runtime::spawn_blocking(move || {
+                let st = app.state::<AppState>();
+                responder.respond(thumb_response(&st, &uri));
+            });
+        })
+        .setup(|app| {
+            let dir = cache_dir(app.handle());
+            let cache = Arc::new(Cache::open(&dir)?);
+            let handle = app.handle().clone();
+            let sched = Scheduler::new(cache.clone(), move |u| {
+                let out = ThumbsOut {
+                    gen: u.gen,
+                    items: u.items.into_iter().map(|t| (t.path, state_code(t.state), t.seq, t.size, t.mtime, t.dur)).collect(),
+                    done: u.done,
+                    total: u.total,
+                    elapsed_ms: u.elapsed_ms,
+                };
+                let _ = handle.emit("thumbs", out);
+            });
+            app.manage(AppState { cache, sched });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            open_folder,
+            initial_folder,
+            selftest_enabled,
+            ui_log,
+            set_visible,
+            list_subdirs,
+            folder_status,
+            open_file,
+            cache_info,
+            clear_cache
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use listing::FileEntry;
+
+    fn l(files: &[(&str, Option<u64>)]) -> Listing {
+        Listing {
+            dirs: vec![],
+            files: files.iter().map(|&(n, s)| FileEntry { name: n.into(), size: s, mtime: s.map(|s| s as i64) }).collect(),
+        }
+    }
+
+    #[test]
+    fn size_check_finds_changed_files() {
+        let dir = "/p";
+        let mut rows = HashMap::new();
+        rows.insert(join(dir, "b.jpg"), (5u64, 5i64, true));
+        let full = l(&[("a.jpg", Some(1)), ("b.jpg", Some(5)), ("c.jpg", Some(9))]);
+        // Everything as shown / as cached; c was never seen: nothing to redo.
+        assert!(!files_changed(dir, &l(&[("a.jpg", Some(1)), ("b.jpg", None), ("c.jpg", None)]), &full, &rows));
+        // a changed since the listing we showed.
+        assert!(files_changed(dir, &l(&[("a.jpg", Some(2)), ("b.jpg", None), ("c.jpg", None)]), &full, &rows));
+        // b's size was unknown, but its cached thumbnail is of another version.
+        rows.insert(join(dir, "b.jpg"), (4, 4, true));
+        assert!(files_changed(dir, &l(&[("a.jpg", Some(1)), ("b.jpg", None), ("c.jpg", None)]), &full, &rows));
+    }
+}

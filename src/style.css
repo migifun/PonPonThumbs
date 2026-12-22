@@ -1,0 +1,72 @@
+:root {
+  --bg: #1b1c1f;
+  --panel: #232428;
+  --line: #34363b;
+  --text: #e6e6e6;
+  --dim: #9a9ca3;
+  --accent: #3b82f6;
+  --sel: #2d4f86;
+  --tile: #2a2b30;
+  font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Yu Gothic UI", "Segoe UI", sans-serif;
+  font-size: 13px;
+  color: var(--text);
+  background: var(--bg);
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; overflow: hidden; user-select: none; -webkit-user-select: none; cursor: default; }
+button {
+  font: inherit; color: var(--text); background: #33353b; border: 1px solid var(--line);
+  border-radius: 6px; padding: 4px 10px; cursor: pointer;
+}
+button:hover { background: #3d4047; }
+button.primary { background: var(--accent); border-color: var(--accent); color: white; width: 100%; padding: 7px; }
+button.primary:hover { filter: brightness(1.1); }
+button:disabled { opacity: .4; cursor: default; }
+
+#app { display: flex; height: 100vh; }
+#side { width: 260px; min-width: 180px; display: flex; flex-direction: column; background: var(--panel); border-right: 1px solid var(--line); }
+.side-head { padding: 10px; }
+#tree { flex: 1; overflow: auto; padding: 0 4px 8px; }
+#cache { padding: 8px 10px; border-top: 1px solid var(--line); color: var(--dim); font-size: 11px; display: flex; gap: 6px; align-items: center; }
+#cache span { flex: 1; }
+#cache button { font-size: 11px; padding: 2px 6px; }
+
+.node { display: flex; align-items: center; padding: 3px 4px; border-radius: 5px; white-space: nowrap; }
+.node:hover { background: #2e3036; }
+.node.sel { background: var(--sel); }
+.node .tw { width: 16px; flex: none; text-align: center; color: var(--dim); font-size: 10px; }
+.node .nm { overflow: hidden; text-overflow: ellipsis; }
+
+main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+#bar { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--line); background: var(--panel); }
+#path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
+#status { color: var(--dim); white-space: nowrap; font-variant-numeric: tabular-nums; }
+#zoom { width: 90px; }
+
+#scroller { flex: 1; overflow-y: auto; position: relative; }
+#spacer { width: 1px; }
+#empty { position: absolute; inset: 0; display: none; align-items: center; justify-content: center; color: var(--dim); font-size: 14px; pointer-events: none; }
+
+.tile { position: absolute; top: 0; left: 0; border-radius: 8px; padding: 4px; }
+.tile:hover { background: #2c2e34; }
+.tile .box { position: relative; width: 100%; background: var(--tile); border-radius: 6px; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+.tile img { max-width: 100%; max-height: 100%; display: block; }
+.tile .lbl { margin-top: 4px; font-size: 11px; color: var(--dim); text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tile .ph { color: #55575e; font-size: 11px; }
+.tile.dir .box { background: transparent; font-size: 56px; }
+.tile.dir .lbl { color: var(--text); }
+.tile.fail .ph { color: #a86464; }
+.spin { width: 18px; height: 18px; border: 2px solid #44464d; border-top-color: #888; border-radius: 50%; animation: spin 1s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.tile .vph { font-size: 28px; color: #5d6068; }
+.tile .vbadge { position: absolute; left: 5px; bottom: 5px; padding: 1px 6px; border-radius: 4px; background: rgba(0, 0, 0, .62); color: #fff; font-size: 11px; font-variant-numeric: tabular-nums; pointer-events: none; }
+.cs { display: inline-block; flex: none; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; box-sizing: border-box; }
+.cs.cs-full { background: #4caf6e; }
+.cs.cs-partial { background: linear-gradient(90deg, #d9a33a 50%, transparent 50%); border: 1.5px solid #d9a33a; }
+.cs.cs-none { border: 1.5px solid #6b6d74; }
+.cs.cs-empty, .cs.cs-unknown { visibility: hidden; }
+#bar .cs { margin-right: 0; }
+.tile.dir .lbl .cs { vertical-align: 0; }
+#legend { display: flex; gap: 8px; padding: 4px 10px 6px; color: var(--dim); font-size: 10px; }
+#legend .cs { margin-right: 3px; }

@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>PonPonThumbs</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <div id="app">
+      <aside id="side">
+        <div class="side-head">
+          <button id="pick" class="primary">フォルダを選ぶ</button>
+        </div>
+        <div id="tree"></div>
+        <div id="legend" title="サムネイルがキャッシュにどれだけあるか（前に見たときの状態）">
+          <span><span class="cs cs-full"></span>全部キャッシュ済み</span>
+          <span><span class="cs cs-partial"></span>一部だけ</span>
+          <span><span class="cs cs-none"></span>まだ</span>
+        </div>
+        <div id="cache"></div>
+      </aside>
+      <main>
+        <header id="bar">
+          <button id="up" title="ひとつ上のフォルダへ">↑</button>
+          <span id="cs" class="cs"></span>
+          <div id="path"></div>
+          <div id="status"></div>
+          <button id="reload" title="読み直す">↻</button>
+          <input id="zoom" type="range" min="100" max="280" step="20" title="サムネイルの大きさ" />
+        </header>
+        <div id="scroller"><div id="spacer"></div><div id="empty"></div></div>
+      </main>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
