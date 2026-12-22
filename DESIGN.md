@@ -139,7 +139,7 @@ ImageIO にファイルを渡すと、サムネイルだけが欲しくても**�
 HEIC は Microsoft の拡張機能があれば Mac と同じに出る（無ければ読まずに案内を出す）。動画の絵は復号器があれば出る（無ければ ▶ と長さ）。
 ネットワークの場所は `\\server\share`（UNC）もドライブ文字も開ける。UNC では `\\server\share` がいちばん上（「↑」で `\\server` には行かない）。
 
-ビルドとリリースは GitHub Actions（`.github/workflows/`）。`ci.yml` が PR ごとに Mac と Windows でテストし、`release.yml` がタグで両方のアプリを作って下書きのリリースに付ける。
+ビルドとリリースは GitHub Actions（`.github/workflows/`）。`ci.yml` が PR と main を Windows でテストし（Mac のマシンが空かずに時間切れが多かったため。Mac のテストは手元で動かす）、`release.yml` がタグのときだけ、Mac のテストのあとに両方のアプリを作って下書きのリリースに付ける。失敗したジョブだけやり直せば、同じ下書きにそろう。
 署名はしていない（Mac は ad-hoc 署名だけ）。初めて開く手順は README とリリースの文章に書く。
 
 ### HEIC
