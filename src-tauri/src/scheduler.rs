@@ -197,8 +197,6 @@ impl Scheduler {
         Self { inner }
     }
 
-    /// Starts a new folder session (cancelling the previous one). Returns its generation.
-    /// Until `set_network` is called the session is treated as a network folder (cautious).
     /// Lets idle workers look for jobs again, e.g. jobs that were not ready
     /// (`thumb::ready`) and may be now.
     pub fn wake(&self) {
@@ -207,6 +205,8 @@ impl Scheduler {
         self.inner.cv.notify_all();
     }
 
+    /// Starts a new folder session (cancelling the previous one). Returns its generation.
+    /// Until `set_network` is called the session is treated as a network folder (cautious).
     pub fn begin(&self, dir: &str) -> u64 {
         let mut s = self.inner.state.lock().unwrap();
         s.cancel.store(true, Ordering::Relaxed);
@@ -656,7 +656,13 @@ fn writer(inner: Arc<Inner>, rx: mpsc::Receiver<Finished>, notify: impl Fn(Updat
                     mtime: f.item.mtime.unwrap_or(0),
                     jpeg,
                     dur: f.video.and_then(|v| v.dur),
-                    fver: f.video.map(|v| v.fver),
+                    // Every stored video result carries a frame version, also when its
+                    // index could not be read or the job panicked: a video without one
+                    // counts as "from before frames" and would be read again each visit.
+                    fver: f
+                        .video
+                        .map(|v| v.fver)
+                        .or((f.item.kind == Kind::Video).then_some(thumb::VIDEO_FRAME_VERSION)),
                 })
             })
             .collect();
@@ -795,6 +801,60 @@ mod tests {
         for i in 0..6 {
             assert!(cache.get_thumb(&d.join(format!("good{i}.jpg")).to_string_lossy()).is_some());
         }
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    /// Videos whose index cannot be read (garbage, no video track) are remembered
+    /// like any other result: opening the folder again uses the cache and reads
+    /// nothing (their frame version is stored too, see the writer).
+    #[test]
+    fn unreadable_videos_are_not_read_again() {
+        let d = tmp("badvideo");
+        std::fs::write(d.join("garbage.mov"), b"this is not a movie at all, just some words").unwrap();
+        let (mut audio, _, _) = crate::video::tests::sample_video(8192, false, false);
+        let at = audio.windows(4).position(|w| w == b"vide").unwrap();
+        audio[at..at + 4].copy_from_slice(b"soun");
+        std::fs::write(d.join("audio.mp4"), &audio).unwrap();
+        let clip = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/test/clip-h264.mp4");
+        std::fs::copy(clip, d.join("clip.mp4")).unwrap();
+        let names = ["garbage.mov", "audio.mp4", "clip.mp4"];
+        let dir = d.to_string_lossy().to_string();
+        let cache = Arc::new(Cache::open(&d.join("cache")).unwrap());
+        let sched = Scheduler::new(cache.clone(), |_| {});
+        let path = |n: &str| d.join(n).to_string_lossy().to_string();
+
+        let gen = sched.begin(&dir);
+        sched.set_network(gen, false);
+        let size = |n: &str| std::fs::metadata(d.join(n)).unwrap().len();
+        sched.set_items(gen, names.iter().map(|n| item(&path(n), size(n), 1)).collect());
+        let t0 = Instant::now();
+        while sched.progress().0 < names.len() {
+            assert!(t0.elapsed() < Duration::from_secs(20), "stalled at {:?}", sched.progress());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(300)); // the writer
+        let stored = cache.states_for_dir(&dir);
+        for n in names {
+            assert!(stored.contains_key(&path(n)), "{n} counts as done in the cache");
+        }
+
+        // Second visit, as the listing does it (lib.rs): states from the cache.
+        let known = cache.states_for_dir(&dir);
+        let gen = sched.begin(&dir);
+        sched.set_network(gen, false);
+        let again: Vec<Item> = names
+            .iter()
+            .map(|n| {
+                let (sz, mt, ok) = known[&path(n)];
+                Item { state: if ok { ThumbState::Ready } else { ThumbState::Failed }, ..item(&path(n), sz, mt) }
+            })
+            .collect();
+        let (_, st) = sched.set_items(gen, again).unwrap();
+        assert_eq!(&st[..2], &[ThumbState::Failed, ThumbState::Failed]);
+        if cfg!(target_os = "macos") {
+            assert_eq!(st[2], ThumbState::Ready);
+        }
+        assert_eq!(sched.progress(), (3, 3), "nothing to do on the second visit");
         std::fs::remove_dir_all(d).ok();
     }
 

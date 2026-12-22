@@ -327,18 +327,54 @@ pub fn annexb(info: &VideoInfo, frame: &[u8]) -> Option<(Codec, Vec<u8>)> {
     Some((codec, out))
 }
 
-/// A decoded NV12 picture (`fw`×`fh`, `pitch` bytes per line, followed by the
-/// half-size interleaved U/V plane) as RGB, cropped to `w`×`h`. Big pictures are
-/// sampled at every 2nd/4th/… pixel, keeping both sides at least twice the
-/// thumbnail size (the thumbnail is scaled down properly afterwards).
-/// Colours: BT.709 from 720 lines up, BT.601 below; limited range.
-pub fn nv12_to_rgb(data: &[u8], pitch: usize, fw: u32, fh: u32, w: u32, h: u32) -> Option<image::RgbImage> {
-    let (w, h) = (w.min(fw), h.min(fh));
-    if w == 0 || h == 0 || pitch < fw as usize {
+/// Bits per sample of the video: 8, or 10 for HEVC Main 10 (iPhone HDR clips) and
+/// H.264 High 10.
+pub fn bit_depth(info: &VideoInfo) -> u8 {
+    let c = info.config.get(8..).unwrap_or_default();
+    match codec_of(info) {
+        // hvcC: bitDepthLumaMinus8 in the low 3 bits of byte 17.
+        Some(Codec::Hevc) => c.get(17).map_or(8, |b| 8 + (b & 7)),
+        // avcC: profile 110 (High 10) and up carry 10-bit pictures.
+        Some(Codec::H264) if c.get(1).is_some_and(|&p| p >= 110) => 10,
+        _ => 8,
+    }
+}
+
+/// A decoded 4:2:0 picture as a decoder hands it out: `fw`×`fh` luma lines, then
+/// half as many lines of interleaved U/V. NV12 has one byte per sample; P010
+/// (`wide`) two, little-endian, with the value in the high bits.
+#[derive(Debug, Clone, Copy)]
+pub struct Yuv420 {
+    pub fw: u32,
+    pub fh: u32,
+    pub wide: bool,
+}
+
+/// The part of the decoded frame that is the picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Area {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// A decoded 4:2:0 picture (`pitch` bytes per line) as RGB, cropped to `area`.
+/// `None` if the buffer is too small for the format or the area lies outside it.
+/// Big pictures are sampled at every 2nd/4th/… pixel, keeping both sides at least
+/// twice the thumbnail size (the thumbnail is scaled down properly afterwards).
+/// Colours: BT.709 from 720 lines up, BT.601 below; limited range. 10-bit (HDR)
+/// pictures use their top 8 bits with the same formula: roughly right, not tone-mapped.
+pub fn yuv420_to_rgb(data: &[u8], pitch: usize, f: Yuv420, area: Area) -> Option<image::RgbImage> {
+    let bps = if f.wide { 2 } else { 1 };
+    // Even crop origin, so each pixel's U/V pair is its own.
+    let (x0, y0) = (area.x & !1, area.y & !1);
+    let (w, h) = (area.w.min(f.fw.checked_sub(x0)?), area.h.min(f.fh.checked_sub(y0)?));
+    if w == 0 || h == 0 || pitch < (f.fw as usize).next_multiple_of(2) * bps {
         return None;
     }
-    let need = pitch.checked_mul(fh as usize)?.checked_add(pitch.checked_mul((fh as usize).div_ceil(2))?)?;
-    if data.len() < need {
+    let lines = f.fh as usize + (f.fh as usize).div_ceil(2);
+    if data.len() < pitch.checked_mul(lines)? {
         return None;
     }
     let min_side = 2 * crate::thumb::MAX_SIZE;
@@ -348,17 +384,18 @@ pub fn nv12_to_rgb(data: &[u8], pitch: usize, fw: u32, fh: u32, w: u32, h: u32) 
     }
     let (ow, oh) = (w / k, h / k);
     // (Cr→R, Cb→G, Cr→G, Cb→B) in 1/1024 units, for limited-range input.
-    let (crr, cbg, crg, cbb) = if fh >= 720 { (1836, 218, 546, 2163) } else { (1634, 401, 832, 2066) };
-    let uv = &data[pitch * fh as usize..];
+    let (crr, cbg, crg, cbb) = if f.fh >= 720 { (1836, 218, 546, 2163) } else { (1634, 401, 832, 2066) };
+    let uv = &data[pitch * f.fh as usize..];
+    // The top 8 bits of a sample (P010: the high byte, little-endian).
+    let at = |b: &[u8], i: usize| b[i * bps + bps - 1] as i32;
     let mut out = image::RgbImage::new(ow, oh);
     for oy in 0..oh {
-        let y = (oy * k) as usize;
+        let y = (y0 + oy * k) as usize;
+        let (luma, chroma) = (&data[y * pitch..], &uv[(y / 2) * pitch..]);
         for ox in 0..ow {
-            let x = (ox * k) as usize;
-            let luma = data[y * pitch + x] as i32;
-            let c = (y / 2) * pitch + (x & !1);
-            let (cb, cr) = (uv[c] as i32 - 128, uv[c + 1] as i32 - 128);
-            let l = (luma - 16) * 1192; // 255/219 in 1/1024 units
+            let x = (x0 + ox * k) as usize;
+            let l = (at(luma, x) - 16) * 1192; // 255/219 in 1/1024 units
+            let (cb, cr) = (at(chroma, x & !1) - 128, at(chroma, (x & !1) + 1) - 128);
             let px = |v: i32| ((v + 512) >> 10).clamp(0, 255) as u8;
             out.put_pixel(ox, oy, image::Rgb([px(l + crr * cr), px(l - cbg * cb - crg * cr), px(l + cbb * cb)]));
         }
@@ -655,23 +692,51 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn nv12_converts_crops_and_refuses_short_buffers() {
+    fn yuv420_converts_crops_and_refuses_short_buffers() {
+        let nv12 = |fw, fh| Yuv420 { fw, fh, wide: false };
+        let all = |w, h| Area { x: 0, y: 0, w, h };
         // 4x4 picture in a 6-wide pitch, cropped to 3x2: white luma, neutral chroma
         // on the left, red-ish chroma on the right.
-        let (pitch, fw, fh) = (6usize, 4u32, 4u32);
+        let pitch = 6usize;
         let mut d = vec![235u8; pitch * 4];
         d.extend_from_slice(&[128, 128, 90, 240, 0, 0, 128, 128, 90, 240, 0, 0]);
-        let img = nv12_to_rgb(&d, pitch, fw, fh, 3, 2).unwrap();
+        let img = yuv420_to_rgb(&d, pitch, nv12(4, 4), all(3, 2)).unwrap();
         assert_eq!(img.dimensions(), (3, 2));
         assert_eq!(img.get_pixel(0, 0).0, [255, 255, 255]);
         let p = img.get_pixel(2, 1).0;
         assert!(p[0] == 255 && p[1] < 200 && p[2] < 255, "{p:?}");
-        assert!(nv12_to_rgb(&d[..d.len() - 1], pitch, fw, fh, 3, 2).is_none());
-        assert!(nv12_to_rgb(&d, 3, fw, fh, 3, 2).is_none(), "pitch narrower than the picture");
+        // The crop area moves the picture: from x 2 it starts with the red-ish part.
+        let img = yuv420_to_rgb(&d, pitch, nv12(4, 4), Area { x: 2, y: 2, w: 2, h: 2 }).unwrap();
+        assert_eq!(img.dimensions(), (2, 2));
+        assert_eq!(img.get_pixel(0, 0).0, p);
+        assert!(yuv420_to_rgb(&d, pitch, nv12(4, 4), Area { x: 6, y: 0, w: 2, h: 2 }).is_none());
+        assert!(yuv420_to_rgb(&d[..d.len() - 1], pitch, nv12(4, 4), all(3, 2)).is_none());
+        assert!(yuv420_to_rgb(&d, 3, nv12(4, 4), all(3, 2)).is_none(), "pitch narrower than the picture");
+        // Odd sizes: 5x3 needs 6 bytes per line (the last U/V pair) and 2 chroma lines.
+        let odd = vec![128u8; 6 * 5];
+        assert_eq!(yuv420_to_rgb(&odd, 6, nv12(5, 3), all(5, 3)).unwrap().dimensions(), (5, 3));
+        assert!(yuv420_to_rgb(&odd[..25], 5, nv12(5, 3), all(5, 3)).is_none(), "no panic, refused");
+        // P010: two bytes per sample, the value in the high byte.
+        let mut p010 = Vec::new();
+        for _ in 0..4 * 2 {
+            p010.extend_from_slice(&[0x00, 235]); // luma lines: 2 lines x 4 samples
+        }
+        for _ in 0..4 {
+            p010.extend_from_slice(&[0x00, 128]); // 1 chroma line: 2 U/V pairs
+        }
+        let img = yuv420_to_rgb(&p010, 8, Yuv420 { fw: 4, fh: 2, wide: true }, all(4, 2)).unwrap();
+        assert_eq!(img.get_pixel(3, 1).0, [255, 255, 255]);
         // Big frames are sampled, both sides staying at least twice the thumbnail.
         let (bw, bh) = (3840u32, 2160u32);
         let big = vec![128u8; bw as usize * bh as usize * 3 / 2];
-        let img = nv12_to_rgb(&big, bw as usize, bw, bh, bw, bh).unwrap();
+        let img = yuv420_to_rgb(&big, bw as usize, nv12(bw, bh), all(bw, bh)).unwrap();
         assert_eq!(img.dimensions(), (960, 540));
+    }
+
+    #[test]
+    fn bit_depth_from_the_configuration() {
+        assert_eq!(bit_depth(&fixture("clip-hevc.mp4").0), 8);
+        assert_eq!(bit_depth(&fixture("clip-hevc10.mp4").0), 10);
+        assert_eq!(bit_depth(&fixture("clip-h264.mp4").0), 8);
     }
 }

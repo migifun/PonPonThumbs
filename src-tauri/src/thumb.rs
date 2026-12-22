@@ -269,8 +269,11 @@ pub fn video(src: &mut Source) -> Result<(Option<Thumb>, VideoMeta), Error> {
                 meta.fver = c.missing_code();
                 Ok((None, meta))
             }
-            Err(e) => {
-                log::debug!("video frame not decodable: {e}");
+            // This computer's trouble (start-up, settings, memory): like a missing
+            // HEIC decoder, not remembered, so the video is tried again next time.
+            Err(e @ crate::mf::Error::Env(_)) => Err(Error::Unavailable(format!("video frame: {e}"))),
+            Err(e @ crate::mf::Error::Bad(_)) => {
+                log::info!("video frame not decodable: {e}");
                 Ok((None, meta))
             }
         }
@@ -796,6 +799,8 @@ mod tests {
         for (name, want, size, missing) in [
             ("clip-h264.mp4", "rbgy", (64, 32), -1),
             ("clip-hevc.mp4", "rbgy", (64, 32), -2),
+            // 10-bit HEVC (Main 10, like iPhone HDR clips).
+            ("clip-hevc10.mp4", "rbgy", (64, 32), -2),
             // Shown turned a quarter clockwise (rotation 270 = a quarter counter-
             // clockwise in HEIF terms): the right side goes up.
             ("clip-h264-rot.mp4", "byrg", (32, 64), -1),

@@ -188,7 +188,17 @@ impl Cache {
 
     /// Like `states_for_dir`, but only reads (doesn't count as viewing the folder).
     fn rows_for_dir(&self, dir: &str) -> HashMap<String, (u64, i64, bool)> {
-        self.rows_for_dir_with(dir, crate::thumb::VIDEO_FRAME_VERSION, &crate::thumb::installed_codec_codes())
+        // Which decoders are installed is asked only for folders with a video that
+        // lacked one (asking Windows can take a moment; most folders have none).
+        let lacking = self
+            .read
+            .lock()
+            .unwrap()
+            .prepare_cached("SELECT 1 FROM thumbs WHERE dir=?1 AND data IS NULL AND fver < 0 LIMIT 1")
+            .and_then(|mut st| st.exists([dir]))
+            .unwrap_or(false);
+        let codes = if lacking { crate::thumb::installed_codec_codes() } else { Vec::new() };
+        self.rows_for_dir_with(dir, crate::thumb::VIDEO_FRAME_VERSION, &codes)
     }
 
     /// A video stored "without a frame" counts as not done, so it is tried again,
