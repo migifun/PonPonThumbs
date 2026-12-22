@@ -225,21 +225,182 @@ pub fn frame_as_heic(info: &VideoInfo, frame: &[u8]) -> Option<Vec<u8>> {
     let mut ispe_box = Vec::new();
     crate::heif::put_box(&mut ispe_box, b"ispe", &ispe);
     let mut props = vec![info.config.clone(), ispe_box];
-    // Transformations apply in the order listed: mirror first, then rotate.
+    props.extend(frame_transforms(info).into_iter().map(crate::heif::transform_box));
+    Some(crate::heif::build_heif(item_type, &props, frame))
+}
+
+/// How to turn the decoded frame upright, as HEIF steps in order: mirror first,
+/// then rotate. imir 1 = left-right flip (checked against ImageIO with a real clip:
+/// [imir 1, irot] == rotate(flip_left_right(frame))); irot turns counter-clockwise.
+pub fn frame_transforms(info: &VideoInfo) -> Vec<crate::heif::Transform> {
+    use crate::heif::Transform;
+    let mut t = Vec::new();
     if info.mirror {
-        // imir mode 1 = left-right flip (mode 0 is top-bottom). Checked against
-        // ImageIO with a real clip: [imir 1, irot] == rotate(flip_left_right(frame)).
-        let mut imir = Vec::new();
-        crate::heif::put_box(&mut imir, b"imir", &[1]);
-        props.push(imir);
+        t.push(Transform::Mirror(1));
     }
     if info.rotation != 0 {
-        // HEIF irot is counter-clockwise in steps of 90°.
-        let mut irot = Vec::new();
-        crate::heif::put_box(&mut irot, b"irot", &[((360 - info.rotation) / 90 % 4) as u8]);
-        props.push(irot);
+        t.push(Transform::Rotate(((360 - info.rotation) / 90 % 4) as u8));
     }
-    Some(crate::heif::build_heif(item_type, &props, frame))
+    t
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Codec {
+    H264,
+    Hevc,
+}
+
+impl Codec {
+    /// Stored (negated) in the cache when this computer had no decoder for it, so
+    /// such videos are tried again once one is installed (see `thumb::frame_version`).
+    pub fn missing_code(self) -> i64 {
+        match self {
+            Codec::H264 => -1,
+            Codec::Hevc => -2,
+        }
+    }
+}
+
+pub fn codec_of(info: &VideoInfo) -> Option<Codec> {
+    match (&info.codec, info.config.get(4..8)) {
+        (b"avc1" | b"avc3", Some(b"avcC")) => Some(Codec::H264),
+        (b"hvc1" | b"hev1", Some(b"hvcC")) => Some(Codec::Hevc),
+        _ => None,
+    }
+}
+
+/// The key frame as an Annex B stream (start codes), with the parameter sets from
+/// the `avcC` / `hvcC` box in front: what a decoder such as Media Foundation's
+/// takes. `None` if the configuration or the frame is malformed.
+pub fn annexb(info: &VideoInfo, frame: &[u8]) -> Option<(Codec, Vec<u8>)> {
+    const START: [u8; 4] = [0, 0, 0, 1];
+    let codec = codec_of(info)?;
+    let c = info.config.get(8..)?;
+    let mut out = Vec::with_capacity(frame.len() + 256);
+    let mut put = |nal: &[u8]| {
+        out.extend_from_slice(&START);
+        out.extend_from_slice(nal);
+    };
+    let len_size;
+    match codec {
+        Codec::H264 => {
+            len_size = (*c.get(4)? & 3) as usize + 1;
+            let mut o = 5;
+            let sps = (*c.get(o)? & 0x1F) as usize;
+            o += 1;
+            for _ in 0..sps {
+                let n = crate::heif::be16(c, o)? as usize;
+                put(c.get(o + 2..o + 2 + n)?);
+                o += 2 + n;
+            }
+            let pps = *c.get(o)? as usize;
+            o += 1;
+            for _ in 0..pps {
+                let n = crate::heif::be16(c, o)? as usize;
+                put(c.get(o + 2..o + 2 + n)?);
+                o += 2 + n;
+            }
+        }
+        Codec::Hevc => {
+            len_size = (*c.get(21)? & 3) as usize + 1;
+            let arrays = *c.get(22)? as usize;
+            let mut o = 23;
+            for _ in 0..arrays {
+                let n_nalus = crate::heif::be16(c, o + 1)? as usize;
+                o += 3;
+                for _ in 0..n_nalus {
+                    let n = crate::heif::be16(c, o)? as usize;
+                    put(c.get(o + 2..o + 2 + n)?);
+                    o += 2 + n;
+                }
+            }
+        }
+    }
+    // The frame: length-prefixed NAL units.
+    let mut o = 0;
+    while o < frame.len() {
+        let n = crate::heif::ben(frame, o, len_size)? as usize;
+        o += len_size;
+        put(frame.get(o..o.checked_add(n)?)?);
+        o += n;
+    }
+    Some((codec, out))
+}
+
+/// Bits per sample of the video: 8, or 10 for HEVC Main 10 (iPhone HDR clips) and
+/// H.264 High 10.
+pub fn bit_depth(info: &VideoInfo) -> u8 {
+    let c = info.config.get(8..).unwrap_or_default();
+    match codec_of(info) {
+        // hvcC: bitDepthLumaMinus8 in the low 3 bits of byte 17.
+        Some(Codec::Hevc) => c.get(17).map_or(8, |b| 8 + (b & 7)),
+        // avcC: profile 110 (High 10) and up carry 10-bit pictures.
+        Some(Codec::H264) if c.get(1).is_some_and(|&p| p >= 110) => 10,
+        _ => 8,
+    }
+}
+
+/// A decoded 4:2:0 picture as a decoder hands it out: `fw`×`fh` luma lines, then
+/// half as many lines of interleaved U/V. NV12 has one byte per sample; P010
+/// (`wide`) two, little-endian, with the value in the high bits.
+#[derive(Debug, Clone, Copy)]
+pub struct Yuv420 {
+    pub fw: u32,
+    pub fh: u32,
+    pub wide: bool,
+}
+
+/// The part of the decoded frame that is the picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Area {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// A decoded 4:2:0 picture (`pitch` bytes per line) as RGB, cropped to `area`.
+/// `None` if the buffer is too small for the format or the area lies outside it.
+/// Big pictures are sampled at every 2nd/4th/… pixel, keeping both sides at least
+/// twice the thumbnail size (the thumbnail is scaled down properly afterwards).
+/// Colours: BT.709 from 720 lines up, BT.601 below; limited range. 10-bit (HDR)
+/// pictures use their top 8 bits with the same formula: roughly right, not tone-mapped.
+pub fn yuv420_to_rgb(data: &[u8], pitch: usize, f: Yuv420, area: Area) -> Option<image::RgbImage> {
+    let bps = if f.wide { 2 } else { 1 };
+    // Even crop origin, so each pixel's U/V pair is its own.
+    let (x0, y0) = (area.x & !1, area.y & !1);
+    let (w, h) = (area.w.min(f.fw.checked_sub(x0)?), area.h.min(f.fh.checked_sub(y0)?));
+    if w == 0 || h == 0 || pitch < (f.fw as usize).next_multiple_of(2) * bps {
+        return None;
+    }
+    let lines = f.fh as usize + (f.fh as usize).div_ceil(2);
+    if data.len() < pitch.checked_mul(lines)? {
+        return None;
+    }
+    let min_side = 2 * crate::thumb::MAX_SIZE;
+    let mut k = 1u32;
+    while w / (k * 2) >= min_side && h / (k * 2) >= min_side {
+        k *= 2;
+    }
+    let (ow, oh) = (w / k, h / k);
+    // (Cr→R, Cb→G, Cr→G, Cb→B) in 1/1024 units, for limited-range input.
+    let (crr, cbg, crg, cbb) = if f.fh >= 720 { (1836, 218, 546, 2163) } else { (1634, 401, 832, 2066) };
+    let uv = &data[pitch * f.fh as usize..];
+    // The top 8 bits of a sample (P010: the high byte, little-endian).
+    let at = |b: &[u8], i: usize| b[i * bps + bps - 1] as i32;
+    let mut out = image::RgbImage::new(ow, oh);
+    for oy in 0..oh {
+        let y = (y0 + oy * k) as usize;
+        let (luma, chroma) = (&data[y * pitch..], &uv[(y / 2) * pitch..]);
+        for ox in 0..ow {
+            let x = (x0 + ox * k) as usize;
+            let l = (at(luma, x) - 16) * 1192; // 255/219 in 1/1024 units
+            let (cb, cr) = (at(chroma, x & !1) - 128, at(chroma, (x & !1) + 1) - 128);
+            let px = |v: i32| ((v + 512) >> 10).clamp(0, 255) as u8;
+            out.put_pixel(ox, oy, image::Rgb([px(l + crr * cr), px(l - cbg * cb - crg * cr), px(l + cbb * cb)]));
+        }
+    }
+    Some(out)
 }
 
 /// Reads the first key frame. `Ok(None)` if there is none we can read cheaply.
@@ -460,8 +621,122 @@ pub(crate) mod tests {
         let (mut src, p) = open(&file, "nodur");
         assert_eq!(probe(&mut src).unwrap().unwrap().duration_ms, 0);
         let (mut src, _) = (Source::open(&p, Arc::new(AtomicBool::new(false))).unwrap(), ());
-        let (_, dur) = crate::thumb::video(&mut src).unwrap();
-        assert_eq!(dur, None);
+        let (_, meta) = crate::thumb::video(&mut src).unwrap();
+        assert_eq!(meta.dur, None);
+        // Stored with a frame version all the same, so it is not tried again forever.
+        assert!(meta.fver != 0);
         std::fs::remove_file(p).ok();
+    }
+
+    /// A tiny real clip from `assets/test` (made with ffmpeg from a 64×32 image whose
+    /// quarters are red, blue / green, yellow): its info and its key frame.
+    pub(crate) fn fixture(name: &str) -> (VideoInfo, Vec<u8>) {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/test").join(name);
+        let mut src = Source::open(&p, Arc::new(AtomicBool::new(false))).unwrap();
+        let info = probe(&mut src).unwrap().unwrap();
+        let frame = read_keyframe(&mut src, &info).unwrap().unwrap();
+        (info, frame)
+    }
+
+    /// NAL unit types in an Annex B stream.
+    fn nal_types(s: &[u8], hevc: bool) -> Vec<u8> {
+        let mut t = Vec::new();
+        let mut i = 0;
+        while i + 4 < s.len() {
+            if s[i..i + 4] == [0, 0, 0, 1] {
+                t.push(if hevc { (s[i + 4] >> 1) & 0x3F } else { s[i + 4] & 0x1F });
+                i += 4;
+            } else {
+                i += 1;
+            }
+        }
+        t
+    }
+
+    #[test]
+    fn real_clips_become_annexb_with_parameter_sets_first() {
+        let (info, frame) = fixture("clip-h264.mp4");
+        assert_eq!((info.width, info.height, info.rotation, info.mirror), (64, 32, 0, false));
+        let (codec, s) = annexb(&info, &frame).unwrap();
+        assert_eq!(codec, Codec::H264);
+        let t = nal_types(&s, false);
+        assert_eq!(&t[..2], &[7, 8], "SPS, PPS first: {t:?}");
+        assert!(t.contains(&5), "an IDR slice: {t:?}");
+
+        let (info, frame) = fixture("clip-hevc.mp4");
+        let (codec, s) = annexb(&info, &frame).unwrap();
+        assert_eq!(codec, Codec::Hevc);
+        let t = nal_types(&s, true);
+        assert_eq!(&t[..3], &[32, 33, 34], "VPS, SPS, PPS first: {t:?}");
+        assert!(t.iter().any(|&x| (16..=21).contains(&x)), "an IRAP slice: {t:?}");
+
+        // A frame whose length prefix runs past the end is refused.
+        let (info, mut frame) = fixture("clip-h264.mp4");
+        frame[0..4].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(annexb(&info, &frame).is_none());
+    }
+
+    #[test]
+    fn frame_transforms_follow_the_track() {
+        use crate::heif::Transform;
+        let (info, _) = fixture("clip-h264-rot.mp4");
+        assert_eq!(info.rotation, 270);
+        assert_eq!(frame_transforms(&info), vec![Transform::Rotate(1)]);
+        let mut i = info.clone();
+        i.rotation = 90;
+        i.mirror = true;
+        assert_eq!(frame_transforms(&i), vec![Transform::Mirror(1), Transform::Rotate(3)]);
+        i.rotation = 0;
+        i.mirror = false;
+        assert!(frame_transforms(&i).is_empty());
+    }
+
+    #[test]
+    fn yuv420_converts_crops_and_refuses_short_buffers() {
+        let nv12 = |fw, fh| Yuv420 { fw, fh, wide: false };
+        let all = |w, h| Area { x: 0, y: 0, w, h };
+        // 4x4 picture in a 6-wide pitch, cropped to 3x2: white luma, neutral chroma
+        // on the left, red-ish chroma on the right.
+        let pitch = 6usize;
+        let mut d = vec![235u8; pitch * 4];
+        d.extend_from_slice(&[128, 128, 90, 240, 0, 0, 128, 128, 90, 240, 0, 0]);
+        let img = yuv420_to_rgb(&d, pitch, nv12(4, 4), all(3, 2)).unwrap();
+        assert_eq!(img.dimensions(), (3, 2));
+        assert_eq!(img.get_pixel(0, 0).0, [255, 255, 255]);
+        let p = img.get_pixel(2, 1).0;
+        assert!(p[0] == 255 && p[1] < 200 && p[2] < 255, "{p:?}");
+        // The crop area moves the picture: from x 2 it starts with the red-ish part.
+        let img = yuv420_to_rgb(&d, pitch, nv12(4, 4), Area { x: 2, y: 2, w: 2, h: 2 }).unwrap();
+        assert_eq!(img.dimensions(), (2, 2));
+        assert_eq!(img.get_pixel(0, 0).0, p);
+        assert!(yuv420_to_rgb(&d, pitch, nv12(4, 4), Area { x: 6, y: 0, w: 2, h: 2 }).is_none());
+        assert!(yuv420_to_rgb(&d[..d.len() - 1], pitch, nv12(4, 4), all(3, 2)).is_none());
+        assert!(yuv420_to_rgb(&d, 3, nv12(4, 4), all(3, 2)).is_none(), "pitch narrower than the picture");
+        // Odd sizes: 5x3 needs 6 bytes per line (the last U/V pair) and 2 chroma lines.
+        let odd = vec![128u8; 6 * 5];
+        assert_eq!(yuv420_to_rgb(&odd, 6, nv12(5, 3), all(5, 3)).unwrap().dimensions(), (5, 3));
+        assert!(yuv420_to_rgb(&odd[..25], 5, nv12(5, 3), all(5, 3)).is_none(), "no panic, refused");
+        // P010: two bytes per sample, the value in the high byte.
+        let mut p010 = Vec::new();
+        for _ in 0..4 * 2 {
+            p010.extend_from_slice(&[0x00, 235]); // luma lines: 2 lines x 4 samples
+        }
+        for _ in 0..4 {
+            p010.extend_from_slice(&[0x00, 128]); // 1 chroma line: 2 U/V pairs
+        }
+        let img = yuv420_to_rgb(&p010, 8, Yuv420 { fw: 4, fh: 2, wide: true }, all(4, 2)).unwrap();
+        assert_eq!(img.get_pixel(3, 1).0, [255, 255, 255]);
+        // Big frames are sampled, both sides staying at least twice the thumbnail.
+        let (bw, bh) = (3840u32, 2160u32);
+        let big = vec![128u8; bw as usize * bh as usize * 3 / 2];
+        let img = yuv420_to_rgb(&big, bw as usize, nv12(bw, bh), all(bw, bh)).unwrap();
+        assert_eq!(img.dimensions(), (960, 540));
+    }
+
+    #[test]
+    fn bit_depth_from_the_configuration() {
+        assert_eq!(bit_depth(&fixture("clip-hevc.mp4").0), 8);
+        assert_eq!(bit_depth(&fixture("clip-hevc10.mp4").0), 10);
+        assert_eq!(bit_depth(&fixture("clip-h264.mp4").0), 8);
     }
 }

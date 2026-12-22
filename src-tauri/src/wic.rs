@@ -66,6 +66,7 @@ pub struct Probe {
 
 static PROBE: OnceLock<Probe> = OnceLock::new();
 static STARTED: OnceLock<Instant> = OnceLock::new();
+static ON_SETTLED: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 
 /// Starts the check in the background (once).
 pub fn start() {
@@ -77,9 +78,30 @@ pub fn start() {
                 log::info!("HEIC support: {p:?} ({} ms)", t.elapsed().as_millis());
                 p
             });
+            settled_now();
+        });
+        // A check that hangs settles by timing out: say so then too.
+        std::thread::spawn(|| {
+            std::thread::sleep(PROBE_TIMEOUT + Duration::from_millis(10));
+            settled_now();
         });
         Instant::now()
     });
+}
+
+fn settled_now() {
+    if let Some(f) = ON_SETTLED.get() {
+        f();
+    }
+}
+
+/// `f` runs when the check has finished or timed out (at once if it already has;
+/// it may run more than once), so HEIC jobs waiting for it start without delay.
+/// Only the first call registers.
+pub fn on_settled(f: impl Fn() + Send + Sync + 'static) {
+    if ON_SETTLED.set(Box::new(f)).is_ok() && settled() {
+        settled_now();
+    }
 }
 
 /// The result if the check has finished.
@@ -265,17 +287,22 @@ thread_local! {
     static FACTORY: RefCell<Option<IWICImagingFactory>> = const { RefCell::new(None) };
 }
 
-/// This thread's WIC factory. A failure is returned with its own error code and is
-/// not remembered: the next call tries again.
-fn factory() -> Result<IWICImagingFactory, Error> {
+/// COM on this thread (once). Multithreaded apartment. S_FALSE (already) or
+/// RPC_E_CHANGED_MODE (the thread has another apartment, e.g. the UI thread) are
+/// fine for WIC and Media Foundation.
+pub(crate) fn com_init() {
     COM_READY.with(|ready| {
         if !ready.get() {
-            // Multithreaded apartment. S_FALSE (already) or RPC_E_CHANGED_MODE (the
-            // thread has another apartment, e.g. the UI thread) are fine for WIC.
             let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
             ready.set(true);
         }
     });
+}
+
+/// This thread's WIC factory. A failure is returned with its own error code and is
+/// not remembered: the next call tries again.
+fn factory() -> Result<IWICImagingFactory, Error> {
+    com_init();
     FACTORY.with(|f| {
         if let Some(x) = f.borrow().as_ref() {
             return Ok(x.clone());

@@ -205,31 +205,81 @@ pub fn apply_transforms(mut img: RgbImage, transforms: &[crate::heif::Transform]
 }
 
 /// What this build can do for video frames. Stored with each video result; a video
-/// stored "without a frame" by an older/less capable version (lower number) is
-/// tried again. Raise it for Windows once frames are decoded there.
-pub const VIDEO_FRAME_VERSION: i64 = if cfg!(target_os = "macos") { 1 } else { 0 };
+/// stored "without a frame" by an older/less capable version (lower number, or no
+/// number) is tried again. Negative numbers: `Codec::missing_code`.
+pub const VIDEO_FRAME_VERSION: i64 = if cfg!(any(target_os = "macos", windows)) { 1 } else { 0 };
+
+/// What is stored with a video besides its frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoMeta {
+    /// Duration in ms; `None` when the index doesn't say (e.g. fragmented MP4).
+    pub dur: Option<u64>,
+    /// `VIDEO_FRAME_VERSION`, or the code of the codec whose decoder was missing.
+    pub fver: i64,
+}
+
+/// Negative frame-version codes (see `Codec::missing_code`) whose decoder is
+/// installed now: videos stored with one of them are tried again.
+pub fn installed_codec_codes() -> Vec<i64> {
+    #[cfg(windows)]
+    {
+        use crate::video::Codec;
+        [Codec::H264, Codec::Hevc].into_iter().filter(|&c| crate::mf::has_decoder(c)).map(Codec::missing_code).collect()
+    }
+    #[cfg(not(windows))]
+    Vec::new()
+}
 
 /// Video: duration (ms) and, where the OS can decode it, a thumbnail of the first
 /// key frame. Reads only the index and that one frame (≈0.2–0.35 MB measured on
 /// iPhone/Android clips of 3–100 s, 5–190 MB; at most ≈12.5 MB: `video::MAX_MOOV` + `MAX_FRAME`). `Err(Decode)` = not a video we understand.
-/// The duration is `None` when the index doesn't say (e.g. fragmented MP4).
-pub fn video(src: &mut Source) -> Result<(Option<Thumb>, Option<u64>), Error> {
+pub fn video(src: &mut Source) -> Result<(Option<Thumb>, VideoMeta), Error> {
     let info = crate::video::probe(src)?.ok_or_else(|| Error::Decode("no video index".into()))?;
-    let dur = (info.duration_ms > 0).then_some(info.duration_ms);
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut meta = VideoMeta { dur: (info.duration_ms > 0).then_some(info.duration_ms), fver: VIDEO_FRAME_VERSION };
     #[cfg(target_os = "macos")]
     {
-        let Some(frame) = crate::video::read_keyframe(src, &info)? else { return Ok((None, dur)) };
-        let Some(still) = crate::video::frame_as_heic(&info, &frame) else { return Ok((None, dur)) };
+        let Some(frame) = crate::video::read_keyframe(src, &info)? else { return Ok((None, meta)) };
+        let Some(still) = crate::video::frame_as_heic(&info, &frame) else { return Ok((None, meta)) };
         match crate::imageio::decode_thumbnail(&still, MAX_SIZE) {
-            Ok(img) => Ok((Some(finish(img, "video-frame")), dur)),
+            Ok(img) => Ok((Some(finish(img, "video-frame")), meta)),
             Err(e) => {
                 log::debug!("video frame not decodable: {e}");
-                Ok((None, dur))
+                Ok((None, meta))
             }
         }
     }
-    #[cfg(not(target_os = "macos"))]
-    Ok((None, dur))
+    #[cfg(windows)]
+    {
+        let Some(codec) = crate::video::codec_of(&info) else { return Ok((None, meta)) };
+        // No decoder: don't even read the frame. Remembered by codec, so the video is
+        // tried again once one is installed (e.g. "HEVC Video Extensions").
+        if !crate::mf::has_decoder(codec) {
+            meta.fver = codec.missing_code();
+            return Ok((None, meta));
+        }
+        let Some(frame) = crate::video::read_keyframe(src, &info)? else { return Ok((None, meta)) };
+        let Some((codec, stream)) = crate::video::annexb(&info, &frame) else { return Ok((None, meta)) };
+        match crate::mf::decode_frame(&info, codec, &stream) {
+            Ok(img) => {
+                let img = apply_transforms(img, &crate::video::frame_transforms(&info));
+                Ok((Some(finish(img, "video-frame")), meta))
+            }
+            Err(crate::mf::Error::Missing(c)) => {
+                meta.fver = c.missing_code();
+                Ok((None, meta))
+            }
+            // This computer's trouble (start-up, settings, memory): like a missing
+            // HEIC decoder, not remembered, so the video is tried again next time.
+            Err(e @ crate::mf::Error::Env(_)) => Err(Error::Unavailable(format!("video frame: {e}"))),
+            Err(e @ crate::mf::Error::Bad(_)) => {
+                log::info!("video frame not decodable: {e}");
+                Ok((None, meta))
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    Ok((None, meta))
 }
 
 /// Phase 2: read everything and decode.
@@ -737,6 +787,41 @@ mod tests {
             let os = crate::imageio::decode_thumbnail(&file, 256).unwrap();
             let ours = apply_transforms(plain.clone(), t);
             assert_eq!((quadrants(&ours), ours.dimensions()), (quadrants(&os), os.dimensions()), "case {t:?}");
+        }
+    }
+
+    /// The real clips end to end: index, key frame, decoder, orientation. On macOS
+    /// (ImageIO) every clip gives its frame; on Windows a clip whose decoder is
+    /// missing must say which one (so it is tried again once it is installed).
+    #[test]
+    fn video_clips_give_upright_frames() {
+        use std::sync::{atomic::AtomicBool, Arc};
+        for (name, want, size, missing) in [
+            ("clip-h264.mp4", "rbgy", (64, 32), -1),
+            ("clip-hevc.mp4", "rbgy", (64, 32), -2),
+            // 10-bit HEVC (Main 10, like iPhone HDR clips).
+            ("clip-hevc10.mp4", "rbgy", (64, 32), -2),
+            // Shown turned a quarter clockwise (rotation 270 = a quarter counter-
+            // clockwise in HEIF terms): the right side goes up.
+            ("clip-h264-rot.mp4", "byrg", (32, 64), -1),
+        ] {
+            let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/test").join(name);
+            let mut src = Source::open(&p, Arc::new(AtomicBool::new(false))).unwrap();
+            let (thumb, meta) = video(&mut src).unwrap();
+            println!("{name}: frame {}, {meta:?}", thumb.is_some());
+            match thumb {
+                Some(t) => {
+                    let img = image::load_from_memory(&t.jpeg).unwrap().to_rgb8();
+                    assert_eq!((img.dimensions(), quadrants(&img).as_str()), (size, want), "{name}");
+                    assert_eq!(meta.fver, VIDEO_FRAME_VERSION);
+                }
+                None => {
+                    assert!(cfg!(not(target_os = "macos")), "{name}: macOS decodes every clip");
+                    if cfg!(windows) {
+                        assert_eq!(meta.fver, missing, "{name}: no frame, so its decoder must be missing");
+                    }
+                }
+            }
         }
     }
 }

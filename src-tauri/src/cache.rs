@@ -55,6 +55,8 @@ pub struct NewThumb<'a> {
     pub jpeg: Option<&'a [u8]>,
     /// Videos: duration in ms.
     pub dur: Option<u64>,
+    /// Videos: `thumb::VideoMeta::fver` (None for photos).
+    pub fver: Option<i64>,
 }
 
 fn now() -> i64 {
@@ -186,15 +188,35 @@ impl Cache {
 
     /// Like `states_for_dir`, but only reads (doesn't count as viewing the folder).
     fn rows_for_dir(&self, dir: &str) -> HashMap<String, (u64, i64, bool)> {
+        // Which decoders are installed is asked only for folders with a video that
+        // lacked one (asking Windows can take a moment; most folders have none).
+        let lacking = self
+            .read
+            .lock()
+            .unwrap()
+            .prepare_cached("SELECT 1 FROM thumbs WHERE dir=?1 AND data IS NULL AND fver < 0 LIMIT 1")
+            .and_then(|mut st| st.exists([dir]))
+            .unwrap_or(false);
+        let codes = if lacking { crate::thumb::installed_codec_codes() } else { Vec::new() };
+        self.rows_for_dir_with(dir, crate::thumb::VIDEO_FRAME_VERSION, &codes)
+    }
+
+    /// A video stored "without a frame" counts as not done, so it is tried again,
+    /// when the app that stored it could not make frames yet (frame version 0 up to
+    /// `version - 1`, or none: rows from before the column, recognised as videos by
+    /// their name), or when the decoder it lacked is installed now (`codes`).
+    fn rows_for_dir_with(&self, dir: &str, version: i64, codes: &[i64]) -> HashMap<String, (u64, i64, bool)> {
         let c = self.read.lock().unwrap();
         let mut out = HashMap::new();
-        if let Ok(mut st) = c.prepare_cached(
-            // A video recorded "without a frame" by an app that could not make frames
-            // yet counts as not done, so it is tried again once we can.
+        // Plain integers from this program, so they can go into the text.
+        let codes = codes.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(",");
+        let sql = format!(
             "SELECT path,size,mtime,data IS NOT NULL FROM thumbs WHERE dir=?1
-               AND NOT (data IS NULL AND dur IS NOT NULL AND COALESCE(fver,0) < ?2)",
-        ) {
-            if let Ok(rows) = st.query_map(params![dir, crate::thumb::VIDEO_FRAME_VERSION], |r| {
+               AND NOT (data IS NULL AND lower(substr(path,-4)) IN ('.mov','.mp4','.m4v')
+                        AND (COALESCE(fver,0) BETWEEN 0 AND ?2 - 1 OR fver IN ({codes})))"
+        );
+        if let Ok(mut st) = c.prepare_cached(&sql) {
+            if let Ok(rows) = st.query_map(params![dir, version], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)?, r.get::<_, bool>(3)?))
             }) {
                 for (p, s, m, ok) in rows.flatten() {
@@ -263,7 +285,7 @@ impl Cache {
                             bytes,
                             t,
                             it.dur.map(|d| d as i64),
-                            it.dur.map(|_| crate::thumb::VIDEO_FRAME_VERSION)
+                            it.fver
                         ],
                     )
                     .is_ok()
@@ -433,7 +455,7 @@ mod tests {
     fn roundtrip_and_validity() {
         let dir = tmp("rt");
         let c = Cache::open(&dir).unwrap();
-        c.put_thumbs(&[NewThumb { path: "/x/a.jpg", dir: "/x", size: 10, mtime: 5, jpeg: Some(b"abc"), dur: None }]);
+        c.put_thumbs(&[NewThumb { path: "/x/a.jpg", dir: "/x", size: 10, mtime: 5, jpeg: Some(b"abc"), dur: None, fver: None }]);
         let st = c.states_for_dir("/x");
         assert_eq!(state_of(st.get("/x/a.jpg"), Some(10), Some(5)), ThumbState::Ready);
         // Not listed yet: the cached row counts for now.
@@ -449,7 +471,7 @@ mod tests {
     fn clear_removes_everything() {
         let dir = tmp("clear");
         let c = Cache::open(&dir).unwrap();
-        c.put_thumbs(&[NewThumb { path: "/x/a.jpg", dir: "/x", size: 1, mtime: 1, jpeg: Some(b"abc"), dur: None }]);
+        c.put_thumbs(&[NewThumb { path: "/x/a.jpg", dir: "/x", size: 1, mtime: 1, jpeg: Some(b"abc"), dur: None, fver: None }]);
         c.put_listing("/x", &Listing { dirs: vec!["sub".into()], files: vec![] });
         assert!(c.total_bytes() > 0);
         c.clear();
@@ -458,7 +480,7 @@ mod tests {
         assert!(c.get_thumb("/x/a.jpg").is_none());
         assert!(c.get_listing("/x").is_none());
         // Still usable afterwards, and reopening sees the same (empty) state.
-        c.put_thumbs(&[NewThumb { path: "/x/b.jpg", dir: "/x", size: 1, mtime: 1, jpeg: Some(b"z"), dur: None }]);
+        c.put_thumbs(&[NewThumb { path: "/x/b.jpg", dir: "/x", size: 1, mtime: 1, jpeg: Some(b"z"), dur: None, fver: None }]);
         drop(c);
         let c = Cache::open(&dir).unwrap();
         assert!(c.get_thumb("/x/b.jpg").is_some());
@@ -480,7 +502,7 @@ mod tests {
             let rows: Vec<NewThumb> = paths
                 .iter()
                 .enumerate()
-                .map(|(i, p)| NewThumb { path: p, dir: &d, size: 1, mtime: 1, jpeg: (i % 5 != 0).then_some(&blob[..]), dur: None })
+                .map(|(i, p)| NewThumb { path: p, dir: &d, size: 1, mtime: 1, jpeg: (i % 5 != 0).then_some(&blob[..]), dur: None, fver: None })
                 .collect();
             // Make older folders look older.
             c.put_thumbs(&rows);
@@ -508,7 +530,7 @@ mod tests {
                         let paths: Vec<String> = (0..5).map(|i| format!("{d}/{}.jpg", (round * 5 + i) % 40)).collect();
                         let rows: Vec<NewThumb> = paths
                             .iter()
-                            .map(|p| NewThumb { path: p, dir: &d, size: 1, mtime: round, jpeg: Some(&blob[..]), dur: None })
+                            .map(|p| NewThumb { path: p, dir: &d, size: 1, mtime: round, jpeg: Some(&blob[..]), dur: None, fver: None })
                             .collect();
                         c.put_thumbs(&rows);
                         if round % 7 == 0 {
@@ -556,7 +578,7 @@ mod tests {
                 let d = format!("/big/{batch}");
                 let paths: Vec<String> = (0..100).map(|i| format!("{d}/IMG_{i:04}.HEIC")).collect();
                 let rows: Vec<NewThumb> =
-                    paths.iter().map(|p| NewThumb { path: p, dir: &d, size: 1, mtime: 1, jpeg: Some(&blob[..]), dur: None }).collect();
+                    paths.iter().map(|p| NewThumb { path: p, dir: &d, size: 1, mtime: 1, jpeg: Some(&blob[..]), dur: None, fver: None }).collect();
                 c.put_thumbs(&rows);
                 c.write.lock().unwrap().execute("UPDATE thumbs SET atime=? WHERE dir=?", params![batch, d]).unwrap();
             }
@@ -566,7 +588,7 @@ mod tests {
         let c = Cache::open_with_limit(&dir, limit).unwrap();
         assert!(c.total_bytes() > 2 * limit);
         let t = std::time::Instant::now();
-        c.put_thumbs(&[NewThumb { path: "/new/a.jpg", dir: "/new", size: 1, mtime: 1, jpeg: Some(b"x"), dur: None }]);
+        c.put_thumbs(&[NewThumb { path: "/new/a.jpg", dir: "/new", size: 1, mtime: 1, jpeg: Some(b"x"), dur: None, fver: None }]);
         let took = t.elapsed();
         eprintln!("eviction of ~240 MB cache took {took:?}");
         // Old algorithm: ~370 ms here; new: ~40 ms.
@@ -631,8 +653,8 @@ mod tests {
         // The video duration column was added: old rows have none, new ones keep theirs.
         assert!(c.durations_for_dir("/写真").is_empty());
         c.put_thumbs(&[
-            NewThumb { path: "/写真/v.MOV", dir: "/写真", size: 9, mtime: 9, jpeg: Some(b"f"), dur: Some(83_500) },
-            NewThumb { path: "/写真/w.mp4", dir: "/写真", size: 9, mtime: 9, jpeg: None, dur: Some(2_000) },
+            NewThumb { path: "/写真/v.MOV", dir: "/写真", size: 9, mtime: 9, jpeg: Some(b"f"), dur: Some(83_500), fver: Some(crate::thumb::VIDEO_FRAME_VERSION) },
+            NewThumb { path: "/写真/w.mp4", dir: "/写真", size: 9, mtime: 9, jpeg: None, dur: Some(2_000), fver: Some(crate::thumb::VIDEO_FRAME_VERSION) },
         ]);
         let d = c.durations_for_dir("/写真");
         assert_eq!((d.len(), d["/写真/v.MOV"], d["/写真/w.mp4"]), (2, 83_500, 2_000));
@@ -640,7 +662,7 @@ mod tests {
         let st = c.states_for_dir("/写真");
         assert_eq!(st.get("/写真/w.mp4"), Some(&(9, 9, false)));
         // ...but one stored by a version that could not make frames is tried again
-        // (only matters where this version can, i.e. macOS today).
+        // (only matters where this version can: macOS and Windows).
         c.write.lock().unwrap().execute("UPDATE thumbs SET fver=NULL WHERE path='/写真/w.mp4'", []).unwrap();
         let st = c.states_for_dir("/写真");
         assert_eq!(st.contains_key("/写真/w.mp4"), crate::thumb::VIDEO_FRAME_VERSION == 0);
@@ -663,12 +685,12 @@ mod tests {
         assert_eq!(c.folder_status(d), FolderStatus::None, "nothing cached yet");
         let p = |n: &str| Path::new(d).join(n).to_string_lossy().into_owned();
         let (pa, pb, pc) = (p("a.jpg"), p("b.jpg"), p("c.png"));
-        c.put_thumbs(&[NewThumb { path: &pa, dir: d, size: 1, mtime: 1, jpeg: Some(b"a"), dur: None }]);
+        c.put_thumbs(&[NewThumb { path: &pa, dir: d, size: 1, mtime: 1, jpeg: Some(b"a"), dur: None, fver: None }]);
         assert_eq!(c.folder_status(d), FolderStatus::Partial);
         // b's size is unknown in the listing: the cached row counts. c "could not be made" counts too.
         c.put_thumbs(&[
-            NewThumb { path: &pb, dir: d, size: 2, mtime: 2, jpeg: Some(b"b"), dur: None },
-            NewThumb { path: &pc, dir: d, size: 3, mtime: 3, jpeg: None, dur: None },
+            NewThumb { path: &pb, dir: d, size: 2, mtime: 2, jpeg: Some(b"b"), dur: None, fver: None },
+            NewThumb { path: &pc, dir: d, size: 3, mtime: 3, jpeg: None, dur: None, fver: None },
         ]);
         assert_eq!(c.folder_status(d), FolderStatus::Full);
         // a changed since its thumbnail was made.
@@ -696,6 +718,46 @@ mod tests {
         c.put_listing("/nowhere/empty", &Listing { dirs: vec!["x".into()], files: vec![] });
         assert_eq!(c.folder_status("/nowhere/empty"), FolderStatus::Empty);
         assert_eq!(serde_json::to_string(&FolderStatus::Partial).unwrap(), "\"partial\"");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn videos_without_a_frame_are_retried_when_they_should_be() {
+        let dir = std::env::temp_dir().join(format!("pv-cache-fver-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let c = Cache::open(&dir).unwrap();
+        let d = "/v";
+        let row = |p: &'static str, jpeg: Option<&'static [u8]>, dur: Option<u64>, fver: Option<i64>| NewThumb {
+            path: p,
+            dir: d,
+            size: 1,
+            mtime: 1,
+            jpeg,
+            dur,
+            fver,
+        };
+        c.put_thumbs(&[
+            row("/v/old.mov", None, Some(5), None),      // from before frame versions
+            row("/v/nodur.MP4", None, None, None),       // old, length unknown too
+            row("/v/v0.m4v", None, Some(5), Some(0)),    // a version without frames
+            row("/v/done.mov", None, None, Some(2)),     // this version found no frame
+            row("/v/hevc.mov", None, Some(5), Some(-2)), // HEVC decoder was missing
+            row("/v/h264.mp4", None, None, Some(-1)),    // H.264 decoder was missing
+            row("/v/ok.mov", Some(b"f"), Some(5), Some(2)),
+            row("/v/broken.jpg", None, None, None), // a photo: never retried this way
+        ]);
+        let kept = |codes: &[i64]| {
+            let mut k: Vec<_> = c.rows_for_dir_with(d, 2, codes).into_keys().collect();
+            k.sort();
+            k
+        };
+        assert_eq!(kept(&[]), ["/v/broken.jpg", "/v/done.mov", "/v/h264.mp4", "/v/hevc.mov", "/v/ok.mov"]);
+        // HEVC Video Extensions installed: only the HEVC video is tried again.
+        assert_eq!(kept(&[-2]), ["/v/broken.jpg", "/v/done.mov", "/v/h264.mp4", "/v/ok.mov"]);
+        assert_eq!(kept(&[-1, -2]), ["/v/broken.jpg", "/v/done.mov", "/v/ok.mov"]);
+        // A video stored again with a version keeps it, even without a duration.
+        c.put_thumbs(&[row("/v/nodur.MP4", None, None, Some(2))]);
+        assert!(kept(&[]).contains(&"/v/nodur.MP4".to_string()));
         std::fs::remove_dir_all(dir).ok();
     }
 }
