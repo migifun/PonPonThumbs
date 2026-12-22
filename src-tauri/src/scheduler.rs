@@ -95,6 +95,9 @@ enum Outcome {
     Broken,
     /// I/O problem (network hiccup, file gone): shown as failed now, retried next time.
     Unreadable,
+    /// The system's decoder is missing or failed (e.g. Windows without the HEVC
+    /// extension): shown as failed now, not stored, tried again next launch.
+    Unavailable,
 }
 
 struct Finished {
@@ -361,6 +364,10 @@ fn pick(s: &State) -> Option<usize> {
         if photos_left && j.item.kind == Kind::Video {
             continue;
         }
+        // Windows HEIC while the decoder check runs: leave the worker to others.
+        if !thumb::ready(j.item.kind) {
+            continue;
+        }
         // Keep the memory held by whole-file reads bounded.
         if j.phase == Phase::Slow && s.slow_bytes > 0 && s.slow_bytes + charge(&j.item) > SLOW_BYTES_BUDGET {
             continue;
@@ -547,7 +554,10 @@ fn run_job(
     on_open(src.size, src.mtime);
     if let Some(why) = thumb::skip_reason(item.kind, Some(src.size)) {
         log::info!("not making a thumbnail for {}: {why}", item.path);
-        return JobResult::Done(Outcome::Broken);
+        // "Too large" is the file's own; "this computer cannot decode the kind"
+        // (e.g. the HEIC check ended without a decoder after this job was queued)
+        // must not be remembered for the file.
+        return JobResult::Done(skip_outcome(thumb::supported(item.kind)));
     }
     let io_err = |e: &std::io::Error| {
         if e.kind() == ErrorKind::Interrupted || cancel.load(Ordering::Relaxed) {
@@ -567,6 +577,10 @@ fn run_job(
                 log::info!("cannot read video index of {}: {e}", item.path);
                 JobResult::Done(Outcome::Broken)
             }
+            Err(thumb::Error::Unavailable(e)) => {
+                log::info!("no decoder for {} now: {e}", item.path);
+                JobResult::Done(Outcome::Unavailable)
+            }
             Err(thumb::Error::Io(e)) => io_err(&e),
         };
     }
@@ -574,6 +588,10 @@ fn run_job(
         Phase::Fast => match thumb::fast(&mut src, item.kind) {
             Ok(Some(t)) => JobResult::Done(Outcome::Thumb(t.jpeg)),
             Ok(None) | Err(thumb::Error::Decode(_)) => JobResult::NeedFull,
+            Err(thumb::Error::Unavailable(e)) => {
+                log::info!("no decoder for {} now: {e}", item.path);
+                JobResult::Done(Outcome::Unavailable)
+            }
             Err(thumb::Error::Io(e)) => io_err(&e),
         },
         Phase::Slow => match thumb::full(&mut src, item.kind) {
@@ -582,8 +600,22 @@ fn run_job(
                 log::info!("cannot make thumbnail for {}: {e}", item.path);
                 JobResult::Done(Outcome::Broken)
             }
+            Err(thumb::Error::Unavailable(e)) => {
+                log::info!("no decoder for {} now: {e}", item.path);
+                JobResult::Done(Outcome::Unavailable)
+            }
             Err(thumb::Error::Io(e)) => io_err(&e),
         },
+    }
+}
+
+/// What a skipped file ends as: `Broken` (remembered) only if this computer could
+/// decode its kind, i.e. the file itself is the reason.
+fn skip_outcome(kind_supported: bool) -> Outcome {
+    if kind_supported {
+        Outcome::Broken
+    } else {
+        Outcome::Unavailable
     }
 }
 
@@ -605,7 +637,7 @@ fn writer(inner: Arc<Inner>, rx: mpsc::Receiver<Finished>, notify: impl Fn(Updat
                 let jpeg = match &f.outcome {
                     Outcome::Thumb(d) => Some(d.as_slice()),
                     Outcome::Broken => None,
-                    Outcome::Unreadable => return None,
+                    Outcome::Unreadable | Outcome::Unavailable => return None,
                 };
                 // Unknown only if the file could not even be opened (or a decoder panicked
                 // before): stored as 0, which the next listing with real sizes won't match.
@@ -962,6 +994,55 @@ mod tests {
         assert_eq!(job_state(&sched, "/x/a.png"), (JobState::Pending, ThumbState::Missing));
         let (_, _, it2, _) = take(&sched);
         assert_eq!((it2.size, it2.mtime), (Some(200), Some(2)));
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    /// "Cannot decode this file" is remembered; "this computer cannot decode it now"
+    /// (e.g. a Windows codec missing or failing) is not, so it is tried again later
+    /// and does not count as done in the folder mark.
+    #[test]
+    fn decoder_trouble_is_not_remembered() {
+        let (sched, d) = manual("unavailable");
+        let gen = sched.begin("/x");
+        let (tx, rx) = mpsc::channel();
+        for (name, outcome) in [("/x/broken.heic", Outcome::Broken), ("/x/later.heic", Outcome::Unavailable)] {
+            tx.send(Finished { gen, dir: "/x".into(), item: item(name, 10, 1), outcome, seq: 1, dur: None }).unwrap();
+        }
+        drop(tx);
+        let seen = std::sync::Mutex::new(Vec::new());
+        writer(sched.inner.clone(), rx, |u| seen.lock().unwrap().extend(u.items.into_iter().map(|t| (t.path, t.state))));
+        let rows = sched.inner.cache.states_for_dir("/x");
+        assert_eq!(rows.get("/x/broken.heic"), Some(&(10, 1, false)));
+        assert_eq!(rows.get("/x/later.heic"), None);
+        // Both are shown as "no thumbnail" for now.
+        let seen = seen.into_inner().unwrap();
+        assert!(seen.iter().all(|(_, st)| *st == ThumbState::Failed) && seen.len() == 2);
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn skipped_for_lack_of_a_decoder_is_not_broken() {
+        assert!(matches!(skip_outcome(true), Outcome::Broken));
+        assert!(matches!(skip_outcome(false), Outcome::Unavailable));
+    }
+
+    /// Windows: a HEIC job queued while the check ran, run after it found no working
+    /// decoder (the CI runner's case), ends as Unavailable and is not stored.
+    #[cfg(windows)]
+    #[test]
+    fn heic_after_a_failed_check_is_not_remembered() {
+        crate::wic::wait();
+        if thumb::supported(Kind::Heic) {
+            eprintln!("this Windows decodes HEIC; nothing to check");
+            return;
+        }
+        let d = tmp("heic-unavail");
+        let path = d.join("a.heic");
+        std::fs::write(&path, crate::heif::tests::PROBE).unwrap();
+        let it = item(path.to_str().unwrap(), crate::heif::tests::PROBE.len() as u64, 1);
+        assert!(thumb::ready(Kind::Heic));
+        let r = run_job(&it, Phase::Fast, Arc::new(AtomicBool::new(false)), &|_, _| {}, &std::cell::Cell::new(None));
+        assert!(matches!(r, JobResult::Done(Outcome::Unavailable)));
         std::fs::remove_dir_all(d).ok();
     }
 

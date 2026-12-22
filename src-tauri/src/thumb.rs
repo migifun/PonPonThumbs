@@ -30,7 +30,11 @@ pub struct Thumb {
 #[derive(Debug)]
 pub enum Error {
     Io(io::Error),
+    /// The file cannot be made into a thumbnail (broken, too big, ...): remembered.
     Decode(String),
+    /// This computer could not decode it right now (a codec missing or failing):
+    /// not remembered, so it is tried again after the codec is installed or works.
+    Unavailable(String),
 }
 impl From<io::Error> for Error {
     fn from(e: io::Error) -> Self {
@@ -42,6 +46,7 @@ impl std::fmt::Display for Error {
         match self {
             Error::Io(e) => write!(f, "io: {e}"),
             Error::Decode(s) => write!(f, "decode: {s}"),
+            Error::Unavailable(s) => write!(f, "decoder unavailable: {s}"),
         }
     }
 }
@@ -50,8 +55,11 @@ impl std::fmt::Display for Error {
 /// Decided *before* reading anything, so unsupported files cost no network traffic.
 pub fn supported(kind: Kind) -> bool {
     match kind {
-        // HEIC needs the OS's HEVC decoder (ImageIO). Windows (WIC + Microsoft's
-        // extensions) is not implemented yet.
+        // HEIC needs the OS's HEVC decoder: ImageIO on macOS; on Windows WIC with
+        // Microsoft's HEIF + HEVC extensions, checked once (`wic::probe`).
+        #[cfg(windows)]
+        Kind::Heic => crate::wic::heic_supported(),
+        #[cfg(not(windows))]
         Kind::Heic => cfg!(target_os = "macos"),
         // Videos: the duration everywhere; the frame needs the OS decoder (macOS for now).
         Kind::Jpeg | Kind::Other | Kind::Video => true,
@@ -63,6 +71,9 @@ pub fn supported(kind: Kind) -> bool {
 /// the file is open.
 pub fn skip_reason(kind: Kind, size: Option<u64>) -> Option<&'static str> {
     if !supported(kind) {
+        if kind == Kind::Heic && cfg!(windows) {
+            return Some("needs the HEIF and HEVC extensions from Microsoft");
+        }
         return Some("unsupported on this platform");
     }
     // Files without a cheap path would have to be read whole.
@@ -76,7 +87,7 @@ pub fn skip_reason(kind: Kind, size: Option<u64>) -> Option<&'static str> {
 pub fn has_fast_path(kind: Kind) -> bool {
     match kind {
         Kind::Jpeg => true,
-        Kind::Heic => cfg!(target_os = "macos"),
+        Kind::Heic => cfg!(any(target_os = "macos", windows)),
         Kind::Other => false,
         // Never read whole: index + one key frame.
         Kind::Video => true,
@@ -100,8 +111,97 @@ pub fn fast(src: &mut Source, kind: Kind) -> Result<Option<Thumb>, Error> {
                 }
             }
         }
+        // Orientation is taken out of the small file and applied here, so the result
+        // does not depend on whether the installed decoder applies it.
+        #[cfg(windows)]
+        Kind::Heic => {
+            heic_decoder()?;
+            let Some((small, transforms)) = crate::heif::extract_thumbnail_plain(src)? else { return Ok(None) };
+            match crate::wic::decode(&small, MAX_SIZE, MAX_HEIC_PIXELS) {
+                Ok(img) if img.width().max(img.height()) >= MIN_EMBEDDED => {
+                    Ok(Some(finish(apply_transforms(img, &transforms), "heic-thumb-wic")))
+                }
+                Ok(_) => Ok(None),
+                // A broken thumbnail item: try the whole picture.
+                Err(e) if e.is_bad_data() => {
+                    log::debug!("HEIC thumbnail item not decodable: {e}");
+                    Ok(None)
+                }
+                // The decoder failed: reading the whole file would not help.
+                Err(e) => Err(Error::Unavailable(e.to_string())),
+            }
+        }
         _ => Ok(None),
     }
+}
+
+/// Windows: HEIC thumbnails need the check (`wic::wait`) to have found a working
+/// decoder. Otherwise the file is left alone and not remembered as broken.
+#[cfg(windows)]
+fn heic_decoder() -> Result<&'static crate::wic::Probe, Error> {
+    match crate::wic::wait() {
+        Some(p) if p.support == crate::wic::HeicSupport::Ok => Ok(p),
+        Some(p) => Err(Error::Unavailable(format!("HEIC: {:?} ({})", p.support, p.detail))),
+        None => Err(Error::Unavailable("HEIC: the check did not finish in time".into())),
+    }
+}
+
+/// Largest HEIC decoded whole on Windows (the decoder holds the full picture).
+#[cfg(windows)]
+const MAX_HEIC_PIXELS: u64 = 100_000_000;
+
+/// Can a job of this kind run now? Windows: HEIC jobs wait (without holding a
+/// worker) until the HEIC check has finished; everything else runs at once.
+pub fn ready(kind: Kind) -> bool {
+    #[cfg(windows)]
+    if kind == Kind::Heic {
+        return crate::wic::settled();
+    }
+    let _ = kind;
+    true
+}
+
+/// What is left to do after a decoder that applied only some of a file's steps
+/// (rotations if `rotated`, mirrors if `mirrored`): undo what it did, then do all
+/// of them. (A mirror before a quarter turn is not the same mirror after it, so
+/// the missing steps alone would be wrong.)
+pub fn remaining_steps(
+    file: &[crate::heif::Transform],
+    rotated: bool,
+    mirrored: bool,
+) -> Vec<crate::heif::Transform> {
+    use crate::heif::Transform::{Mirror, Rotate};
+    if !rotated && !mirrored {
+        return file.to_vec();
+    }
+    let done = file.iter().filter(|t| match t {
+        Rotate(_) => rotated,
+        Mirror(_) => mirrored,
+    });
+    let undo = done.rev().map(|t| match *t {
+        Rotate(q) => Rotate((4 - q % 4) % 4),
+        Mirror(m) => Mirror(m),
+    });
+    let mut steps: Vec<_> = undo.collect();
+    steps.extend_from_slice(file);
+    steps
+}
+
+/// Applies HEIF rotation/mirror steps in order.
+pub fn apply_transforms(mut img: RgbImage, transforms: &[crate::heif::Transform]) -> RgbImage {
+    use crate::heif::Transform;
+    for t in transforms {
+        img = match *t {
+            // irot turns counter-clockwise; imageops::rotate90 is clockwise.
+            Transform::Rotate(1) => imageops::rotate270(&img),
+            Transform::Rotate(2) => imageops::rotate180(&img),
+            Transform::Rotate(3) => imageops::rotate90(&img),
+            Transform::Rotate(_) => img,
+            Transform::Mirror(1) => imageops::flip_horizontal(&img),
+            Transform::Mirror(_) => imageops::flip_vertical(&img),
+        };
+    }
+    img
 }
 
 /// What this build can do for video frames. Stored with each video result; a video
@@ -137,6 +237,8 @@ pub fn full(src: &mut Source, kind: Kind) -> Result<Thumb, Error> {
     if kind == Kind::Video {
         return Err(Error::Decode("videos are never read whole".into()));
     }
+    #[cfg(windows)]
+    let heic = if kind == Kind::Heic { Some(heic_decoder()?) } else { None };
     let data = match src.read_all() {
         Ok(d) => d,
         Err(e) if e.kind() == io::ErrorKind::FileTooLarge => return Err(Error::Decode(e.to_string())),
@@ -144,7 +246,7 @@ pub fn full(src: &mut Source, kind: Kind) -> Result<Thumb, Error> {
     };
     // PNG/TIFF/… are decoded at full resolution (up to DECODE_LIMIT each); cap how many
     // run at once so the total stays bounded too.
-    let _permit = (kind == Kind::Other).then(DecodePermit::acquire);
+    let _permit = (kind == Kind::Other || (cfg!(windows) && kind == Kind::Heic)).then(DecodePermit::acquire);
     #[cfg(target_os = "macos")]
     {
         match crate::imageio::decode_thumbnail(&data, MAX_SIZE) {
@@ -152,6 +254,18 @@ pub fn full(src: &mut Source, kind: Kind) -> Result<Thumb, Error> {
             Err(e) if kind == Kind::Heic => return Err(Error::Decode(e)),
             Err(e) => log::debug!("ImageIO failed ({e}); trying Rust decoders"),
         }
+    }
+    #[cfg(windows)]
+    if let Some(p) = heic {
+        let img = crate::wic::decode(&data, MAX_SIZE, MAX_HEIC_PIXELS).map_err(|e| {
+            if e.is_bad_data() {
+                Error::Decode(e.to_string())
+            } else {
+                Error::Unavailable(e.to_string())
+            }
+        })?;
+        let steps = remaining_steps(&crate::heif::primary_transforms(&data), p.applies_rotation, p.applies_mirror);
+        return Ok(finish(apply_transforms(img, &steps), "wic"));
     }
     match kind {
         Kind::Jpeg => jpeg_scaled(&data).map(|i| finish(i, "jpeg-scaled")),
@@ -501,5 +615,128 @@ mod tests {
             tx.send(all.len()).unwrap();
         });
         assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), DECODE_SLOTS);
+    }
+
+    // ---------------------------------------------------------- HEIF orientation
+
+    use crate::heif::Transform::{self, Mirror, Rotate};
+
+    /// Which of the probe's four colours a pixel is: r(ed), b(lue), g(reen), y(ellow).
+    fn colour(p: &image::Rgb<u8>) -> char {
+        let [r, g, b] = p.0.map(|c| c as i32);
+        let refs = [('r', [230, 40, 40]), ('b', [40, 60, 230]), ('g', [40, 190, 60]), ('y', [240, 220, 40])];
+        refs.iter().min_by_key(|(_, c)| (r - c[0]).pow(2) + (g - c[1]).pow(2) + (b - c[2]).pow(2)).unwrap().0
+    }
+
+    /// Colours of the four quadrant centres: top-left, top-right, bottom-left, bottom-right.
+    fn quadrants(img: &RgbImage) -> String {
+        let (w, h) = img.dimensions();
+        [(w / 4, h / 4), (3 * w / 4, h / 4), (w / 4, 3 * h / 4), (3 * w / 4, 3 * h / 4)]
+            .iter()
+            .map(|&(x, y)| colour(img.get_pixel(x, y)))
+            .collect()
+    }
+
+    fn quad_image() -> RgbImage {
+        RgbImage::from_fn(64, 32, |x, y| {
+            image::Rgb(match (x < 32, y < 16) {
+                (true, true) => [230, 40, 40],
+                (false, true) => [40, 60, 230],
+                (true, false) => [40, 190, 60],
+                (false, false) => [240, 220, 40],
+            })
+        })
+    }
+
+    const CASES: &[&[Transform]] = &[
+        &[],
+        &[Rotate(1)],
+        &[Rotate(2)],
+        &[Rotate(3)],
+        &[Mirror(0)],
+        &[Mirror(1)],
+        &[Mirror(1), Rotate(1)],
+        &[Mirror(0), Rotate(3)],
+    ];
+
+    #[test]
+    fn transforms_turn_and_flip() {
+        let img = quad_image();
+        assert_eq!(quadrants(&img), "rbgy");
+        let got: Vec<(String, (u32, u32))> = CASES
+            .iter()
+            .map(|t| {
+                let o = apply_transforms(img.clone(), t);
+                (quadrants(&o), o.dimensions())
+            })
+            .collect();
+        let want = [
+            ("rbgy", (64, 32)),
+            ("byrg", (32, 64)), // a quarter counter-clockwise: the right side goes up
+            ("ygbr", (64, 32)),
+            ("gryb", (32, 64)),
+            ("gyrb", (64, 32)), // imir 0: top-bottom
+            ("bryg", (64, 32)), // imir 1: left-right
+            ("rgby", (32, 64)),
+            ("rgby", (32, 64)),
+        ];
+        for (i, ((q, d), w)) in got.iter().zip(want).enumerate() {
+            assert_eq!((q.as_str(), *d), w, "case {:?}", CASES[i]);
+        }
+    }
+
+    /// A decoder that applied only some steps, fixed up by `remaining_steps`, ends
+    /// where all steps applied would.
+    #[test]
+    fn remaining_steps_finish_the_job() {
+        let img = quad_image();
+        for t in CASES {
+            let want = apply_transforms(img.clone(), t);
+            for (rot, mir) in [(false, false), (true, false), (false, true), (true, true)] {
+                let applied: Vec<_> = t
+                    .iter()
+                    .copied()
+                    .filter(|s| matches!((s, rot, mir), (Rotate(_), true, _) | (Mirror(_), _, true)))
+                    .collect();
+                let by_decoder = apply_transforms(img.clone(), &applied);
+                let ours = apply_transforms(by_decoder, &remaining_steps(t, rot, mir));
+                assert_eq!(ours, want, "case {t:?}, decoder applied rotation {rot} mirror {mir}");
+            }
+        }
+        // Applied everything: nothing left; applied nothing: everything left.
+        let t = [Mirror(1), Rotate(1)];
+        assert_eq!(apply_transforms(quad_image(), &remaining_steps(&t, true, true)), quad_image());
+        assert_eq!(remaining_steps(&t, false, false), t.to_vec());
+    }
+
+    /// The same, with ImageIO's picture as the reference (macOS): a decoder that
+    /// turns but does not flip, then our fix-up, equals ImageIO with both.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn remaining_steps_match_imageio() {
+        let plain = crate::imageio::decode_thumbnail(crate::heif::tests::PROBE, 256).unwrap();
+        for t in CASES {
+            let file = crate::heif::with_transforms(crate::heif::tests::PROBE, t).unwrap();
+            let os = crate::imageio::decode_thumbnail(&file, 256).unwrap();
+            let rotated_only: Vec<_> = t.iter().copied().filter(|s| matches!(s, Rotate(_))).collect();
+            let ours = apply_transforms(apply_transforms(plain.clone(), &rotated_only), &remaining_steps(t, true, false));
+            assert_eq!((quadrants(&ours), ours.dimensions()), (quadrants(&os), os.dimensions()), "case {t:?}");
+        }
+    }
+
+    /// The reference: what ImageIO (macOS) shows for the same file with irot/imir.
+    /// Windows applies the steps itself with `apply_transforms`; both must agree.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn transforms_match_imageio() {
+        let plain = crate::imageio::decode_thumbnail(crate::heif::tests::PROBE, 256).unwrap();
+        assert_eq!(plain.dimensions(), (64, 32));
+        assert_eq!(quadrants(&plain), "rbgy");
+        for t in CASES {
+            let file = crate::heif::with_transforms(crate::heif::tests::PROBE, t).unwrap();
+            let os = crate::imageio::decode_thumbnail(&file, 256).unwrap();
+            let ours = apply_transforms(plain.clone(), t);
+            assert_eq!((quadrants(&ours), ours.dimensions()), (quadrants(&os), os.dimensions()), "case {t:?}");
+        }
     }
 }

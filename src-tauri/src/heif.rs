@@ -226,6 +226,22 @@ fn parse_meta(m: &[u8]) -> Option<Meta> {
 /// Reads the HEIC thumbnail item and returns it as a small, self-contained HEIC file.
 /// `Ok(None)` if the file has no usable thumbnail.
 pub fn extract_thumbnail_heic(src: &mut Source) -> io::Result<Option<Vec<u8>>> {
+    Ok(thumbnail_parts(src)?.map(|(props, data)| build_heic(&props, &data)))
+}
+
+/// Like `extract_thumbnail_heic`, but the small file has no rotation/mirror: they are
+/// returned separately for the caller to apply. Used on Windows, so the result does
+/// not depend on whether the installed HEIF decoder applies them.
+pub fn extract_thumbnail_plain(src: &mut Source) -> io::Result<Option<(Vec<u8>, Vec<Transform>)>> {
+    Ok(thumbnail_parts(src)?.map(|(props, data)| {
+        let (rest, transforms) = split_transforms(props);
+        (build_heic(&rest, &data), transforms)
+    }))
+}
+
+/// The thumbnail item's properties (with the primary's rotation/mirror if it has none)
+/// and its coded bytes.
+fn thumbnail_parts(src: &mut Source) -> io::Result<Option<(Vec<Vec<u8>>, Vec<u8>)>> {
     // Find the top-level meta box.
     let mut pos = 0u64;
     let mut meta_range = None;
@@ -319,7 +335,81 @@ pub fn extract_thumbnail_heic(src: &mut Source) -> io::Result<Option<Vec<u8>>> {
     if !has(&props, b"hvcC") || props.len() > 127 {
         return Ok(None);
     }
-    Ok(Some(build_heic(&props, &data)))
+    Ok(Some((props, data)))
+}
+
+/// Orientation steps of a HEIF image, in the order they apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transform {
+    /// `irot`: quarter turns counter-clockwise (0–3).
+    Rotate(u8),
+    /// `imir`: 1 flips left-right, 0 top-bottom (how ImageIO reads Apple's files;
+    /// see `video::frame_as_heic`).
+    Mirror(u8),
+}
+
+fn transform_of(p: &[u8]) -> Option<Transform> {
+    match p.get(4..8)? {
+        b"irot" => Some(Transform::Rotate(p.get(8)? & 3)),
+        b"imir" => Some(Transform::Mirror(p.get(8)? & 1)),
+        _ => None,
+    }
+}
+
+/// Separates rotation/mirror properties from the rest. The transforms keep their order.
+pub fn split_transforms(props: Vec<Vec<u8>>) -> (Vec<Vec<u8>>, Vec<Transform>) {
+    let mut rest = Vec::new();
+    let mut transforms = Vec::new();
+    for p in props {
+        match transform_of(&p) {
+            Some(t) => transforms.push(t),
+            None => rest.push(p),
+        }
+    }
+    (rest, transforms)
+}
+
+/// Parses the top-level `meta` of a whole HEIF file held in memory.
+fn meta_in_memory(file: &[u8]) -> Option<Meta> {
+    let (_, s, e) = boxes(file).into_iter().find(|(t, _, _)| t == b"meta")?;
+    parse_meta(&file[s..e])
+}
+
+/// Rotation/mirror of the primary image of a whole HEIF file in memory.
+pub fn primary_transforms(file: &[u8]) -> Vec<Transform> {
+    let Some(meta) = meta_in_memory(file) else { return Vec::new() };
+    props_of(&meta, meta.primary).unwrap_or_default().iter().filter_map(|p| transform_of(p)).collect()
+}
+
+/// The property box for one transform.
+fn transform_box(t: Transform) -> Vec<u8> {
+    let mut b = Vec::new();
+    match t {
+        Transform::Rotate(q) => put_box(&mut b, b"irot", &[q & 3]),
+        Transform::Mirror(m) => put_box(&mut b, b"imir", &[m & 1]),
+    }
+    b
+}
+
+/// Rebuilds a single-image HEIC (in memory) with the given rotation/mirror instead of
+/// its own. With `[Rotate(1)]` (a quarter turn counter-clockwise) this is how the app
+/// finds out once whether the OS decoder applies `irot`/`imir` itself (the result is
+/// taller than wide) or not.
+pub fn with_transforms(file: &[u8], transforms: &[Transform]) -> Option<Vec<u8>> {
+    let meta = meta_in_memory(file)?;
+    if !meta.items.iter().any(|(i, t)| *i == meta.primary && t == b"hvc1") {
+        return None;
+    }
+    let (_, method, extents) = meta.locs.iter().find(|(i, _, _)| *i == meta.primary)?;
+    let mut data = Vec::new();
+    for e in extents {
+        let (s, l) = (usize::try_from(e.offset).ok()?, usize::try_from(e.length).ok()?);
+        let src = if *method == 1 { &meta.idat } else if *method == 0 { file } else { return None };
+        data.extend_from_slice(src.get(s..s.checked_add(l)?)?);
+    }
+    let (mut props, _) = split_transforms(props_of(&meta, meta.primary)?);
+    props.extend(transforms.iter().map(|&t| transform_box(t)));
+    (props.len() <= 127).then(|| build_heic(&props, &data))
 }
 
 /// Copies of an item's property boxes, in order. `None` if there are more than our
@@ -413,6 +503,11 @@ pub(crate) mod tests {
 
     /// A HEIC-shaped file: primary item 1, thumbnail item 2 (`thmb` -> 1) whose data is `thumb`.
     pub(crate) fn sample_heic(thumb: &[u8]) -> Vec<u8> {
+        sample_heic_with(thumb, &[])
+    }
+
+    /// Like `sample_heic`, with extra properties (e.g. irot/imir) on the thumbnail.
+    pub(crate) fn sample_heic_with(thumb: &[u8], extra: &[Transform]) -> Vec<u8> {
         let mut ftyp = Vec::new();
         put_box(&mut ftyp, b"ftyp", b"heic\0\0\0\0mif1heic");
         let build = |data_off: u32| {
@@ -436,9 +531,14 @@ pub(crate) mod tests {
             let mut ipco = Vec::new();
             put_box(&mut ipco, b"hvcC", &[1, 2, 3, 4]);
             put_box(&mut ipco, b"ispe", &[0, 0, 0, 0, 0, 0, 1, 64, 0, 0, 0, 240]);
+            for &t in extra {
+                ipco.extend_from_slice(&transform_box(t));
+            }
+            let mut ipma = vec![0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 2 + extra.len() as u8, 0x81, 0x02];
+            ipma.extend((0..extra.len()).map(|i| 0x83 + i as u8));
             let mut iprp = Vec::new();
             put_box(&mut iprp, b"ipco", &ipco);
-            put_box(&mut iprp, b"ipma", &[0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 2, 0x81, 0x02]);
+            put_box(&mut iprp, b"ipma", &ipma);
             put_box(&mut m, b"iprp", &iprp);
             let mut iloc = vec![0, 0, 0, 0, 0x44, 0x00, 0, 1, 0, 2, 0, 0, 0, 1];
             iloc.extend_from_slice(&data_off.to_be_bytes());
@@ -455,13 +555,69 @@ pub(crate) mod tests {
         out
     }
 
-    fn extract(bytes: &[u8], name: &str) -> io::Result<Option<Vec<u8>>> {
+    fn with_source<T>(bytes: &[u8], name: &str, f: impl FnOnce(&mut Source) -> T) -> T {
         let p = std::env::temp_dir().join(format!("pv-heif-{}-{name}", std::process::id()));
         std::fs::write(&p, bytes).unwrap();
         let mut src = Source::open(&p, Arc::new(AtomicBool::new(false))).unwrap();
-        let r = extract_thumbnail_heic(&mut src);
+        let r = f(&mut src);
+        drop(src);
         std::fs::remove_file(&p).ok();
         r
+    }
+
+    fn extract(bytes: &[u8], name: &str) -> io::Result<Option<Vec<u8>>> {
+        with_source(bytes, name, extract_thumbnail_heic)
+    }
+
+    /// Single-image HEVC HEIC, 64×32: red / blue on top, green / yellow below.
+    pub(crate) const PROBE: &[u8] = include_bytes!("../assets/probe.heic");
+
+    fn has_box(file: &[u8], t: &[u8; 4]) -> bool {
+        file.windows(4).any(|w| w == t)
+    }
+
+    #[test]
+    fn plain_thumbnail_leaves_orientation_to_the_caller() {
+        use Transform::*;
+        let file = sample_heic_with(b"THUMBDATA", &[Mirror(1), Rotate(3)]);
+        // macOS: the small file keeps irot/imir for ImageIO.
+        let small = extract(&file, "keep").unwrap().unwrap();
+        assert!(has_box(&small, b"irot") && has_box(&small, b"imir"));
+        // Windows: taken out, returned in their order.
+        let (plain, t) = with_source(&file, "plain", extract_thumbnail_plain).unwrap().unwrap();
+        assert_eq!(t, vec![Mirror(1), Rotate(3)]);
+        assert!(!has_box(&plain, b"irot") && !has_box(&plain, b"imir"));
+        assert!(plain.ends_with(b"THUMBDATA") && has_box(&plain, b"hvcC"));
+        // No orientation at all: nothing to apply.
+        let (_, t) = with_source(&sample_heic(b"X"), "none", extract_thumbnail_plain).unwrap().unwrap();
+        assert!(t.is_empty());
+    }
+
+    #[test]
+    fn transforms_of_whole_files() {
+        use Transform::*;
+        assert!(primary_transforms(PROBE).iter().all(|t| *t == Rotate(0)));
+        let turned = with_transforms(PROBE, &[Rotate(1)]).unwrap();
+        assert_eq!(primary_transforms(&turned), vec![Rotate(1)]);
+        let both = with_transforms(PROBE, &[Mirror(0), Rotate(2)]).unwrap();
+        assert_eq!(primary_transforms(&both), vec![Mirror(0), Rotate(2)]);
+        // Same coded image, same config.
+        assert!(has_box(&turned, b"hvcC") && has_box(&turned, b"ispe"));
+        assert!(primary_transforms(b"not a heif").is_empty());
+        assert!(with_transforms(b"not a heif", &[]).is_none());
+        for cut in 0..PROBE.len() {
+            let _ = with_transforms(&PROBE[..cut], &[Rotate(1)]);
+            let _ = primary_transforms(&PROBE[..cut]);
+        }
+    }
+
+    #[test]
+    fn split_keeps_order() {
+        use Transform::*;
+        let props = vec![transform_box(Rotate(1)), b"\0\0\0\x0chvcC1234".to_vec(), transform_box(Mirror(0))];
+        let (rest, t) = split_transforms(props);
+        assert_eq!(t, vec![Rotate(1), Mirror(0)]);
+        assert_eq!(rest.len(), 1);
     }
 
     /// A broken `iloc` claiming 65535 empty extents per item must not allocate much.
