@@ -5,8 +5,11 @@
 #   a *draft* release is made with the three files. Check it on GitHub, then "Publish".
 #   Running it again for the same tag reuses that draft (files are replaced, the
 #   text you edited is kept). A release that is already published is never changed.
-# - Run it by hand (Actions → Release → Run workflow), or change this file in a
-#   pull request: the apps are built and kept as workflow artifacts only.
+# - Nothing else starts it (no pull requests, no manual runs). The Mac tests run
+#   here before the Mac build (pull requests are tested on Windows only).
+# - If a job fails (e.g. no Mac runner was free), "Re-run failed jobs" on the same
+#   run: finished builds are kept (their files are reused) and the same draft is
+#   completed. See "リリースの作り方" in README.md.
 #
 # The apps are not signed by Apple or Microsoft (the Mac app is ad-hoc signed),
 # so the first launch needs the steps in .github/release-notes.md.
@@ -17,17 +20,11 @@ name: Release
 on:
   push:
     tags: ['v*']
-  workflow_dispatch:
-  pull_request:
-    paths:
-      - .github/workflows/release.yml
-      - .github/release-notes.md
-      - src-tauri/tauri.conf.json
 
 permissions:
   contents: read
 
-# One run per tag (or branch) at a time; a second one waits instead of racing.
+# One run per tag at a time; a second one waits instead of racing.
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
@@ -50,13 +47,12 @@ jobs:
             echo "::error::versions differ: tauri.conf.json $conf, package.json $pkg, Cargo.toml $cargo"
             exit 1
           fi
-          if [ "$GITHUB_REF_TYPE" = tag ] && [ "v$conf" != "$GITHUB_REF_NAME" ]; then
+          if [ "v$conf" != "$GITHUB_REF_NAME" ]; then
             echo "::error::tag $GITHUB_REF_NAME does not match the app version (v$conf)"
             exit 1
           fi
 
       - name: Tagged commit is in main
-        if: github.ref_type == 'tag'
         run: |
           git fetch --quiet origin main
           if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
@@ -98,6 +94,14 @@ jobs:
 
       - run: npm ci
 
+      # Pull requests are tested on Windows only (ci.yml): test the Mac here.
+      - name: Test (Mac)
+        if: matrix.name == 'mac'
+        run: |
+          npx tsc --noEmit
+          npm test
+          (cd src-tauri && cargo test)
+
       # One app for both Apple silicon and Intel Macs. .app is zipped with ditto
       # (keeps the signature and attributes); the .dmg is made by Tauri.
       - name: Build (Mac)
@@ -129,8 +133,8 @@ jobs:
           if-no-files-found: error
 
   release:
-    # Only for a pushed tag (not when run by hand, even with a tag selected).
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    # Waits for both builds. After "Re-run failed jobs" it gets the files of the
+    # builds that had finished in the earlier attempt too (same run).
     needs: build
     runs-on: ubuntu-latest
     permissions:

@@ -92,12 +92,19 @@ npm test                       # 画面側
 (cd src-tauri && cargo test)   # Rust 側
 ```
 
+GitHub Actions のテスト（`ci.yml`）は Windows だけで動きます。Mac のテストは、PR を出す前に手元の Mac で上の2つを動かしてください。
+
 ### リリースの作り方
 
 1. `src-tauri/tauri.conf.json`・`package.json`・`src-tauri/Cargo.toml` の版をそろえて上げ、PR で main に入れます。
 2. main のそのコミットに `v0.3.0` のようなタグをつけて push します。
-3. GitHub Actions（`.github/workflows/release.yml`）が、版がそろっていてタグのコミットが main にあるかを確かめます。そのあと Mac と Windows のアプリを作り、**下書き**のリリースに3つのファイルを付けます。
-   途中で失敗したときは、同じタグでワークフローをやり直せば、その下書きを使い回します（公開済みのリリースは変えません）。
+3. GitHub Actions（`.github/workflows/release.yml`）が、版がそろっていてタグのコミットが main にあるかを確かめます。そのあと Mac（テストのあとにビルド）と Windows のアプリを作り、**下書き**のリリースに3つのファイルを付けます。このワークフローはタグのときだけ動きます。
+   - Mac のマシンが空かずに止まったときなど、途中で失敗したときは、その実行の「Re-run failed jobs」を押します。できあがっていた方（Windows など）は作り直さずにそのファイルを使い、同じ下書きにそろえます（公開済みのリリースは変えません）。
+   - 3つそろったかは、実行の最後の「The draft has the three files」が通ったかで分かります。手で見るときは次のとおりです。
+     ```sh
+     gh release view v0.3.0 --json isDraft,assets --jq '.isDraft, .assets[].name'
+     ```
+     `PonPonThumbs_<版>_mac.dmg`・`_mac.zip`・`_windows_x64-setup.exe` の3つが出れば、そろっています。
 4. 下書きの文章（元は `.github/release-notes.md`）を確かめ、「この版でできること」を書き直してから「Publish」を押します。
 
 ## 速さを調べるための道具
