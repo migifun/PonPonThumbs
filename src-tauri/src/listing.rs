@@ -469,7 +469,9 @@ mod tests {
         assert!(a.files[1].mtime.unwrap() > 1_600_000_000_000);
         let n = n.unwrap();
         assert!(n.same_names(&a));
-        assert_eq!(n.files[1].size, None);
+        // Names only, except on Windows, where the enumeration carries the size for free.
+        let want = if cfg!(windows) { Some(5) } else { None };
+        assert_eq!(n.files[1].size, want);
     }
 
     #[test]
