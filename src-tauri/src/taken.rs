@@ -12,6 +12,18 @@
 /// Seconds between 1904-01-01 (QuickTime's epoch) and 1970-01-01.
 const QT_EPOCH: u64 = 2_082_844_800;
 
+/// Later years are taken as a broken clock.
+const MAX_YEAR: u32 = 2100;
+
+fn days_in(y: u32, m: u32) -> u32 {
+    match m {
+        2 if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
 fn digits(s: &[u8]) -> Option<u32> {
     if s.is_empty() || !s.iter().all(u8::is_ascii_digit) {
         return None;
@@ -30,8 +42,9 @@ fn wall_clock(s: &[u8]) -> Option<String> {
     let h = digits(&s[11..13])?;
     let mi = digits(&s[14..16])?;
     let se = digits(&s[17..19])?;
-    // "0000:00:00 00:00:00" and other placeholders some cameras write.
-    if !(1900..=2200).contains(&y) || !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || se > 60 {
+    // "0000:00:00 00:00:00" and other placeholders some cameras write, and days
+    // no calendar has (31 February).
+    if !(1900..=MAX_YEAR).contains(&y) || !(1..=12).contains(&mo) || d < 1 || d > days_in(y, mo) || h > 23 || mi > 59 || se > 60 {
         return None;
     }
     Some(format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{se:02}"))
@@ -59,8 +72,8 @@ pub fn iso(text: &str) -> Option<String> {
 /// implausible values (before 2000, e.g. a camera without a clock) are no record.
 pub fn quicktime_secs(secs: u64) -> Option<String> {
     let unix = secs.checked_sub(QT_EPOCH)?;
-    // 2000-01-01 .. 2200-01-01
-    (946_684_800..7_258_118_400).contains(&unix).then(|| format!("@{unix}"))
+    // 2000-01-01 .. 2101-01-01
+    (946_684_800..4_133_980_800).contains(&unix).then(|| format!("@{unix}"))
 }
 
 /// Seconds since 1970 of a normalised wall-clock text read as UTC.
@@ -90,6 +103,13 @@ mod tests {
         assert_eq!(exif(b"    :  :     :  :  \0"), None);
         assert_eq!(exif(b"2024:13:01 12:34:56\0"), None);
         assert_eq!(exif(b"2024:08:01"), None);
+        // Days and years no clock should give.
+        assert_eq!(exif(b"2024:02:31 12:00:00\0"), None);
+        assert_eq!(exif(b"2023:02:29 12:00:00\0"), None);
+        assert_eq!(exif(b"2024:02:29 12:00:00\0").as_deref(), Some("2024-02-29 12:00:00"));
+        assert_eq!(exif(b"2024:04:31 12:00:00\0"), None);
+        assert_eq!(exif(b"2199:08:01 12:00:00\0"), None);
+        assert_eq!(iso("2199-08-01T12:00:00Z"), None);
         assert_eq!(exif(b""), None);
     }
 

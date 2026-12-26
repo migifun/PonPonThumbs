@@ -41,8 +41,11 @@ button:disabled { opacity: .4; cursor: default; }
 main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
 #bar { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--line); background: var(--panel); }
 #path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
-#status { color: var(--dim); white-space: nowrap; font-variant-numeric: tabular-nums; }
-#zoom { width: 90px; }
+#status { color: var(--dim); white-space: nowrap; font-variant-numeric: tabular-nums; min-width: 0; overflow: hidden; text-overflow: ellipsis; flex: 0 1 auto; }
+#bar > button, #bar > input { flex: none; }
+#path { min-width: 60px; }
+#zoom { width: 90px; flex: none; }
+@media (max-width: 760px) { #side { width: 200px; min-width: 0; } #zoom { width: 64px; } #label { padding: 3px 6px; } }
 
 #scroller { flex: 1; overflow-y: auto; position: relative; }
 #spacer { width: 1px; }

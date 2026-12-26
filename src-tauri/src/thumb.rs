@@ -597,8 +597,9 @@ where
         for k in 0..n {
             let e = &body[k * 12..k * 12 + 12];
             let (tag, typ, count) = (u16_(e, 0), u16_(e, 2), u32_(e, 4));
-            // Dates: ASCII "YYYY:MM:DD HH:MM:SS\0" (20 bytes, stored elsewhere).
-            if typ == 2 && matches!(tag, 0x9003 | 0x9004 | 0x0132) && (20..=64).contains(&count) {
+            // Capture dates: ASCII "YYYY:MM:DD HH:MM:SS\0" (20 bytes, stored elsewhere).
+            // Not DateTime (0x0132): that is when the file was last changed.
+            if typ == 2 && matches!(tag, 0x9003 | 0x9004) && (20..=64).contains(&count) {
                 ascii.push((tag, u32_(e, 8), count));
                 continue;
             }
@@ -638,10 +639,11 @@ where
             }
         }
     }
-    // Taken: DateTimeOriginal, else DateTimeDigitized, else the IFD0 DateTime. The
+    // Taken: DateTimeOriginal, else DateTimeDigitized (never the IFD0 DateTime,
+    // which edits and exports change). The
     // strings sit next to the IFDs, in bytes the block cache usually holds already.
     let mut taken = None;
-    for tag in [0x9003, 0x9004, 0x0132] {
+    for tag in [0x9003, 0x9004] {
         let Some(&(_, off, count)) = ascii.iter().find(|a| a.0 == tag) else { continue };
         if off as u64 + count as u64 > len {
             continue;
@@ -999,6 +1001,13 @@ pub(crate) mod tests {
     /// A JPEG of `img` with an EXIF block: orientation, an optional capture time
     /// (DateTimeOriginal) and an optional embedded thumbnail.
     pub(crate) fn exif_jpeg(img: &RgbImage, orientation: u16, date: Option<&str>, thumb: Option<&[u8]>) -> Vec<u8> {
+        let dates: Vec<(u16, &str)> = date.map(|d| (0x9003, d)).into_iter().collect();
+        exif_jpeg_dates(img, orientation, &dates, thumb)
+    }
+
+    /// Like `exif_jpeg`, with any date tags (DateTimeOriginal 0x9003, Digitized
+    /// 0x9004, DateTime 0x0132) in the EXIF IFD, in the order given.
+    pub(crate) fn exif_jpeg_dates(img: &RgbImage, orientation: u16, dates: &[(u16, &str)], thumb: Option<&[u8]>) -> Vec<u8> {
         let mut main = Vec::new();
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut main, 95).encode_image(img).unwrap();
         // Big-endian TIFF: IFD0 (orientation, EXIF pointer) at 8, EXIF IFD, IFD1, then data.
@@ -1021,17 +1030,26 @@ pub(crate) mod tests {
         };
         let ifd0_len = 2 + 12 * 2 + 4;
         let exif_off = 8 + ifd0_len as u32;
-        let exif_len = 2 + 12 + 4;
+        let n = dates.len().max(1) as u32;
+        let exif_len = 2 + 12 * n + 4;
         let ifd1_off = exif_off + exif_len;
         let ifd1_len = 2 + 12 * 2 + 4;
         let date_off = ifd1_off + ifd1_len;
-        let date_bytes: Vec<u8> = date.map(|d| [d.as_bytes(), b"\0"].concat()).unwrap_or_default();
+        let mut date_bytes = Vec::new();
+        let mut entries = Vec::new();
+        for (tag, d) in dates {
+            let b = [d.as_bytes(), b"\0"].concat();
+            entries.push((*tag, 2u16, b.len() as u32, date_off + date_bytes.len() as u32));
+            date_bytes.extend_from_slice(&b);
+        }
+        if entries.is_empty() {
+            // Without a date the EXIF IFD holds something else.
+            entries.push((0xA002, 4, 1, img.width()));
+        }
         let thumb_off = date_off + date_bytes.len() as u32;
         let mut tiff = b"MM\0\x2A\0\0\0\x08".to_vec();
         tiff.extend(ifd(&[(0x0112, 3, 1, orientation as u32), (0x8769, 4, 1, exif_off)], if thumb.is_some() { ifd1_off } else { 0 }));
-        // Without a date the EXIF IFD holds something else.
-        let dt = if date.is_some() { (0x9003, 2, date_bytes.len() as u32, date_off) } else { (0xA002, 4, 1, img.width()) };
-        tiff.extend(ifd(&[dt], 0));
+        tiff.extend(ifd(&entries, 0));
         tiff.extend(ifd(&[(0x0201, 4, 1, thumb_off), (0x0202, 4, 1, thumb.map_or(0, |t| t.len() as u32))], 0));
         tiff.extend_from_slice(&date_bytes);
         tiff.extend_from_slice(thumb.unwrap_or_default());
@@ -1086,6 +1104,40 @@ pub(crate) mod tests {
         }
     }
 
+    /// Only capture records count: DateTime (0x0132) is when the file was last
+    /// changed (edited, exported), not when the photo was taken.
+    #[test]
+    fn modification_time_is_not_a_capture_time() {
+        let img = RgbImage::from_pixel(64, 48, image::Rgb([9, 9, 9]));
+        let with_tag = |tag: u16| {
+            let mut f = exif_jpeg(&img, 1, Some("2025:12:01 10:00:00"), None);
+            // exif_jpeg writes DateTimeOriginal; retag that entry.
+            let at = f.windows(4).position(|w| w == [0x90, 0x03, 0, 2]).unwrap();
+            f[at..at + 2].copy_from_slice(&tag.to_be_bytes());
+            f
+        };
+        assert_eq!(taken_in_memory(&with_tag(0x9003), Kind::Jpeg).as_deref(), Some("2025-12-01 10:00:00"));
+        assert_eq!(taken_in_memory(&with_tag(0x9004), Kind::Jpeg).as_deref(), Some("2025-12-01 10:00:00"));
+        assert_eq!(taken_in_memory(&with_tag(0x0132), Kind::Jpeg), None);
+    }
+
+    /// DateTimeOriginal wins over DateTimeDigitized (a scan's digitized time is the
+    /// scanning day), whatever their order in the file; DateTime is never used.
+    #[test]
+    fn capture_time_priority() {
+        let img = RgbImage::from_pixel(64, 48, image::Rgb([9, 9, 9]));
+        let (orig, digi, changed) = ((0x9003, "2001:02:03 04:05:06"), (0x9004, "2010:01:01 00:00:00"), (0x0132, "2025:12:01 10:00:00"));
+        for dates in [vec![changed, digi, orig], vec![orig, digi, changed], vec![digi, orig]] {
+            let f = exif_jpeg_dates(&img, 1, &dates, None);
+            assert_eq!(taken_in_memory(&f, Kind::Jpeg).as_deref(), Some("2001-02-03 04:05:06"), "{dates:?}");
+        }
+        let f = exif_jpeg_dates(&img, 1, &[changed, digi], None);
+        assert_eq!(taken_in_memory(&f, Kind::Jpeg).as_deref(), Some("2010-01-01 00:00:00"));
+        // A placeholder original falls back to the digitized time, not the change time.
+        let f = exif_jpeg_dates(&img, 1, &[(0x9003, "0000:00:00 00:00:00"), changed], None);
+        assert_eq!(taken_in_memory(&f, Kind::Jpeg), None);
+    }
+
     #[test]
     fn broken_exif_dates_do_not_panic() {
         let img = RgbImage::from_pixel(64, 48, image::Rgb([9, 9, 9]));
@@ -1115,6 +1167,15 @@ pub(crate) mod tests {
         let (mut s2, p2) = source_of(&exif_jpeg(&big, 1, None, None), "big.jpg");
         let v = view(&mut s2, Kind::Jpeg, 300).unwrap();
         assert!(v.width().max(v.height()) <= 300 && v.width().max(v.height()) >= 150, "{:?}", v.dimensions());
+        // A file with a small embedded preview: the view is made from the image
+        // itself, not by enlarging the preview.
+        let mut small = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut small).encode_image(&RgbImage::from_pixel(160, 120, image::Rgb([0, 0, 0]))).unwrap();
+        let (mut s4, p4) = source_of(&exif_jpeg(&big, 1, None, Some(&small)), "embedded.jpg");
+        let v = view(&mut s4, Kind::Jpeg, 1024).unwrap();
+        assert_eq!(v.width(), 1024, "{:?}", v.dimensions());
+        assert!(v.pixels().any(|p| p[0] > 100 && p[1] > 100), "the picture, not the black preview");
+        std::fs::remove_file(p4).ok();
         // A big request is limited too.
         assert!(VIEW_MAX <= 4096);
         // Cancelled: the read stops.

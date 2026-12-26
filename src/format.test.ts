@@ -38,7 +38,9 @@ test('no capture time: the file date, marked as such', () => {
   assert.equal(l.short, 'ファイル 2024/01/01')
   // Not looked at yet: wait rather than show the file date and change later.
   assert.equal(dateLabel(null, mtime, true).kind, 'wait')
-  assert.equal(dateLabel(null, mtime, false).kind, 'file')
+  // Not read (could not be): not "no record" either.
+  assert.equal(dateLabel(null, mtime, false).kind, 'unknown')
+  assert.equal(dateLabel(null, mtime, false).long.includes('記録なし'), false)
   assert.equal(dateLabel('', null, false).short, '日付なし')
 })
 

@@ -50,8 +50,12 @@ export type DateLabel = {
   short: string
   /** long, for the preview: "2024/08/01 (木) 12:34:56" */
   long: string
-  /** "taken": recorded in the file; "file": the file's own date (no record); "wait": not known yet */
-  kind: 'taken' | 'file' | 'wait'
+  /**
+   * "taken": recorded in the file; "file": the file records none, so the file's own
+   * date; "wait": being read; "unknown": not read (could not be), so nothing is said
+   * about whether the file records one.
+   */
+  kind: 'taken' | 'file' | 'wait' | 'unknown'
 }
 
 const shortOf = (p: Parts) => `${p.y}/${p2(p.mo)}/${p2(p.d)} ${p2(p.h)}:${p2(p.mi)}`
@@ -66,6 +70,8 @@ export function dateLabel(taken: string | null, mtime: number | null, pending: b
   const t = parseTaken(taken)
   if (t) return { short: shortOf(t), long: longOf(t), kind: 'taken' }
   if (taken === null && pending) return { short: '…', long: '撮影日を読んでいます…', kind: 'wait' }
+  // Not read: never shown as "no record" (it may well have one).
+  if (taken === null) return { short: '撮影日不明', long: '撮影日を読めませんでした', kind: 'unknown' }
   if (mtime === null) return { short: '日付なし', long: '日付なし', kind: 'file' }
   const f = partsOf(new Date(mtime))
   // Marked so it is never mistaken for a capture time.

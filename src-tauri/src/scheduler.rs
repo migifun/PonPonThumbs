@@ -89,17 +89,41 @@ struct State {
     started: Instant,
     /// Pictures the user is waiting for (preview, large view) being read: no new
     /// thumbnail job starts meanwhile, so they don't share the disk or network.
-    holds: usize,
+    /// See `held`: only for this folder, for a limited time, and not once cancelled.
+    holds: Vec<HoldEntry>,
+    next_hold: u64,
+    hold_max: Duration,
 }
 
+struct HoldEntry {
+    id: u64,
+    gen: u64,
+    until: Instant,
+    cancel: Arc<AtomicBool>,
+}
+
+/// Longest a picture read may keep thumbnail jobs waiting. Reading a big photo
+/// from a slow drive takes a second or two; past this, a read that never returns
+/// (a drive gone away) must not stop the thumbnails.
+const HOLD_MAX: Duration = Duration::from_secs(3);
+
 /// See `Scheduler::hold`.
-pub struct Hold(Arc<Inner>);
+pub struct Hold {
+    inner: Arc<Inner>,
+    id: u64,
+}
 
 impl Drop for Hold {
     fn drop(&mut self) {
-        self.0.state.lock().unwrap().holds -= 1;
-        self.0.cv.notify_all();
+        self.inner.state.lock().unwrap().holds.retain(|h| h.id != self.id);
+        self.inner.cv.notify_all();
     }
+}
+
+/// A live hold pauses new jobs: one for the current folder, not cancelled, not too old.
+fn held(s: &State) -> bool {
+    let now = Instant::now();
+    s.holds.iter().any(|h| h.gen == s.gen && now < h.until && !h.cancel.load(Ordering::Relaxed))
 }
 
 enum Outcome {
@@ -192,7 +216,9 @@ impl Scheduler {
                 seq: 0,
                 cancel: Arc::new(AtomicBool::new(false)),
                 started: Instant::now(),
-                holds: 0,
+                holds: Vec::new(),
+                next_hold: 0,
+                hold_max: HOLD_MAX,
             }),
             cv: Condvar::new(),
             cache,
@@ -237,7 +263,11 @@ impl Scheduler {
         s.limit = 4;
         s.slow_limit = 2;
         s.started = Instant::now();
-        s.gen
+        let gen = s.gen;
+        drop(s);
+        // Holds of the old folder stop counting now.
+        self.inner.cv.notify_all();
+        gen
     }
 
     /// Local disks can take more parallel reads than a network drive.
@@ -318,20 +348,36 @@ impl Scheduler {
         }
     }
 
-    /// Pauses starting thumbnail jobs while the returned guard lives (running ones
-    /// finish). For a picture the user is looking at right now.
-    pub fn hold(&self) -> Hold {
-        self.inner.state.lock().unwrap().holds += 1;
-        Hold(self.inner.clone())
+    /// Pauses starting thumbnail jobs of folder session `gen` while the returned
+    /// guard lives (running ones finish), for a picture the user is looking at right
+    /// now. It stops counting when the user moves to another folder, when `cancel`
+    /// is set, or after `HOLD_MAX`, even if the read never returns. `None`: `gen` is
+    /// not the current session.
+    pub fn hold(&self, gen: u64, cancel: Arc<AtomicBool>) -> Option<Hold> {
+        let mut s = self.inner.state.lock().unwrap();
+        if s.gen != gen {
+            return None;
+        }
+        s.next_hold += 1;
+        let id = s.next_hold;
+        let until = Instant::now() + s.hold_max;
+        s.holds.push(HoldEntry { id, gen, until, cancel });
+        Some(Hold { inner: self.inner.clone(), id })
     }
 
     /// Waits while a picture the user is looking at is being read (for background
     /// work that is not a thumbnail job).
     pub fn hold_wait(&self) {
         let mut s = self.inner.state.lock().unwrap();
-        while s.holds > 0 {
-            s = self.inner.cv.wait_timeout(s, Duration::from_millis(200)).unwrap().0;
+        while held(&s) {
+            s = self.inner.cv.wait_timeout(s, Duration::from_millis(100)).unwrap().0;
         }
+    }
+
+    /// Folder of session `gen`, if it is the current one.
+    pub fn dir(&self, gen: u64) -> Option<String> {
+        let s = self.inner.state.lock().unwrap();
+        (s.gen == gen).then(|| s.dir.clone())
     }
 
     /// Cancellation flag of a session (shared with its file reads), for the folder listing.
@@ -390,7 +436,7 @@ fn priority(i: usize, phase: Phase, kind: Kind, vis: (usize, usize)) -> (u8, usi
 }
 
 fn pick(s: &State) -> Option<usize> {
-    if s.running >= s.limit || s.holds > 0 {
+    if s.running >= s.limit || held(s) {
         return None;
     }
     let slow_ok = s.running_slow < s.slow_limit;
@@ -446,8 +492,10 @@ fn worker(inner: Arc<Inner>) {
                     }
                     break (s.gen, s.dir.clone(), item, phase, token, s.cancel.clone());
                 }
-                // Timed wait: retries become due without anyone notifying us.
-                s = inner.cv.wait_timeout(s, Duration::from_millis(500)).unwrap().0;
+                // Timed wait: retries become due, and holds run out, without anyone
+                // notifying us.
+                let wait = if s.holds.is_empty() { 500 } else { 100 };
+                s = inner.cv.wait_timeout(s, Duration::from_millis(wait)).unwrap().0;
             }
         };
 
@@ -801,6 +849,33 @@ mod tests {
         (j.st, j.item.state)
     }
 
+    /// A picture read that never returns (a dead network drive) must not stop the
+    /// thumbnails of the next folder.
+    #[test]
+    fn a_stuck_picture_read_does_not_stop_other_folders() {
+        let d = tmp("stuckhold");
+        let cache = Arc::new(Cache::open(&d.join("cache")).unwrap());
+        let sched = Scheduler::new(cache, |_| {});
+        let old = sched.begin("/old");
+        // The read for the old folder's preview hangs: its hold is never released.
+        std::mem::forget(sched.hold(old, Arc::new(AtomicBool::new(false))));
+        let mut list = Vec::new();
+        for i in 0..5 {
+            let p = d.join(format!("p{i}.jpg"));
+            image::RgbImage::from_pixel(300, 200, image::Rgb([i * 40, 90, 50])).save(&p).unwrap();
+            list.push(item(&p.to_string_lossy(), std::fs::metadata(&p).unwrap().len(), 1));
+        }
+        let gen = sched.begin(&d.to_string_lossy());
+        sched.set_network(gen, false);
+        sched.set_items(gen, list);
+        let t0 = Instant::now();
+        while sched.progress().0 < 5 {
+            assert!(t0.elapsed() < Duration::from_secs(5), "thumbnails stalled at {:?}", sched.progress());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::fs::remove_dir_all(d).ok();
+    }
+
     /// While a picture the user waits for is read, no thumbnail job starts.
     #[test]
     fn hold_pauses_new_jobs() {
@@ -809,13 +884,31 @@ mod tests {
         sched.set_network(gen, false);
         sched.set_items(gen, vec![item("/x/a.jpg", 1, 1), item("/x/b.jpg", 1, 1)]);
         take(&sched);
-        let h = sched.hold();
-        let h2 = sched.hold();
-        assert!(pick(&sched.inner.state.lock().unwrap()).is_none());
+        let flag = || Arc::new(AtomicBool::new(false));
+        let can_pick = || pick(&sched.inner.state.lock().unwrap()).is_some();
+        let h = sched.hold(gen, flag());
+        let h2 = sched.hold(gen, flag());
+        assert!(!can_pick());
         drop(h);
-        assert!(pick(&sched.inner.state.lock().unwrap()).is_none(), "still held by the other");
+        assert!(!can_pick(), "still held by the other");
         drop(h2);
-        assert!(pick(&sched.inner.state.lock().unwrap()).is_some());
+        assert!(can_pick());
+        // A cancelled read no longer holds anything, even before it returns.
+        let cancel = flag();
+        let h3 = sched.hold(gen, cancel.clone());
+        assert!(!can_pick());
+        cancel.store(true, Ordering::Relaxed);
+        assert!(can_pick());
+        drop(h3);
+        // Nor does one that has gone on too long (a read that never returns).
+        sched.inner.state.lock().unwrap().hold_max = Duration::from_millis(50);
+        let stuck = sched.hold(gen, flag());
+        assert!(!can_pick());
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(can_pick());
+        std::mem::forget(stuck);
+        // Holds are for the current folder only.
+        assert!(sched.hold(gen - 1, flag()).is_none());
         std::fs::remove_dir_all(d).ok();
     }
 

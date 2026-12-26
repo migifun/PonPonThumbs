@@ -13,6 +13,7 @@ pub mod scheduler;
 pub mod taken;
 pub mod thumb;
 pub mod video;
+pub mod views;
 #[cfg(windows)]
 pub mod wic;
 #[cfg(windows)]
@@ -31,19 +32,10 @@ use tauri::{AppHandle, Emitter, Manager, State};
 struct AppState {
     cache: Arc<Cache>,
     sched: Scheduler,
-    views: Views,
+    /// Pictures for viewing (`view://`), see `views`.
+    views: views::Views,
     /// Session whose missing capture times are being filled in (0 = none).
     filling: std::sync::atomic::AtomicU64,
-}
-
-/// Pictures for viewing (`view://`). One request per channel ("p" = preview,
-/// "v" = large view) is alive: a newer one cancels the older one's file read. They
-/// are made one at a time, so at most one whole file and one decoded picture are in
-/// memory for them.
-#[derive(Default)]
-struct Views {
-    current: std::sync::Mutex<HashMap<String, Arc<AtomicBool>>>,
-    one_at_a_time: std::sync::Mutex<()>,
 }
 
 #[derive(Serialize, Clone)]
@@ -181,6 +173,8 @@ async fn open_folder(app: AppHandle, path: String) -> Result<OpenOut, String> {
     let st = app.state::<AppState>();
     // Nothing here touches the drive, so a cached folder shows even if the drive is offline.
     let gen = st.sched.begin(&path);
+    // Pictures of the folder being left are not wanted any more.
+    st.views.cancel(None);
 
     let prev = st.cache.get_listing(&path);
     let cached = prev.as_ref().map(|l| prepare(&st, gen, &path, l, true, 0));
@@ -388,16 +382,16 @@ fn cache_dir(app: &AppHandle) -> PathBuf {
 
 
 fn view_response(state: &AppState, uri: &str) -> tauri::http::Response<Vec<u8>> {
-    use std::sync::atomic::Ordering;
     use tauri::http::Response;
-    // view://localhost/<percent-encoded path>?max=<px>&ch=<p|v>&v=<size-mtime>
+    // view://localhost/<percent-encoded path>?max=<px>&ch=<p|v>&g=<session>&v=<size-mtime>
     let after_scheme = uri.split_once("://").map(|x| x.1).unwrap_or(uri);
     let rest = after_scheme.split_once('/').map(|x| x.1).unwrap_or("");
     let (path_part, query) = rest.split_once('?').unwrap_or((rest, ""));
     let path = percent_encoding::percent_decode_str(path_part).decode_utf8_lossy().into_owned();
     let arg = |k: &str| query.split('&').find_map(|kv| kv.strip_prefix(k)?.strip_prefix('='));
     let max = arg("max").and_then(|m| m.parse().ok()).unwrap_or(1024u32);
-    let ch = arg("ch").unwrap_or("p").to_string();
+    let ch = arg("ch").unwrap_or("p");
+    let gen = arg("g").and_then(|g| g.parse().ok()).unwrap_or(0u64);
     let fail = |status: u16, msg: String| {
         Response::builder()
             .status(status)
@@ -406,50 +400,50 @@ fn view_response(state: &AppState, uri: &str) -> tauri::http::Response<Vec<u8>> 
             .body(msg.into_bytes())
             .unwrap()
     };
-    let Some(kind) = listing::image_kind(&path) else { return fail(404, "not a picture".into()) };
-    let cancel = Arc::new(AtomicBool::new(false));
-    if let Some(old) = state.views.current.lock().unwrap().insert(ch.clone(), cancel.clone()) {
-        old.store(true, Ordering::Relaxed);
-    }
-    // No new thumbnail job starts until this picture is done.
-    let _hold = state.sched.hold();
-    let _one = state.views.one_at_a_time.lock().unwrap_or_else(|e| e.into_inner());
-    let gone = || fail(409, "replaced by a newer request".into());
-    if cancel.load(Ordering::Relaxed) {
-        return gone();
-    }
     let t = std::time::Instant::now();
-    let mut src = match reader::Source::open(Path::new(&path), cancel.clone()) {
-        Ok(s) => s,
-        Err(e) => return fail(404, e.to_string()),
-    };
-    // A decoder bug (or hostile file) must not take the app down.
-    let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| thumb::view(&mut src, kind, max)));
-    let img = match made {
-        Ok(Ok(img)) => img,
-        Ok(Err(thumb::Error::Io(e))) if e.kind() == std::io::ErrorKind::Interrupted => return gone(),
-        Ok(Err(e)) => return fail(415, e.to_string()),
-        Err(_) => return fail(415, "decoder crashed".into()),
-    };
-    if cancel.load(Ordering::Relaxed) {
-        return gone();
+    match state.views.make(&state.sched, gen, ch, &path, max) {
+        Ok(pic) => {
+            eprintln!("[pv] view {}x{} ({} KB read) in {} ms", pic.w, pic.h, pic.bytes_read / 1024, t.elapsed().as_millis());
+            Response::builder()
+                .status(200)
+                .header("Content-Type", "image/jpeg")
+                // The URL names the file version (size and time), so a repeat is the same picture.
+                .header("Cache-Control", "max-age=3600")
+                .header("Access-Control-Allow-Origin", "*")
+                .body(pic.jpeg)
+                .unwrap()
+        }
+        Err(views::ViewError::Gone) => fail(409, "no longer wanted".into()),
+        Err(views::ViewError::Refused(m)) => fail(404, m),
+        Err(views::ViewError::Failed(m)) => fail(415, m),
     }
-    let jpeg = thumb::encode_view(&img);
-    eprintln!(
-        "[pv] view {}x{} ({} KB read) in {} ms",
-        img.width(),
-        img.height(),
-        src.bytes_read / 1024,
-        t.elapsed().as_millis()
-    );
-    Response::builder()
-        .status(200)
-        .header("Content-Type", "image/jpeg")
-        // The URL names the file version (size and time), so a repeat is the same picture.
-        .header("Cache-Control", "max-age=3600")
-        .header("Access-Control-Allow-Origin", "*")
-        .body(jpeg)
-        .unwrap()
+}
+
+/// The picture of a channel ("p" preview, "v" large view; none = both) is no
+/// longer wanted: its read stops, and thumbnails no longer wait for it.
+#[tauri::command]
+fn cancel_view(app: AppHandle, ch: Option<String>) {
+    let st = app.state::<AppState>();
+    st.views.cancel(ch.as_deref());
+    st.sched.wake();
+}
+
+/// Capture time of one file, read now (the selected photo, when its thumbnail was
+/// made before times were kept). Reads only the bytes holding it; stored with the
+/// thumbnail if that is of the same file version.
+#[tauri::command]
+async fn read_taken(app: AppHandle, path: String) -> Result<String, String> {
+    let st = app.state::<AppState>();
+    taken_of_file(&st.cache, &path).map_err(|e| e.to_string())
+}
+
+fn taken_of_file(cache: &Cache, path: &str) -> std::io::Result<String> {
+    let kind = listing::image_kind(path).ok_or_else(|| std::io::Error::other("not a picture"))?;
+    let mut src = reader::Source::open(Path::new(path), Arc::new(AtomicBool::new(false)))?;
+    let taken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| thumb::taken_only(&mut src, kind)))
+        .map_err(|_| std::io::Error::other("unreadable record"))??;
+    cache.set_taken(&[(path.to_string(), src.size, src.mtime, taken.clone())]);
+    Ok(taken)
 }
 
 /// Looks up the capture times of files whose thumbnails were made before they were
@@ -577,7 +571,7 @@ pub fn run() {
                 let sched = sched.clone();
                 move || sched.wake()
             });
-            app.manage(AppState { cache, sched, views: Views::default(), filling: Default::default() });
+            app.manage(AppState { cache, sched, views: Default::default(), filling: Default::default() });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -590,6 +584,8 @@ pub fn run() {
             folder_status,
             open_file,
             fill_dates,
+            cancel_view,
+            read_taken,
             heic_support,
             open_store,
             cache_info,
@@ -602,6 +598,32 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The selected photo's capture time is read on its own (old cache rows have
+    /// none yet), kept for the same file version, and an unreadable file is an
+    /// error, not "no record".
+    #[test]
+    fn capture_time_of_one_file() {
+        let d = std::env::temp_dir().join(format!("pv-lib-taken-{}", std::process::id()));
+        std::fs::remove_dir_all(&d).ok();
+        std::fs::create_dir_all(&d).unwrap();
+        let cache = Cache::open(&d.join("cache")).unwrap();
+        let img = image::RgbImage::from_pixel(64, 48, image::Rgb([9, 9, 9]));
+        let p = d.join("a.jpg");
+        std::fs::write(&p, crate::thumb::tests::exif_jpeg(&img, 1, Some("2024:08:01 12:34:56"), None)).unwrap();
+        let ps = p.to_string_lossy().to_string();
+        let src = reader::Source::open(&p, Arc::new(AtomicBool::new(false))).unwrap();
+        // A row from before capture times were kept.
+        cache.put_thumbs(&[cache::NewThumb { path: &ps, dir: &d.to_string_lossy(), size: src.size, mtime: src.mtime, jpeg: Some(b"x"), dur: None, fver: None, taken: None }]);
+        assert_eq!(cache.taken_missing(&d.to_string_lossy()).len(), 1);
+        assert_eq!(taken_of_file(&cache, &ps).unwrap(), "2024-08-01 12:34:56");
+        assert!(cache.taken_missing(&d.to_string_lossy()).is_empty(), "kept");
+        let plain = d.join("b.jpg");
+        img.save(&plain).unwrap();
+        assert_eq!(taken_of_file(&cache, &plain.to_string_lossy()).unwrap(), "");
+        assert!(taken_of_file(&cache, &d.join("gone.jpg").to_string_lossy()).is_err());
+        std::fs::remove_dir_all(d).ok();
+    }
     use listing::FileEntry;
 
     #[test]

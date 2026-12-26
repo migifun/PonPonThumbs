@@ -6,6 +6,7 @@ import { listen } from '@tauri-apps/api/event'
 import { open as openDialog, ask } from '@tauri-apps/plugin-dialog'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { dateLabel, formatDuration, type DateLabel } from './format.ts'
+import { ClickPairs } from './clicks.ts'
 import { CacheStatusStore, type CacheStatus } from './cachestatus.ts'
 import { baseName, isUnder, join, looksLikeMediaFile, parentOf } from './paths.ts'
 import { heicNotice, storeFailedText, storeLabel, type HeicSupport } from './heicnotice.ts'
@@ -142,8 +143,28 @@ function fillBox(el: HTMLDivElement, box: HTMLDivElement, f: FileInfo) {
   }
 }
 
+/** capture times being read one by one (the selected photo; see readTaken) */
+const takenReading = new Set<string>()
+
 function dateOf(f: FileInfo): DateLabel {
-  return dateLabel(f.taken, f.mtime, f.state === 0 || datesPending)
+  return dateLabel(f.taken, f.mtime, f.state === 0 || datesPending || takenReading.has(f.path))
+}
+
+/** The capture time of one photo shown in the preview or large view, when it is
+ * not known yet (thumbnail made before times were kept, or no thumbnail at all). */
+function readTaken(f: FileInfo) {
+  if (f.taken !== null || f.state === 0 || takenReading.has(f.path)) return
+  takenReading.add(f.path)
+  const g = gen
+  const done = (taken: string | null) => {
+    takenReading.delete(f.path)
+    if (g !== gen) return
+    if (taken !== null) f.taken = taken
+    refreshLabels()
+    preview.refreshMeta()
+    viewer.refreshMeta()
+  }
+  invoke<string>('read_taken', { path: f.path }).then(done, () => done(null))
 }
 
 function fillLabel(el: HTMLDivElement, lbl: HTMLDivElement, f: FileInfo) {
@@ -156,7 +177,7 @@ function fillLabel(el: HTMLDivElement, lbl: HTMLDivElement, f: FileInfo) {
   const d = dateOf(f)
   lbl.textContent = d.short
   if (d.kind === 'file') lbl.classList.add('file-date')
-  if (d.kind === 'wait') lbl.classList.add('wait')
+  if (d.kind === 'wait' || d.kind === 'unknown') lbl.classList.add('wait')
   el.title = `${f.name}\n${d.kind === 'taken' ? '撮影 ' + d.long : d.kind === 'file' ? '撮影日の記録なし（ファイルの日付 ' + d.long + '）' : d.long}`
 }
 
@@ -257,16 +278,24 @@ function tileAt(e: Event): number | null {
 
 // One click selects (and shows it in the preview); folders still open at once,
 // as they have nothing to preview. Double click (or Enter) opens.
+// A double click opens only if both its clicks hit the same photo: not after a
+// click that opened a folder, nor after a click on another photo.
+const clicks = new ClickPairs()
 scroller.addEventListener('click', (e) => {
   const i = tileAt(e)
+  if (i === null || i < dirs.length) clicks.click(null)
   if (i === null) return
   if (i < dirs.length) openFolder(dirs[i])
-  else select(files[i - dirs.length].path)
+  else {
+    clicks.click(files[i - dirs.length].path)
+    select(files[i - dirs.length].path)
+  }
 })
 scroller.addEventListener('dblclick', (e) => {
   const i = tileAt(e)
   if (i === null || i < dirs.length) return
-  openItem(files[i - dirs.length])
+  const f = files[i - dirs.length]
+  if (clicks.opens(f.path)) openItem(f)
 })
 scroller.addEventListener('contextmenu', (e) => {
   const i = tileAt(e)
@@ -443,7 +472,8 @@ function applyListing(l: ListingOut, keepScroll: boolean) {
   // The selection stays if the photo is still there (the preview follows its new data).
   const s = sel
   sel = null
-  select(s !== null && index.has(s) ? s : null)
+  if (s !== null && index.has(s)) select(s)
+  else preview.show(null)
   maybeFillDates()
 }
 
@@ -508,6 +538,7 @@ function handleThumbs(t: ThumbsOut) {
       fillLabel(el, el.lastChild as HTMLDivElement, files[i])
     }
     if (item[0] === sel) preview.update(files[i])
+    viewer.update(item[0])
   }
   updateStatus()
   csRefreshCurrent()
@@ -546,6 +577,7 @@ async function openFolder(path: string, opts: { reroot?: boolean } = {}) {
   save('last', path)
   viewer.close(false)
   hideMenu()
+  clicks.reset() // (open_folder stops the old folder's picture reads)
   sel = null
   datesPending = false
   preview.show(null)
@@ -766,6 +798,10 @@ document.addEventListener('keydown', (e) => {
     return
   }
   if (plain && e.key === 'Enter' && sel !== null) {
+    if (e.repeat) {
+      e.preventDefault() // held down: open once, not once per repeat
+      return
+    }
     const i = index.get(sel)
     if (i !== undefined) {
       e.preventDefault()
@@ -821,7 +857,7 @@ refreshCacheInfo()
 /** URL of a picture for viewing, made from the whole file (see view_response).
  * `ch`: "p" preview / "v" large view; a newer request on a channel cancels the older. */
 function viewUrl(f: FileInfo, max: number, ch: 'p' | 'v') {
-  return convertFileSrc(f.path, 'view') + `?max=${max}&ch=${ch}&v=${f.size}-${f.mtime}`
+  return convertFileSrc(f.path, 'view') + `?max=${max}&ch=${ch}&g=${gen}&v=${f.size}-${f.mtime}`
 }
 
 /** Pixels needed for a box (device pixels, in steps so small changes reuse the image). */
@@ -845,7 +881,7 @@ function placeholderFor(f: FileInfo): HTMLElement {
 function dateText(f: FileInfo): { text: string; file: boolean } {
   const d = dateOf(f)
   if (d.kind === 'taken') return { text: `撮影 ${d.long}`, file: false }
-  if (d.kind === 'wait') return { text: d.long, file: false }
+  if (d.kind === 'wait' || d.kind === 'unknown') return { text: d.long, file: false }
   return { text: d.long === '日付なし' ? '撮影日の記録なし' : `撮影日の記録なし（ファイルの日付 ${d.long}）`, file: true }
 }
 
@@ -870,13 +906,19 @@ const preview = new (class {
       // Same picture, e.g. its thumbnail just arrived: the sharp one keeps loading
       // (or stays); the thumbnail only replaces a placeholder.
       this.key = key
-      if (f && f.state === 1 && !this.shownMax && !this.box.querySelector('img')) {
+      if (f && !this.shownMax && !this.box.querySelector('img')) {
+        // The thumbnail arrived, or the file turned out unreadable: no more spinner.
         this.box.querySelectorAll('.ph, .spin').forEach((e) => e.remove())
-        const img = new Image()
-        img.draggable = false
-        img.src = thumbUrl(f)
-        this.box.prepend(img)
+        if (f.state === 1) {
+          const img = new Image()
+          img.draggable = false
+          img.src = thumbUrl(f)
+          this.box.prepend(img)
+        } else {
+          this.box.prepend(placeholderFor(f))
+        }
       }
+      if (f) readTaken(f)
       this.refreshMeta()
       return
     }
@@ -886,6 +928,7 @@ const preview = new (class {
     this.box.replaceChildren()
     this.refreshMeta()
     if (!f) {
+      invoke('cancel_view', { ch: 'p' }).catch(() => {})
       const e = document.createElement('div')
       e.id = 'pv-empty'
       e.textContent = '写真を選ぶとここに表示します'
@@ -907,6 +950,7 @@ const preview = new (class {
       badge.textContent = f.dur !== null ? `▶ ${formatDuration(f.dur)}` : '▶'
       this.box.append(badge)
     }
+    readTaken(f)
     // ...then the sharp one from the file, once the selection has settled (holding
     // an arrow key must not start a read for every photo passed).
     this.timer = window.setTimeout(() => this.load(), 150)
@@ -922,8 +966,18 @@ const preview = new (class {
     clearTimeout(this.timer)
     if (this.loading) {
       this.loading.onload = this.loading.onerror = null
-      this.loading.src = '' // the WebView drops the request; the backend stops the read
+      this.loading.src = ''
       this.loading = null
+      // Dropping the image does not stop the read behind it: say so.
+      invoke('cancel_view', { ch: 'p' }).catch(() => {})
+    }
+  }
+
+  /** After the large view (which stops the preview's read): finish the picture. */
+  resume() {
+    if (this.f && !this.shownMax && !this.loading) {
+      clearTimeout(this.timer)
+      this.timer = window.setTimeout(() => this.load(), 150)
     }
   }
 
@@ -1036,6 +1090,22 @@ const viewer = new (class {
   loading: HTMLImageElement | null = null
   /** ms from asking to showing the last picture (self test) */
   loadMs = 0
+  /** the photo's size is not known yet: `update` starts the load */
+  waiting = false
+
+  /** The data of a photo changed (thumbnail result): start a load that waited. */
+  update(path: string) {
+    if (this.isOpen() && this.waiting && path === this.path) this.go(path)
+    else if (this.isOpen() && path === this.path) this.refreshMeta()
+  }
+
+  refreshMeta() {
+    const i = this.path === null ? undefined : index.get(this.path)
+    if (!this.isOpen() || i === undefined) return
+    const d = dateText(files[i])
+    $('vw-date').textContent = d.text
+    $('vw-date').classList.toggle('file-date', d.file)
+  }
 
   isOpen() {
     return !this.el.hidden
@@ -1069,9 +1139,9 @@ const viewer = new (class {
     $<HTMLButtonElement>('vw-next').disabled = k < 0 || k >= list.length - 1
     $('vw-name').textContent = f.name
     $('vw-name').title = f.path
-    const d = dateText(f)
-    $('vw-date').textContent = d.text
-    $('vw-date').classList.toggle('file-date', d.file)
+    this.waiting = false
+    readTaken(f)
+    this.refreshMeta()
     // The thumbnail, enlarged, until the real picture is ready.
     if (f.state === 1) {
       const th = new Image()
@@ -1081,7 +1151,9 @@ const viewer = new (class {
       this.stage.prepend(th)
     }
     if (f.size === null) {
+      // Not opened yet (new folder): started again when its thumbnail result comes.
       this.msg.textContent = '読み込み待ち…'
+      this.waiting = true
       return
     }
     const max = neededPx(this.stage.clientWidth, this.stage.clientHeight, 4096)
@@ -1109,12 +1181,16 @@ const viewer = new (class {
     img.src = viewUrl(f, max, 'v')
   }
 
-  cancel() {
+  /** stopRead: nothing replaces it (closing), so tell the backend to stop the
+   * read; a newer request does that by itself (and a late cancel could hit it). */
+  cancel(stopRead = false) {
     this.token++
+    this.waiting = false
     if (this.loading) {
       this.loading.onload = this.loading.onerror = null
       this.loading.src = ''
       this.loading = null
+      if (stopRead) invoke('cancel_view', { ch: 'v' }).catch(() => {})
     }
   }
 
@@ -1128,10 +1204,11 @@ const viewer = new (class {
   /** reselect: the last photo seen becomes the selection (and is scrolled to). */
   close(reselect = true) {
     if (!this.isOpen()) return
-    this.cancel()
+    this.cancel(true)
     this.el.hidden = true
     this.stage.querySelectorAll('img').forEach((e) => e.remove())
     if (reselect && this.path) select(this.path, true)
+    preview.resume()
     scroller.focus({ preventScroll: true })
   }
 
@@ -1326,6 +1403,9 @@ async function selectionTest(log: (m: string) => Promise<unknown>, wait: (ms: nu
   log(`arrows: sel=${target ? baseName(target) : '-'} (index ${target ? index.get(target) : '-'}, cols ${cols}) previewMatches=${shown.startsWith(want)} name="${preview.nameEl.textContent}"`)
   // 3. Double click: the large view, upright and sharp; ← → move; Esc returns.
   const k0 = target ? index.get(target)! : 0
+  // A double click as the browser sends it: two clicks, then dblclick.
+  tile(k0)?.click()
+  tile(k0)?.click()
   tile(k0)?.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
   const vImg = () => viewer.stage.querySelector('img:not(.vw-thumb)') as HTMLImageElement | null
   const tView = await until(() => !!vImg()?.complete && (vImg()?.naturalWidth ?? 0) > 0 && vImg()!.src.includes('ch=v'), 15000)
