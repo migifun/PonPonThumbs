@@ -12,6 +12,7 @@
 //!   (`Scheduler::hold`, which has its own time limit).
 //! - Only files directly in the current folder are served.
 
+use crate::cache::Cache;
 use crate::listing;
 use crate::reader::Source;
 use crate::scheduler::Scheduler;
@@ -159,10 +160,107 @@ impl Views {
     }
 }
 
+/// Most reader threads alive at once. Only one read is wanted (the latest); more
+/// are alive only while reads that never return (a drive gone away) hang on. When
+/// all are stuck, new reads fail at once instead of adding threads.
+pub const TAKEN_THREADS: usize = 4;
+
+/// Answer of a read that was replaced or cancelled (the UI keeps waiting).
+pub const GONE: &str = "gone";
+
+/// Capture time of the selected file, read on demand.
+///
+/// - Reads run on their own threads, never on the async runtime that runs the
+///   commands: a read that never returns cannot stop `open_folder` and the rest.
+/// - Only the latest request is alive: a newer one (or `cancel`, when the folder
+///   changes) cancels it, and its caller is answered `GONE` at once, even if its
+///   thread is stuck.
+/// - At most `TAKEN_THREADS` threads.
+#[derive(Default)]
+pub struct TakenReads {
+    state: Mutex<TakenState>,
+}
+
+#[derive(Default)]
+struct TakenState {
+    /// The live request: id, cancel flag, and where its answer goes.
+    current: Option<(u64, Arc<AtomicBool>, tauri::async_runtime::Sender<Result<String, String>>)>,
+    threads: usize,
+    next_id: u64,
+}
+
+impl TakenState {
+    fn drop_current(&mut self) {
+        if let Some((_, cancel, tx)) = self.current.take() {
+            cancel.store(true, Ordering::Relaxed);
+            let _ = tx.try_send(Err(GONE.into()));
+        }
+    }
+}
+
+impl TakenReads {
+    pub async fn read(this: Arc<TakenReads>, cache: Arc<Cache>, path: String) -> Result<String, String> {
+        let (tx, mut rx) = tauri::async_runtime::channel(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let id = {
+            let mut s = this.state.lock().unwrap();
+            s.drop_current();
+            if s.threads >= TAKEN_THREADS {
+                return Err("earlier reads have not returned".into());
+            }
+            s.threads += 1;
+            s.next_id += 1;
+            let id = s.next_id;
+            s.current = Some((id, cancel.clone(), tx.clone()));
+            id
+        };
+        let me = this.clone();
+        let spawned = std::thread::Builder::new().name("taken".into()).spawn(move || {
+            let r = if cancel.load(Ordering::Relaxed) {
+                Err(GONE.into())
+            } else {
+                taken_of_file(&cache, &path, cancel).map_err(|e| e.to_string())
+            };
+            let mut s = me.state.lock().unwrap();
+            s.threads -= 1;
+            if s.current.as_ref().is_some_and(|c| c.0 == id) {
+                s.current = None;
+            }
+            drop(s);
+            let _ = tx.try_send(r);
+        });
+        if let Err(e) = spawned {
+            let mut s = this.state.lock().unwrap();
+            s.threads -= 1;
+            if s.current.as_ref().is_some_and(|c| c.0 == id) {
+                s.current = None;
+            }
+            return Err(e.to_string());
+        }
+        rx.recv().await.unwrap_or_else(|| Err(GONE.into()))
+    }
+
+    /// The live read is not wanted any more (another folder was opened).
+    pub fn cancel(&self) {
+        self.state.lock().unwrap().drop_current();
+    }
+}
+
+/// Reads only the bytes holding the capture time; stored with the thumbnail if that
+/// is of the same file version.
+pub fn taken_of_file(cache: &Cache, path: &str, cancel: Arc<AtomicBool>) -> std::io::Result<String> {
+    let kind = listing::image_kind(path).ok_or_else(|| std::io::Error::other("not a picture"))?;
+    let mut src = Source::open(Path::new(path), cancel)?;
+    let taken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| thumb::taken_only(&mut src, kind)))
+        .map_err(|_| std::io::Error::other("unreadable record"))??;
+    cache.set_taken(&[(path.to_string(), src.size, src.mtime, taken.clone())]);
+    Ok(taken)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cache::{Cache, ThumbState};
+    use crate::cache::ThumbState;
     use crate::scheduler::Item;
 
     fn tmp(name: &str) -> std::path::PathBuf {
@@ -191,6 +289,91 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         t0.elapsed()
+    }
+
+    /// Capture-time reads that never return, more of them than the async runtime
+    /// has worker threads (one per CPU): another folder still opens (an async
+    /// command, like `open_folder`) and its thumbnails are made; the reads that
+    /// were replaced answer at once; once the stuck reads end, reading works again.
+    #[cfg(unix)]
+    #[test]
+    fn stuck_capture_time_reads_block_nothing() {
+        let a = tmp("taken-a");
+        let b = tmp("taken-b");
+        let cache = Arc::new(Cache::open(&a.join("cache")).unwrap());
+        let sched = Scheduler::new(cache.clone(), |_| {});
+        let reads = Arc::new(TakenReads::default());
+        // Not dropped if the test fails: that would wait for the stuck threads.
+        let rt = std::mem::ManuallyDrop::new(tauri::async_runtime::TokioRuntime::new().unwrap());
+        let n = std::thread::available_parallelism().map_or(4, |n| n.get()) + 2;
+        let mut fifos = Vec::new();
+        let mut pending = Vec::new();
+        // A stuck read that is cancelled (another folder opened) is answered at once.
+        let f = a.join("first.jpg");
+        assert!(std::process::Command::new("mkfifo").arg(&f).status().unwrap().success());
+        let first = rt.spawn(TakenReads::read(reads.clone(), cache.clone(), f.to_string_lossy().into()));
+        fifos.push(f);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!first.is_finished());
+        reads.cancel();
+        assert_eq!(rt.block_on(first).unwrap(), Err(GONE.to_string()));
+        for i in 0..n {
+            let f = a.join(format!("stuck{i}.jpg"));
+            assert!(std::process::Command::new("mkfifo").arg(&f).status().unwrap().success());
+            pending.push(rt.spawn(TakenReads::read(reads.clone(), cache.clone(), f.to_string_lossy().into())));
+            fifos.push(f);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // The user opens folder B: the command runs and B's thumbnails are made.
+        let s2 = sched.clone();
+        let items = photos(&b, 6);
+        let bdir = b.to_string_lossy().to_string();
+        let opened = rt.spawn(async move {
+            let g = s2.begin(&bdir);
+            s2.set_network(g, false);
+            s2.set_items(g, items);
+        });
+        let t0 = Instant::now();
+        while !opened.is_finished() {
+            assert!(t0.elapsed() < Duration::from_secs(2), "opening another folder is stuck");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        wait_done(&sched, 6, Duration::from_secs(5));
+
+        // None is left waiting: the replaced reads were answered "gone" and, once
+        // all reader threads were stuck (the cancelled first one still holds one),
+        // the newer ones failed at once.
+        let t0 = Instant::now();
+        while !pending.iter().all(|h| h.is_finished()) {
+            assert!(t0.elapsed() < Duration::from_secs(1), "reads still waiting");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let answers: Vec<_> = pending.into_iter().map(|h| rt.block_on(h).unwrap()).collect();
+        assert!(answers[..TAKEN_THREADS - 1].iter().all(|r| r.as_ref().is_err_and(|e| e == GONE)), "{answers:?}");
+        assert!(answers[TAKEN_THREADS - 1..].iter().all(|r| r.as_ref().is_err_and(|e| e != GONE)), "{answers:?}");
+        assert_eq!(reads.state.lock().unwrap().threads, TAKEN_THREADS);
+
+        // The drive comes back (writers open the pipes, so the opens return): the
+        // reads end, and a photo can be read again.
+        for f in fifos {
+            std::thread::spawn(move || drop(std::fs::OpenOptions::new().write(true).open(f)));
+        }
+        let img = image::RgbImage::from_pixel(64, 48, image::Rgb([9, 9, 9]));
+        let p = b.join("dated.jpg");
+        std::fs::write(&p, crate::thumb::tests::exif_jpeg(&img, 1, Some("2024:08:01 12:34:56"), None)).unwrap();
+        let t0 = Instant::now();
+        loop {
+            let r = rt.block_on(TakenReads::read(reads.clone(), cache.clone(), p.to_string_lossy().into()));
+            if r.as_deref() == Ok("2024-08-01 12:34:56") {
+                break;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(3), "reading did not come back: {r:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::mem::ManuallyDrop::into_inner(rt).shutdown_background();
+        std::fs::remove_dir_all(a).ok();
+        std::fs::remove_dir_all(b).ok();
     }
 
     /// A picture read that never returns, simulated with a named pipe nobody writes

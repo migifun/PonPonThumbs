@@ -150,21 +150,47 @@ function dateOf(f: FileInfo): DateLabel {
   return dateLabel(f.taken, f.mtime, f.state === 0 || datesPending || takenReading.has(f.path))
 }
 
+/** the photo whose capture time is to be read or being read (only one: the latest) */
+let takenWanted: string | null = null
+let takenTicket = 0
+let takenTimer = 0
+
 /** The capture time of one photo shown in the preview or large view, when it is
- * not known yet (thumbnail made before times were kept, or no thumbnail at all). */
+ * not known yet (thumbnail made before times were kept, or no thumbnail at all).
+ * Only the photo the selection settles on is read: photos passed over quickly
+ * are not, and a newer request replaces the older one (also in the backend, so a
+ * read that never returns does not pile up). */
 function readTaken(f: FileInfo) {
-  if (f.taken !== null || f.state === 0 || takenReading.has(f.path)) return
+  if (f.taken !== null || f.state === 0 || takenWanted === f.path) return
+  stopTaken()
+  takenWanted = f.path
   takenReading.add(f.path)
+  const t = ++takenTicket
   const g = gen
   const done = (taken: string | null) => {
-    takenReading.delete(f.path)
     if (g !== gen) return
     if (taken !== null) f.taken = taken
+    if (t === takenTicket) {
+      takenWanted = null
+      takenReading.delete(f.path)
+    }
     refreshLabels()
     preview.refreshMeta()
     viewer.refreshMeta()
   }
-  invoke<string>('read_taken', { path: f.path }).then(done, () => done(null))
+  takenTimer = window.setTimeout(() => {
+    invoke<string>('read_taken', { path: f.path }).then(done, () => done(null))
+  }, 150)
+}
+
+/** No capture time read is wanted any more (replaced, or another folder). */
+function stopTaken() {
+  clearTimeout(takenTimer)
+  takenTicket++
+  if (takenWanted === null) return
+  takenReading.delete(takenWanted)
+  takenWanted = null
+  refreshLabels()
 }
 
 function fillLabel(el: HTMLDivElement, lbl: HTMLDivElement, f: FileInfo) {
@@ -578,6 +604,7 @@ async function openFolder(path: string, opts: { reroot?: boolean } = {}) {
   viewer.close(false)
   hideMenu()
   clicks.reset() // (open_folder stops the old folder's picture reads)
+  stopTaken()
   sel = null
   datesPending = false
   preview.show(null)

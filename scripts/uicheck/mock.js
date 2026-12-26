@@ -28,6 +28,8 @@
         file(SUB, 'old.jpg', { taken: null }),
         // ...and one whose time cannot be read.
         file(SUB, 'unreadable.jpg', { taken: null }),
+        // More old ones, passed over quickly.
+        ...['n1.jpg', 'n2.jpg', 'n3.jpg', 'n4.jpg'].map((n) => file(SUB, n, { taken: null })),
       ],
     },
   }
@@ -169,6 +171,18 @@
     emit('listing', { gen, path: SUB, dirs: [], files: listings[SUB].files.filter((f) => f.name !== 'unreadable.jpg'), cached: false, list_ms: 1, seq: 100 })
     await wait(300)
     check('selection gone from listing: preview cleared', $('pv-name').textContent === '', `"${$('pv-name').textContent}"`)
+
+    // Must fix (2nd review): photos passed over quickly are not read; only the one
+    // the selection settles on is (a read that never returns must not pile up).
+    const reads = () => calls.filter((c) => c[0] === 'read_taken').map((c) => c[1].path.split('/').pop())
+    const r0 = reads().length
+    for (const n of ['n1.jpg', 'n2.jpg', 'n3.jpg', 'n4.jpg']) {
+      click(tileByName(n))
+      await wait(30)
+    }
+    await wait(500)
+    const passed = reads().slice(r0)
+    check('quick selection: only the last photo read', passed.join() === 'n4.jpg', passed.join())
 
     // Small: Enter held on a video opens it once.
     const before2 = opened()

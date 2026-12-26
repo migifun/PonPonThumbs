@@ -34,6 +34,8 @@ struct AppState {
     sched: Scheduler,
     /// Pictures for viewing (`view://`), see `views`.
     views: views::Views,
+    /// Capture times read one by one (the selected photo), see `views::TakenReads`.
+    taken: Arc<views::TakenReads>,
     /// Session whose missing capture times are being filled in (0 = none).
     filling: std::sync::atomic::AtomicU64,
 }
@@ -175,6 +177,7 @@ async fn open_folder(app: AppHandle, path: String) -> Result<OpenOut, String> {
     let gen = st.sched.begin(&path);
     // Pictures of the folder being left are not wanted any more.
     st.views.cancel(None);
+    st.taken.cancel();
 
     let prev = st.cache.get_listing(&path);
     let cached = prev.as_ref().map(|l| prepare(&st, gen, &path, l, true, 0));
@@ -265,9 +268,8 @@ async fn list_subdirs(app: AppHandle, path: String) -> Result<Vec<String>, Strin
         return Ok(dirs);
     }
     let p = PathBuf::from(&path);
-    let l = tauri::async_runtime::spawn_blocking(move || listing::list_names_cancellable(&p, &AtomicBool::new(false)))
-        .await
-        .map_err(|e| e.to_string())?
+    let l = on_own_thread(move || listing::list_names_cancellable(&p, &AtomicBool::new(false)))
+        .await?
         .map_err(|e| e.to_string())?;
     st.cache.put_listing(&path, &l);
     Ok(l.dirs)
@@ -283,8 +285,23 @@ async fn folder_status(app: AppHandle, paths: Vec<String>) -> Vec<cache::FolderS
 
 /// Folder given on the command line (e.g. `PonPonThumbs /Volumes/photos/album`), if any.
 #[tauri::command]
-fn initial_folder() -> Option<String> {
-    std::env::args().skip(1).find(|a| !a.starts_with('-') && Path::new(a).is_dir())
+async fn initial_folder() -> Option<String> {
+    on_own_thread(|| std::env::args().skip(1).find(|a| !a.starts_with('-') && Path::new(a).is_dir())).await.ok().flatten()
+}
+
+/// Runs `f` on a thread of its own and waits for it without taking a thread of the
+/// async runtime (which runs every command) or of its shared blocking pool. For
+/// calls that touch a drive or hand something to the OS: one that never returns
+/// (a drive gone away) then holds only its own thread, and every other command
+/// still runs. Sync commands would run on the main thread and freeze the window.
+async fn on_own_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+    let (tx, mut rx) = tauri::async_runtime::channel(1);
+    std::thread::Builder::new()
+        .spawn(move || {
+            let _ = tx.try_send(f());
+        })
+        .map_err(|e| e.to_string())?;
+    rx.recv().await.ok_or_else(|| "failed".to_string())
 }
 
 /// Development aid: `--selftest` makes the UI scroll around and report what it shows.
@@ -299,9 +316,9 @@ fn ui_log(msg: String) {
 }
 
 #[tauri::command]
-fn open_file(path: String) -> Result<(), String> {
+async fn open_file(path: String) -> Result<(), String> {
     // Hands the file to the OS default app (Preview / Photos). We never modify it.
-    open::that_detached(&path).map_err(|e| e.to_string())
+    on_own_thread(move || open::that_detached(&path).map_err(|e| e.to_string())).await?
 }
 
 #[derive(Serialize)]
@@ -350,9 +367,9 @@ fn store_url(product: &str) -> Option<&'static str> {
 
 /// Opens the Store page of one of the extensions (only those two pages).
 #[tauri::command]
-fn open_store(product: String) -> Result<(), String> {
+async fn open_store(product: String) -> Result<(), String> {
     let url = store_url(&product).ok_or("unknown product")?;
-    open::that_detached(url).map_err(|e| e.to_string())
+    on_own_thread(move || open::that_detached(url).map_err(|e| e.to_string())).await?
 }
 
 #[derive(Serialize)]
@@ -373,7 +390,8 @@ fn cache_info(app: AppHandle, state: State<'_, AppState>) -> CacheInfo {
 
 #[tauri::command]
 async fn clear_cache(app: AppHandle) {
-    app.state::<AppState>().cache.clear();
+    let cache = app.state::<AppState>().cache.clone();
+    let _ = on_own_thread(move || cache.clear()).await;
 }
 
 fn cache_dir(app: &AppHandle) -> PathBuf {
@@ -429,21 +447,12 @@ fn cancel_view(app: AppHandle, ch: Option<String>) {
 }
 
 /// Capture time of one file, read now (the selected photo, when its thumbnail was
-/// made before times were kept). Reads only the bytes holding it; stored with the
-/// thumbnail if that is of the same file version.
+/// made before times were kept). See `views::TakenReads`: off the async runtime,
+/// latest request only.
 #[tauri::command]
 async fn read_taken(app: AppHandle, path: String) -> Result<String, String> {
     let st = app.state::<AppState>();
-    taken_of_file(&st.cache, &path).map_err(|e| e.to_string())
-}
-
-fn taken_of_file(cache: &Cache, path: &str) -> std::io::Result<String> {
-    let kind = listing::image_kind(path).ok_or_else(|| std::io::Error::other("not a picture"))?;
-    let mut src = reader::Source::open(Path::new(path), Arc::new(AtomicBool::new(false)))?;
-    let taken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| thumb::taken_only(&mut src, kind)))
-        .map_err(|_| std::io::Error::other("unreadable record"))??;
-    cache.set_taken(&[(path.to_string(), src.size, src.mtime, taken.clone())]);
-    Ok(taken)
+    views::TakenReads::read(st.taken.clone(), st.cache.clone(), path).await
 }
 
 /// Looks up the capture times of files whose thumbnails were made before they were
@@ -571,7 +580,7 @@ pub fn run() {
                 let sched = sched.clone();
                 move || sched.wake()
             });
-            app.manage(AppState { cache, sched, views: Default::default(), filling: Default::default() });
+            app.manage(AppState { cache, sched, views: Default::default(), taken: Default::default(), filling: Default::default() });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -608,6 +617,7 @@ mod tests {
         std::fs::remove_dir_all(&d).ok();
         std::fs::create_dir_all(&d).unwrap();
         let cache = Cache::open(&d.join("cache")).unwrap();
+        let no = || Arc::new(AtomicBool::new(false));
         let img = image::RgbImage::from_pixel(64, 48, image::Rgb([9, 9, 9]));
         let p = d.join("a.jpg");
         std::fs::write(&p, crate::thumb::tests::exif_jpeg(&img, 1, Some("2024:08:01 12:34:56"), None)).unwrap();
@@ -616,12 +626,12 @@ mod tests {
         // A row from before capture times were kept.
         cache.put_thumbs(&[cache::NewThumb { path: &ps, dir: &d.to_string_lossy(), size: src.size, mtime: src.mtime, jpeg: Some(b"x"), dur: None, fver: None, taken: None }]);
         assert_eq!(cache.taken_missing(&d.to_string_lossy()).len(), 1);
-        assert_eq!(taken_of_file(&cache, &ps).unwrap(), "2024-08-01 12:34:56");
+        assert_eq!(views::taken_of_file(&cache, &ps, no()).unwrap(), "2024-08-01 12:34:56");
         assert!(cache.taken_missing(&d.to_string_lossy()).is_empty(), "kept");
         let plain = d.join("b.jpg");
         img.save(&plain).unwrap();
-        assert_eq!(taken_of_file(&cache, &plain.to_string_lossy()).unwrap(), "");
-        assert!(taken_of_file(&cache, &d.join("gone.jpg").to_string_lossy()).is_err());
+        assert_eq!(views::taken_of_file(&cache, &plain.to_string_lossy(), no()).unwrap(), "");
+        assert!(views::taken_of_file(&cache, &d.join("gone.jpg").to_string_lossy(), no()).is_err());
         std::fs::remove_dir_all(d).ok();
     }
     use listing::FileEntry;
