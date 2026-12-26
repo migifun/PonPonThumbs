@@ -5,6 +5,9 @@
 //!   whole-file reads of off-screen photos are limited so they never hog the line.
 //! * A few reads at a time on network drives (one disk head, one link), more on local disks.
 //! * Switching folder cancels everything in flight for the old folder.
+//! * Photos of other folders on screen (the photo list goes on into the folders
+//!   before and after) are made too, with the visible ones, but only while they
+//!   are on screen (`set_extra`).
 
 use crate::cache::{Cache, NewThumb, ThumbState};
 use crate::listing::Kind;
@@ -75,6 +78,9 @@ struct State {
     dir: String,
     jobs: Vec<Job>,
     index: HashMap<String, usize>,
+    /// Photos of other folders that are on screen: (their folder, job), top first.
+    extra: Vec<(String, Job)>,
+    extra_index: HashMap<String, usize>,
     vis: (usize, usize),
     limit: usize,
     slow_limit: usize,
@@ -206,6 +212,8 @@ impl Scheduler {
                 dir: String::new(),
                 jobs: vec![],
                 index: HashMap::new(),
+                extra: vec![],
+                extra_index: HashMap::new(),
                 vis: (0, 40),
                 limit: 4,
                 slow_limit: 2,
@@ -259,6 +267,8 @@ impl Scheduler {
         s.dir = dir.to_string();
         s.jobs.clear();
         s.index.clear();
+        s.extra.clear();
+        s.extra_index.clear();
         s.vis = (0, 40);
         s.limit = 4;
         s.slow_limit = 2;
@@ -348,6 +358,46 @@ impl Scheduler {
         }
     }
 
+    /// Photos of other folders now on screen (folder, item), top first. They are
+    /// made along with the visible photos of the current folder. Replaces the
+    /// previous set: photos scrolled past that have not started are dropped (one
+    /// being read finishes and is stored). Finished or running work for a path is kept.
+    pub fn set_extra(&self, gen: u64, items: Vec<(String, Item)>) {
+        let mut s = self.inner.state.lock().unwrap();
+        if s.gen != gen {
+            return;
+        }
+        let old = std::mem::take(&mut s.extra);
+        let old_index = std::mem::take(&mut s.extra_index);
+        let mut old: Vec<Option<(String, Job)>> = old.into_iter().map(Some).collect();
+        let mut extra = Vec::with_capacity(items.len());
+        let mut index = HashMap::with_capacity(items.len());
+        for (dir, mut item) in items {
+            if index.contains_key(&item.path) || s.index.contains_key(&item.path) {
+                continue;
+            }
+            let prev = old_index.get(&item.path).and_then(|&i| old[i].take()).filter(|(_, j)| same_version(&j.item, &item));
+            let job = match prev {
+                Some((_, j)) => j,
+                None => {
+                    if thumb::skip_reason(item.kind, item.size).is_some() {
+                        item.state = ThumbState::Failed;
+                    }
+                    let st = if item.state == ThumbState::Missing { JobState::Pending } else { JobState::Done };
+                    let phase = if thumb::has_fast_path(item.kind) { Phase::Fast } else { Phase::Slow };
+                    s.next_token += 1;
+                    Job { item, phase, st, token: s.next_token, attempts: 0, not_before: None }
+                }
+            };
+            index.insert(job.item.path.clone(), extra.len());
+            extra.push((dir, job));
+        }
+        s.extra = extra;
+        s.extra_index = index;
+        drop(s);
+        self.inner.cv.notify_all();
+    }
+
     /// Pauses starting thumbnail jobs of folder session `gen` while the returned
     /// guard lives (running ones finish), for a picture the user is looking at right
     /// now. It stops counting when the user moves to another folder, when `cancel`
@@ -435,7 +485,49 @@ fn priority(i: usize, phase: Phase, kind: Kind, vis: (usize, usize)) -> (u8, usi
     }
 }
 
-fn pick(s: &State) -> Option<usize> {
+/// A job to start: of the current folder, or of another folder on screen.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Slot {
+    Main(usize),
+    Extra(usize),
+}
+
+/// Priority of a photo of another folder on screen (`k`-th from the top): with
+/// the visible photos of the current folder.
+fn extra_priority(k: usize, phase: Phase, kind: Kind) -> (u8, usize) {
+    if kind == Kind::Video {
+        (7, k)
+    } else if phase == Phase::Fast {
+        (0, k)
+    } else {
+        (1, k)
+    }
+}
+
+fn pick(s: &State) -> Option<Slot> {
+    let main = pick_main(s);
+    if s.running >= s.limit || held(s) {
+        return None;
+    }
+    let now = Instant::now();
+    let mut best: Option<((u8, usize), Slot)> = main.map(|i| (priority(i, s.jobs[i].phase, s.jobs[i].item.kind, s.vis), Slot::Main(i)));
+    for (k, (_, j)) in s.extra.iter().enumerate() {
+        if j.st != JobState::Pending || j.not_before.is_some_and(|t| t > now) || !thumb::ready(j.item.kind) {
+            continue;
+        }
+        if j.phase == Phase::Slow && s.slow_bytes > 0 && s.slow_bytes + charge(&j.item) > SLOW_BYTES_BUDGET {
+            continue;
+        }
+        let p = extra_priority(k, j.phase, j.item.kind);
+        if best.map_or(true, |(bp, _)| p < bp) {
+            best = Some((p, Slot::Extra(k)));
+        }
+        break; // (top first: the first one that can start is the best of them)
+    }
+    best.map(|(_, slot)| slot)
+}
+
+fn pick_main(s: &State) -> Option<usize> {
     if s.running >= s.limit || held(s) {
         return None;
     }
@@ -478,11 +570,18 @@ fn pick(s: &State) -> Option<usize> {
 fn worker(inner: Arc<Inner>) {
     loop {
         // Wait for work.
-        let (gen, dir, item, phase, token, cancel) = {
+        let (gen, dir, item, phase, token, cancel, extra) = {
             let mut s = inner.state.lock().unwrap();
             loop {
-                if let Some(i) = pick(&s) {
-                    let j = &mut s.jobs[i];
+                if let Some(slot) = pick(&s) {
+                    let st = &mut *s;
+                    let (dir, j) = match slot {
+                        Slot::Main(i) => (st.dir.clone(), &mut st.jobs[i]),
+                        Slot::Extra(k) => {
+                            let (d, j) = &mut st.extra[k];
+                            (d.clone(), j)
+                        }
+                    };
                     j.st = JobState::Running;
                     let (item, phase, token) = (j.item.clone(), j.phase, j.token);
                     s.running += 1;
@@ -490,7 +589,7 @@ fn worker(inner: Arc<Inner>) {
                         s.running_slow += 1;
                         s.slow_bytes += charge(&item);
                     }
-                    break (s.gen, s.dir.clone(), item, phase, token, s.cancel.clone());
+                    break (s.gen, dir, item, phase, token, s.cancel.clone(), matches!(slot, Slot::Extra(_)));
                 }
                 // Timed wait: retries become due, and holds run out, without anyone
                 // notifying us.
@@ -529,7 +628,7 @@ fn worker(inner: Arc<Inner>) {
             eprintln!("[pv] {:?} {} -> {r} in {} ms", phase, item.path, t0.elapsed().as_millis());
         }
 
-        let send = finish_job(&inner, gen, token, &item, charged, phase, result);
+        let send = finish_slot(&inner, gen, token, &item, charged, phase, result, extra);
         inner.cv.notify_all();
         if let Some((outcome, seq)) = send {
             let _ = inner.tx.lock().unwrap().send(Finished { gen, dir, item, outcome, seq, video: video.take(), taken: taken.take() });
@@ -551,7 +650,14 @@ fn recharge(inner: &Inner, charged: &std::cell::Cell<u64>, size: u64) {
 /// Records a job's result. Returns what should be stored/shown, if anything.
 /// `charged` is what was added to the whole-file budget when the job started;
 /// `item` carries the size/time seen when the file was opened, if it was.
-fn finish_job(
+#[cfg(test)]
+fn finish_job(inner: &Inner, gen: u64, token: u64, item: &Item, charged: u64, phase: Phase, result: JobResult) -> Option<(Outcome, u64)> {
+    finish_slot(inner, gen, token, item, charged, phase, result, false)
+}
+
+/// `extra`: a photo of another folder on screen (see `Scheduler::set_extra`).
+#[allow(clippy::too_many_arguments)]
+fn finish_slot(
     inner: &Inner,
     gen: u64,
     token: u64,
@@ -559,6 +665,7 @@ fn finish_job(
     charged: u64,
     phase: Phase,
     result: JobResult,
+    extra: bool,
 ) -> Option<(Outcome, u64)> {
     let mut s = inner.state.lock().unwrap();
     s.running -= 1;
@@ -573,8 +680,21 @@ fn finish_job(
             _ => None,
         };
     }
-    let Some(&i) = s.index.get(&item.path) else { return None };
-    let j = &mut s.jobs[i];
+    let found = if extra { s.extra_index.get(&item.path).copied() } else { s.index.get(&item.path).copied() };
+    let Some(i) = found else {
+        if !extra {
+            return None;
+        }
+        // Scrolled past while being read: kept, and shown if it comes back on screen.
+        return match result {
+            JobResult::Done(o @ (Outcome::Thumb(_) | Outcome::Broken)) => {
+                s.seq += 1;
+                Some((o, s.seq))
+            }
+            _ => None,
+        };
+    };
+    let j = if extra { &mut s.extra[i].1 } else { &mut s.jobs[i] };
     if j.token != token {
         // The file changed (new listing) while we were reading the old version: drop it.
         return None;
@@ -793,6 +913,15 @@ fn writer(inner: Arc<Inner>, rx: mpsc::Receiver<Finished>, notify: impl Fn(Updat
 mod tests {
     use super::*;
     use crate::listing;
+
+    /// The next job of the current folder (these tests have no other folders).
+    fn pick(s: &State) -> Option<usize> {
+        match super::pick(s) {
+            Some(Slot::Main(i)) => Some(i),
+            Some(Slot::Extra(_)) => panic!("a job of another folder"),
+            None => None,
+        }
+    }
 
     #[test]
     fn visible_first() {
@@ -1357,4 +1486,99 @@ mod tests {
         }
         std::fs::remove_dir_all(d).ok();
     }
+
+    /// Takes the next job, of any folder, like a worker would. Returns it and whether
+    /// it belongs to another folder.
+    fn take_any(sched: &Scheduler) -> Option<(u64, u64, Item, Phase, bool)> {
+        let mut s = sched.inner.state.lock().unwrap();
+        let slot = super::pick(&s)?;
+        let st = &mut *s;
+        let (j, extra) = match slot {
+            Slot::Main(i) => (&mut st.jobs[i], false),
+            Slot::Extra(k) => (&mut st.extra[k].1, true),
+        };
+        j.st = JobState::Running;
+        let r = (j.token, j.item.clone(), j.phase);
+        st.running += 1;
+        Some((st.gen, r.0, r.1, r.2, extra))
+    }
+
+    fn names(sched: &Scheduler, n: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        for _ in 0..n {
+            let Some((g, token, it, phase, extra)) = take_any(sched) else { break };
+            out.push(it.path.clone());
+            finish_slot(&sched.inner, g, token, &it, 0, phase, JobResult::Done(Outcome::Thumb(vec![1])), extra);
+        }
+        out
+    }
+
+    /// Photos of the next folder on screen (below the end of the current one) are
+    /// made with the visible photos of the current folder, before the rest of it.
+    #[test]
+    fn photos_of_other_folders_on_screen_are_made() {
+        let (sched, d) = manual("extra");
+        let gen = sched.begin("/a");
+        sched.set_network(gen, false);
+        sched.set_items(gen, (0..30).map(|i| item(&format!("/a/{i:02}.jpg"), 1, 1)).collect());
+        sched.set_visible(gen, 26, 29);
+        sched.set_extra(gen, vec![("/b".into(), item("/b/0.jpg", 1, 1)), ("/b".into(), item("/b/1.jpg", 1, 1))]);
+        let order = names(&sched, 6);
+        assert_eq!(&order[..4], ["/a/26.jpg", "/b/0.jpg", "/a/27.jpg", "/b/1.jpg"], "{order:?}");
+        assert!(order[4..].iter().all(|p| p.starts_with("/a/")));
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    /// Scrolled past: what has not started is dropped; a read already running is
+    /// still stored and reported. A new folder session forgets them all.
+    #[test]
+    fn photos_scrolled_past_are_dropped() {
+        let (sched, d) = manual("extra-past");
+        let gen = sched.begin("/a");
+        sched.set_network(gen, false);
+        let b = |i: usize| ("/b".to_string(), item(&format!("/b/{i}.jpg"), 1, 1));
+        sched.set_extra(gen, (0..4).map(b).collect());
+        let (g, token, it, phase, extra) = take_any(&sched).unwrap();
+        assert!(extra);
+        assert_eq!(it.path, "/b/0.jpg");
+        sched.set_extra(gen, vec![("/c".into(), item("/c/9.jpg", 1, 1))]);
+        let out = finish_slot(&sched.inner, g, token, &it, 0, phase, JobResult::Done(Outcome::Thumb(vec![1])), extra);
+        assert!(out.is_some_and(|(_, seq)| seq > 0), "finished after being scrolled past: still reported");
+        assert_eq!(names(&sched, 5), ["/c/9.jpg"]);
+        // Kept work: the same photo again is not read again.
+        sched.set_extra(gen, vec![("/c".into(), item("/c/9.jpg", 1, 1)), b(1)]);
+        assert_eq!(names(&sched, 5), ["/b/1.jpg"]);
+        sched.set_extra(gen, vec![b(2)]);
+        sched.begin("/b");
+        assert!(take_any(&sched).is_none(), "another folder opened: nothing left of the old screen");
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    /// With real workers: a photo of another folder is made, stored under its own
+    /// folder, and reported to the UI with the current session.
+    #[test]
+    fn photo_of_another_folder_is_stored_under_its_folder() {
+        let d = tmp("extra-real");
+        let cache = Arc::new(Cache::open(&d.join("cache")).unwrap());
+        let (tx, rx) = mpsc::channel();
+        let sched = Scheduler::new(cache.clone(), move |u: Update| {
+            let _ = tx.send((u.gen, u.items.into_iter().map(|i| i.path).collect::<Vec<_>>()));
+        });
+        let other = d.join("b");
+        std::fs::create_dir_all(&other).unwrap();
+        let p = other.join("p.jpg");
+        image::RgbImage::from_pixel(300, 200, image::Rgb([200, 90, 50])).save(&p).unwrap();
+        let gen = sched.begin(&d.join("a").to_string_lossy());
+        sched.set_network(gen, false);
+        sched.set_items(gen, vec![]);
+        let dir = other.to_string_lossy().to_string();
+        let path = p.to_string_lossy().to_string();
+        let kind = listing::image_kind(&path).unwrap();
+        sched.set_extra(gen, vec![(dir.clone(), Item { path: path.clone(), size: None, mtime: None, kind, state: ThumbState::Missing })]);
+        let (g, paths) = rx.recv_timeout(Duration::from_secs(5)).expect("a result");
+        assert_eq!((g, paths), (gen, vec![path.clone()]));
+        assert!(cache.states_for_dir(&dir).contains_key(&path));
+        std::fs::remove_dir_all(d).ok();
+    }
+
 }

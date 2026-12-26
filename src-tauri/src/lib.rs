@@ -22,7 +22,7 @@ pub mod mf;
 use cache::{Cache, ThumbState};
 use listing::Listing;
 use scheduler::{Item, Scheduler};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -113,6 +113,24 @@ fn join(dir: &str, name: &str) -> String {
 
 /// Combines a listing with what the cache already has, and hands the work to the scheduler.
 fn prepare(st: &AppState, gen: u64, dir: &str, l: &Listing, cached: bool, list_ms: u64) -> ListingOut {
+    let (mut files, items) = files_out(st, dir, l);
+    // What the scheduler already knows wins: e.g. a photo that could not be read this
+    // time has no cache row but is finished (shown as failed, not as loading).
+    let seq = match st.sched.set_items(gen, items) {
+        Some((seq, states)) => {
+            for (f, s) in files.iter_mut().zip(states) {
+                f.state = state_code(s);
+            }
+            seq
+        }
+        None => 0,
+    };
+    ListingOut { gen, path: dir.to_string(), dirs: l.dirs.clone(), files, cached, list_ms, seq }
+}
+
+/// The files of a listing with what the cache knows of them (thumbnail state, size
+/// and time stored with it, duration, capture time). Cache only.
+fn files_out(st: &AppState, dir: &str, l: &Listing) -> (Vec<FileOut>, Vec<Item>) {
     let known = st.cache.states_for_dir(dir);
     let mut extras = st.cache.extras_for_dir(dir);
     let mut files = Vec::with_capacity(l.files.len());
@@ -141,18 +159,42 @@ fn prepare(st: &AppState, gen: u64, dir: &str, l: &Listing, cached: bool, list_m
         };
         files.push(FileOut { path, name: f.name.clone(), size, mtime, state: state_code(state), video, dur, taken });
     }
-    // What the scheduler already knows wins: e.g. a photo that could not be read this
-    // time has no cache row but is finished (shown as failed, not as loading).
-    let seq = match st.sched.set_items(gen, items) {
-        Some((seq, states)) => {
-            for (f, s) in files.iter_mut().zip(states) {
-                f.state = state_code(s);
-            }
-            seq
+    (files, items)
+}
+
+#[derive(Serialize)]
+struct PeekOut {
+    path: String,
+    dirs: Vec<String>,
+    files: Vec<FileOut>,
+    /// true: the folder itself was listed (not in the cache)
+    read: bool,
+}
+
+/// A folder shown next to the current one in the photo list (the folders before
+/// and after it). Its contents as last seen, from the cache. Not in the cache:
+/// `read` lists its names (one round trip on the drive, nothing else), else None.
+/// That listing is not stored: when the folder becomes the current one it counts
+/// as a first visit (no size check after its thumbnails, see `open_folder`).
+/// Thumbnails are made for its photos only while they are on screen (`set_shown`);
+/// the whole folder only once it is the current one.
+#[tauri::command]
+async fn peek_folder(app: AppHandle, path: String, read: bool) -> Result<Option<PeekOut>, String> {
+    let st = app.state::<AppState>();
+    let (l, was_read) = match st.cache.get_listing(&path) {
+        Some(l) => (l, false),
+        None if read => {
+            let p = PathBuf::from(&path);
+            let l = on_own_thread(move || listing::list_names_cancellable(&p, &AtomicBool::new(false)))
+                .await?
+                .map_err(|e| e.to_string())?;
+            eprintln!("[pv] listed {} for the photo list ({} dirs, {} images)", path, l.dirs.len(), l.files.len());
+            (l, true)
         }
-        None => 0,
+        None => return Ok(None),
     };
-    ListingOut { gen, path: dir.to_string(), dirs: l.dirs.clone(), files, cached, list_ms, seq }
+    let (files, _) = files_out(&st, &path, &l);
+    Ok(Some(PeekOut { path, dirs: l.dirs.clone(), files, read: was_read }))
 }
 
 /// After the background size check (`full`, same names as `shown`): did any file
@@ -236,6 +278,47 @@ async fn open_folder(app: AppHandle, path: String) -> Result<OpenOut, String> {
         }
     });
     Ok(OpenOut { gen, cached })
+}
+
+#[derive(Deserialize)]
+struct ShownPart {
+    dir: String,
+    /// file names in that folder, top first
+    names: Vec<String>,
+}
+
+/// The photos of `parts` to make: names only (nothing outside their folder), and
+/// not those the cache already has a result for. Those are returned with their
+/// state (1 ready, 2 failed), for the UI to show.
+fn shown_items(cache: &Cache, parts: Vec<ShownPart>) -> (Vec<(String, Item)>, Vec<(String, u8)>) {
+    let mut items = Vec::new();
+    let mut known = Vec::new();
+    for p in parts {
+        let rows = cache.states_for_dir(&p.dir);
+        for n in p.names {
+            if n.is_empty() || n == "." || n == ".." || n.contains('/') || n.contains('\\') {
+                continue;
+            }
+            let Some(kind) = listing::image_kind(&n) else { continue };
+            let path = join(&p.dir, &n);
+            match cache::state_of(rows.get(&path), None, None) {
+                ThumbState::Missing => items.push((p.dir.clone(), Item { path, size: None, mtime: None, kind, state: ThumbState::Missing })),
+                s => known.push((path, state_code(s))),
+            }
+        }
+    }
+    (items, known)
+}
+
+/// Photos and videos of other folders of the photo list that are on screen and
+/// have no thumbnail yet: made along with the visible photos of the current
+/// folder (see `Scheduler::set_extra`). Each call replaces the last one. Returns
+/// those the cache already has (made since the UI last heard of them).
+#[tauri::command]
+fn set_shown(state: State<'_, AppState>, gen: u64, parts: Vec<ShownPart>) -> Vec<(String, u8)> {
+    let (items, known) = shown_items(&state.cache, parts);
+    state.sched.set_extra(gen, items);
+    known
 }
 
 #[tauri::command]
@@ -585,10 +668,12 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             open_folder,
+            peek_folder,
             initial_folder,
             selftest_enabled,
             ui_log,
             set_visible,
+            set_shown,
             list_subdirs,
             folder_status,
             open_file,
@@ -635,6 +720,28 @@ mod tests {
         std::fs::remove_dir_all(d).ok();
     }
     use listing::FileEntry;
+
+    /// Photos on screen in another folder: names only, videos too, and not those
+    /// the cache already has (they are reported, not made again).
+    #[test]
+    fn photos_shown_in_other_folders() {
+        let d = std::env::temp_dir().join(format!("pv-lib-shown-{}", std::process::id()));
+        std::fs::remove_dir_all(&d).ok();
+        std::fs::create_dir_all(&d).unwrap();
+        let cache = Cache::open(&d.join("cache")).unwrap();
+        let p = |n: &str| join("/b", n); // (the OS's separator)
+        let (done, bad) = (p("done.jpg"), p("bad.jpg"));
+        cache.put_thumbs(&[
+            cache::NewThumb { path: &done, dir: "/b", size: 1, mtime: 1, jpeg: Some(b"x"), dur: None, fver: None, taken: None },
+            cache::NewThumb { path: &bad, dir: "/b", size: 1, mtime: 1, jpeg: None, dur: None, fver: None, taken: None },
+        ]);
+        let names = ["new.jpg", "done.jpg", "bad.jpg", "clip.mov", "../x.jpg", "a/b.jpg", "a\\b.jpg", "notes.txt"];
+        let (items, known) = shown_items(&cache, vec![ShownPart { dir: "/b".into(), names: names.iter().map(|n| n.to_string()).collect() }]);
+        let paths: Vec<_> = items.iter().map(|(dir, i)| (dir.clone(), i.path.clone(), i.kind)).collect();
+        assert_eq!(paths, [("/b".to_string(), p("new.jpg"), listing::Kind::Jpeg), ("/b".to_string(), p("clip.mov"), listing::Kind::Video)]);
+        assert_eq!(known, [(done, 1), (bad, 2)]);
+        std::fs::remove_dir_all(d).ok();
+    }
 
     #[test]
     fn only_the_two_store_pages_can_be_opened() {
