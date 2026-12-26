@@ -72,8 +72,25 @@
     // ...a folder whose listing never comes back, then another folder opened
     hang: { folders: { 'a/day-1': 10, 'a/day-2': 10, b: 4, 'c/day-3': 10, 'c/day-4': 10 }, start: 'a/day-2', made: 'all', uncached: 'all', hang: ['b'], readMs: 30 },
   }
+  // Headings by month / day (dates.mjs). dates: (folder, i) -> capture time of its i-th photo.
+  const day = (mo, d) => `2024-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')} 10:00:00`
+  Object.assign(cases, {
+    // photos of four days (two months) mixed in the order of names; the next folder starts with the last of those days
+    daymix: { folders: { trip: 60, 'trip-2': 30, 'trip-3': 40 }, start: 'trip', made: 'all', dates: (f, i) => (f === 'trip' ? [day(7, 30), day(8, 1), day(7, 31), day(8, 2)][(i * 7) % 4] : f === 'trip-2' ? day(8, 2) : day(8, 3 + (i % 5))) },
+    // nothing made yet: dates come with the thumbnails, a few at a time
+    daylate: { hold: true, folders: { a: 40, big: 240, c: 30 }, start: 'big', made: ['a', 'c'], group: 'day', dates: (f, i) => day(8, 1 + ((i * 5) % 9)) },
+    // thumbnails from before capture times were kept: looked up when needed
+    dayold: { folders: { old: 50 }, start: 'old', made: 'all', group: 'month', noTaken: true, dates: (f, i) => day(1 + (i % 3), 5) },
+    // scrolling through many folders, each of several days
+    daychain: { folders: Object.fromEntries(Array.from({ length: 8 }, (_, k) => [`f${k}`, 70])), start: 'f0', made: 'all', group: 'day', dates: (f, i) => day(1 + Number(f[1]), 1 + ((i * 3) % 6)) },
+    // videos: waiting, without a picture, empty
+    vids: { folders: { v: 4 }, start: 'v', made: 'all', videos: ['v'], states: [0, 2, 2, 1], sizes: [1000, 1000, 0, 1000] },
+  })
   const c = cases[which]
   const file = (dir, name, made) => ({ path: `${dir}/${name}`, name, size: 1000, mtime: Date.UTC(2025, 0, 15), state: made ? 1 : 0, video: name.endsWith('.mov'), dur: null, taken: made ? taken : null })
+  /** capture time of a photo by its path */
+  const takenBy = new Map()
+  const takenOf = (p) => takenBy.get(p) ?? taken
   const listings = {}
   const madeSet = new Set()
   const addDir = (parent, name) => {
@@ -93,6 +110,7 @@
     const ext = (c.videos || []).includes(rel) ? 'mov' : 'jpg'
     listings[dir] = { dirs: listings[dir]?.dirs || [], files: Array.from({ length: n }, (_, i) => file(dir, `${short}-p${String(i).padStart(3, '0')}.${ext}`, made)) }
     if (made) for (const f of listings[dir].files) madeSet.add(f.path)
+    if (c.dates) listings[dir].files.forEach((f, i) => takenBy.set(f.path, c.dates(rel, i)))
   }
   for (const l of Object.values(listings)) l.dirs.sort()
   const uncached = new Set(c.uncached === 'all' ? Object.keys(listings).filter((p) => p !== LIB) : (c.uncached || []).map((r) => `${LIB}/${r}`))
@@ -104,7 +122,7 @@
   const failedReads = []
   const copy = (dir) => {
     const l = listings[dir] || { dirs: [], files: [] }
-    return { dirs: [...l.dirs], files: l.files.map((f) => ({ ...f, state: madeSet.has(f.path) ? 1 : 0, taken: madeSet.has(f.path) ? taken : null })) }
+    return { dirs: [...l.dirs], files: l.files.map((f, i) => ({ ...f, state: c.states ? c.states[i] : madeSet.has(f.path) ? 1 : 0, size: c.sizes ? c.sizes[i] : f.size, taken: madeSet.has(f.path) && !c.noTaken ? takenOf(f.path) : null })) }
   }
 
   const calls = []
@@ -118,8 +136,10 @@
   let extra = []
   const made = [] // [path, gen] in the order made
   const emit = (event, payload) => (handlers[event] || []).forEach((h) => cbs[h]({ event, payload, id: 0 }))
+  // (hold: nothing is made until the driver says so)
+  let held = !!c.hold
   setInterval(() => {
-    if (!session) return
+    if (!session || held) return
     const out = []
     // (slow thumbnails: one at a time, every thumbMs)
     if (c.thumbMs && performance.now() - (window.__lastMade || 0) < c.thumbMs) return
@@ -134,7 +154,7 @@
       if (!p) break
       madeSet.add(p)
       made.push([p, session.gen])
-      out.push([p, 1, ++seq, 1000, Date.UTC(2025, 0, 15), null, taken])
+      out.push([p, 1, ++seq, 1000, Date.UTC(2025, 0, 15), null, takenOf(p)])
     }
     if (out.length) emit('thumbs', { gen: session.gen, items: out, done: 0, total: 1, elapsed_ms: 1 })
   }, 40)
@@ -143,6 +163,7 @@
   localStorage.setItem('root', LIB)
   localStorage.setItem('last', `${LIB}/${c.start}`)
   localStorage.setItem('label', 'name')
+  if (c.group) localStorage.setItem('group', c.group)
   const wait = (ms) => new Promise((r) => setTimeout(r, ms))
   window.__TAURI_INTERNALS__ = {
     metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main', windowLabel: 'main' } },
@@ -214,7 +235,14 @@
         case 'heic_support':
           return { status: 'ok', detail: '', code: '' }
         case 'read_taken':
-          return taken
+          return takenOf(args.path)
+        case 'fill_dates': {
+          const g = args.gen
+          const items = (listings[args.path]?.files || []).filter((f) => madeSet.has(f.path)).map((f) => [f.path, takenOf(f.path)])
+          setTimeout(() => emit('dates', { gen: g, items: items.slice(0, 20) }), 300)
+          setTimeout(() => emit('dates', { gen: g, items: items.slice(20), done: true }), 600)
+          return null
+        }
         case 'plugin:event|listen':
           ;(handlers[args.event] ||= []).push(args.handler)
           return nextId++
@@ -232,6 +260,7 @@
     diskReads,
     failedReads,
     extra: () => extra,
+    start: () => (held = false),
     /** the drive back (null) or gone */
     setOffline(v) {
       offline = v === 'all' ? 'all' : (v || []).map((r) => `${LIB}/${r}`)
@@ -243,6 +272,31 @@
     /** folders shown as "could not be read" */
     unreadable: () => [...document.querySelectorAll('.sec-note')].filter((e) => e.textContent.includes('読めませんでした')).map((e) => e.dataset.folder.slice(LIB.length + 1)),
     ready: () => !!document.querySelector('.tile'),
+    takenOf: (rel) => takenOf(`${LIB}/${rel}`),
+    madeAll: () => Object.values(listings).every((l) => l.files.every((f) => madeSet.has(f.path))),
+    /** what is on the page, top first: headings [title, folder] and rows of photos [names] */
+    rows() {
+      const r = sc().getBoundingClientRect()
+      const out = []
+      for (const e of document.querySelectorAll('.sec-head')) out.push({ y: Math.round(e.getBoundingClientRect().top - r.top), head: e.querySelector('.nm').textContent, folder: e.dataset.folder.slice(LIB.length + 1) })
+      const rows = new Map()
+      for (const e of document.querySelectorAll('.tile')) {
+        const b = e.getBoundingClientRect()
+        const y = Math.round(b.top - r.top)
+        if (!rows.has(y)) rows.set(y, [])
+        rows.get(y).push([b.left, e.dataset.path.slice(LIB.length + 1)])
+      }
+      for (const [y, l] of rows) out.push({ y, photos: l.sort((a, b) => a[0] - b[0]).map((x) => x[1]) })
+      return out.sort((a, b) => a.y - b.y)
+    },
+    yOf(rel) {
+      const t = [...document.querySelectorAll('.tile')].find((e) => e.dataset.path === `${LIB}/${rel}`)
+      return t ? Math.round(t.getBoundingClientRect().top - sc().getBoundingClientRect().top) : null
+    },
+    groupAt(g) {
+      const b = document.querySelector(`#group [data-g="${g}"]`).getBoundingClientRect()
+      return { x: Math.round(b.left + b.width / 2), y: Math.round(b.top + b.height / 2) }
+    },
     /** a tile's centre in the window, by file name */
     at(name) {
       const t = [...document.querySelectorAll('.tile')].find((e) => e.dataset.path?.endsWith('/' + name))
@@ -265,7 +319,7 @@
       const r = sc().getBoundingClientRect()
       const vis = [...document.querySelectorAll('.tile:not(.dir)')].filter((e) => {
         const b = e.getBoundingClientRect()
-        return b.bottom > r.top + 31 && b.top < r.bottom
+        return b.bottom > r.top + 47 && b.top < r.bottom
       })
       vis.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top || a.getBoundingClientRect().left - b.getBoundingClientRect().left)
       const spinning = {}

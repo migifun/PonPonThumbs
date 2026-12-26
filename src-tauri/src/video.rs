@@ -18,7 +18,8 @@ use std::io;
 /// Bigger `moov` boxes (very long recordings) are not read.
 pub const MAX_MOOV: u64 = 8 * 1024 * 1024;
 /// Bigger key frames are not read.
-pub const MAX_FRAME: u64 = 4 * 1024 * 1024;
+/// (A 4K ProRes frame of an iPhone is about 4 MB, more with noise.)
+pub const MAX_FRAME: u64 = 12 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct VideoInfo {
@@ -33,6 +34,8 @@ pub struct VideoInfo {
     pub mirror: bool,
     /// Decoder configuration box (`hvcC` / `avcC`) including its 8-byte header.
     pub config: Vec<u8>,
+    /// The whole sample entry box (with its header): what the system's decoder is set up with.
+    pub entry: Vec<u8>,
     /// (offset, size) of the first key frame in the file.
     pub keyframe: Option<(u64, u64)>,
     /// When it was recorded (see `crate::taken`); None = not recorded.
@@ -97,7 +100,8 @@ pub fn parse_moov(moov: &[u8]) -> Option<VideoInfo> {
             continue;
         }
         let trak = &moov[s..e];
-        let hdlr = path(trak, &[b"mdia", b"hdlr"])?;
+        // (A track without a handler is not the video; the video may still follow.)
+        let Some(hdlr) = path(trak, &[b"mdia", b"hdlr"]) else { continue };
         if hdlr.get(8..12) != Some(b"vide") {
             continue;
         }
@@ -107,6 +111,7 @@ pub fn parse_moov(moov: &[u8]) -> Option<VideoInfo> {
         let entry_box = stsd.get(8..)?;
         let (codec, es, ee) = boxes(entry_box).into_iter().next()?;
         let entry = &entry_box[es..ee];
+        let whole = entry_box[es.checked_sub(8)?..ee].to_vec();
         // VisualSampleEntry: 6 reserved + 2 index + 16 pre-defined, then width/height.
         let width = be16(entry, 24)?;
         let height = be16(entry, 26)?;
@@ -118,7 +123,7 @@ pub fn parse_moov(moov: &[u8]) -> Option<VideoInfo> {
         let (rotation, mirror) = child(trak, b"tkhd").map(orientation_of).unwrap_or((0, false));
         let keyframe = keyframe(stbl);
         let taken = taken_of(moov, mvhd);
-        return Some(VideoInfo { duration_ms, codec, width, height, rotation, mirror, config, keyframe, taken });
+        return Some(VideoInfo { duration_ms, codec, width, height, rotation, mirror, config, entry: whole, keyframe, taken });
     }
     None
 }
@@ -313,6 +318,11 @@ impl Codec {
             Codec::Hevc => -2,
         }
     }
+}
+
+/// Motion JPEG whose frames are plain JPEG pictures.
+pub fn is_motion_jpeg(info: &VideoInfo) -> bool {
+    matches!(&info.codec, b"jpeg" | b"mjpa" | b"dmb1")
 }
 
 pub fn codec_of(info: &VideoInfo) -> Option<Codec> {

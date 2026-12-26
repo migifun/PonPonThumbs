@@ -88,7 +88,7 @@ const kCFNumberSInt32Type: CFIndex = 3;
 const kCGImageAlphaNoneSkipLast: u32 = 5;
 
 /// Releases a CF object when dropped.
-struct Cf(CFTypeRef);
+pub(crate) struct Cf(pub(crate) CFTypeRef);
 impl Drop for Cf {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -129,7 +129,7 @@ fn thumb_options(max: u32, always: bool) -> Cf {
 }
 
 /// Draws a CGImage into an sRGB RGB buffer (transparent areas become white).
-fn to_rgb(img: CFTypeRef) -> Result<RgbImage, String> {
+pub(crate) fn to_rgb(img: CFTypeRef) -> Result<RgbImage, String> {
     unsafe {
         let w = CGImageGetWidth(img);
         let h = CGImageGetHeight(img);

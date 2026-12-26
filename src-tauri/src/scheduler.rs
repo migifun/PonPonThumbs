@@ -457,19 +457,28 @@ impl Scheduler {
     }
 }
 
+/// See `priority`.
+const VIDEO_ON_SCREEN: u8 = 2;
+
 /// Lower is sooner.
 ///
 /// 0 on screen, quick read      1 on screen, whole-file read
-/// 2 next 2 pages, quick        3 previous page, quick
-/// 4 next/previous page, whole-file   5 everything else, quick
-/// 6 everything else, whole-file
-/// Whole-file reads off screen (4, 6) are additionally limited in number.
+/// 2 on screen, video frame
+/// 3 next 2 pages, quick        4 previous page, quick
+/// 5 next/previous page, whole-file   6 everything else, quick
+/// 7 everything else, whole-file      8 video frames off screen
+/// Whole-file reads off screen (5, 7) are additionally limited in number.
+/// Video frames on screen do not wait for the photos off screen: in a big folder
+/// those take long, and a folder left before they were done never got its frames.
 fn priority(i: usize, phase: Phase, kind: Kind, vis: (usize, usize)) -> (u8, usize) {
     let (first, last) = vis;
     if kind == Kind::Video {
-        // Video frames only after every photo, visible ones first.
-        let dist = if i < first { first - i } else { i.saturating_sub(last) };
-        return (7, dist);
+        // On screen: after the photos on screen. Off screen: after every photo.
+        if i >= first && i <= last {
+            return (VIDEO_ON_SCREEN, i - first);
+        }
+        let dist = if i < first { first - i } else { i - last };
+        return (8, dist);
     }
     let page = (last - first + 1).max(20);
     if i >= first && i <= last {
@@ -477,11 +486,11 @@ fn priority(i: usize, phase: Phase, kind: Kind, vis: (usize, usize)) -> (u8, usi
     }
     let dist = if i > last { i - last } else { first - i };
     match phase {
-        Phase::Fast if i > last && dist <= page * 2 => (2, dist),
-        Phase::Fast if i < first && dist <= page => (3, dist),
-        Phase::Fast => (5, dist),
-        Phase::Slow if dist <= page => (4, dist),
-        Phase::Slow => (6, dist),
+        Phase::Fast if i > last && dist <= page * 2 => (3, dist),
+        Phase::Fast if i < first && dist <= page => (4, dist),
+        Phase::Fast => (6, dist),
+        Phase::Slow if dist <= page => (5, dist),
+        Phase::Slow => (7, dist),
     }
 }
 
@@ -496,7 +505,7 @@ enum Slot {
 /// the visible photos of the current folder.
 fn extra_priority(k: usize, phase: Phase, kind: Kind) -> (u8, usize) {
     if kind == Kind::Video {
-        (7, k)
+        (VIDEO_ON_SCREEN, k)
     } else if phase == Phase::Fast {
         (0, k)
     } else {
@@ -532,8 +541,8 @@ fn pick_main(s: &State) -> Option<usize> {
         return None;
     }
     let slow_ok = s.running_slow < s.slow_limit;
-    // Video frames only once every photo is finished: not while photos wait for a
-    // retry, for room in the memory budget or for a whole-file-read slot.
+    // Video frames off screen only once every photo is finished: not while photos wait
+    // for a retry, for room in the memory budget or for a whole-file-read slot.
     let photos_left = s.jobs.iter().any(|j| j.item.kind != Kind::Video && j.st != JobState::Done);
     let now = Instant::now();
     let mut best: Option<((u8, usize), usize)> = None;
@@ -541,7 +550,7 @@ fn pick_main(s: &State) -> Option<usize> {
         if j.st != JobState::Pending || j.not_before.is_some_and(|t| t > now) {
             continue;
         }
-        if photos_left && j.item.kind == Kind::Video {
+        if photos_left && j.item.kind == Kind::Video && !(s.vis.0..=s.vis.1).contains(&i) {
             continue;
         }
         // Windows HEIC while the decoder check runs: leave the worker to others.
@@ -554,7 +563,7 @@ fn pick_main(s: &State) -> Option<usize> {
         }
         let p = priority(i, j.phase, j.item.kind, s.vis);
         // Off-screen whole-file reads only while there is room for them.
-        if (p.0 == 4 || p.0 == 6) && !slow_ok {
+        if (p.0 == 5 || p.0 == 7) && !slow_ok {
             continue;
         }
         if best.map_or(true, |(bp, _)| p < bp) {
@@ -926,9 +935,11 @@ mod tests {
     #[test]
     fn visible_first() {
         let vis = (100, 130);
-        // Video frames wait for every photo, even far-away whole-file reads...
-        assert!(priority(5000, Phase::Slow, Kind::Other, vis) < priority(110, Phase::Fast, Kind::Video, vis));
-        // ...and among videos, the visible ones go first.
+        // Videos on screen: after the photos on screen, before everything off screen.
+        assert!(priority(130, Phase::Slow, Kind::Other, vis) < priority(100, Phase::Fast, Kind::Video, vis));
+        assert!(priority(130, Phase::Fast, Kind::Video, vis) < priority(131, Phase::Fast, Kind::Jpeg, vis));
+        // Off screen: after every photo, even far-away whole-file reads.
+        assert!(priority(5000, Phase::Slow, Kind::Other, vis) < priority(131, Phase::Fast, Kind::Video, vis));
         assert!(priority(110, Phase::Fast, Kind::Video, vis) < priority(200, Phase::Fast, Kind::Video, vis));
         assert!(priority(110, Phase::Fast, Kind::Jpeg, vis) < priority(131, Phase::Fast, Kind::Jpeg, vis));
         assert!(priority(131, Phase::Fast, Kind::Jpeg, vis) < priority(99, Phase::Fast, Kind::Jpeg, vis));
@@ -1280,7 +1291,32 @@ mod tests {
         std::fs::remove_dir_all(d).ok();
     }
 
-    /// Free worker slots are not given to videos while photos are still unfinished,
+    /// A video on screen does not wait for the photos off screen: a big folder left
+    /// before all its photos were done never got the frames of its videos.
+    #[test]
+    fn videos_on_screen_do_not_wait_for_photos_off_screen() {
+        let (sched, d) = manual("videoshown");
+        let gen = sched.begin("/x");
+        sched.set_visible(gen, 0, 2);
+        let mut list = vec![item("/x/a.jpg", 10, 1), item("/x/b.mov", 10, 1), item("/x/c.jpg", 10, 1)];
+        list.extend((0..500).map(|i| item(&format!("/x/p{i}.jpg"), 10, 1)));
+        list.push(item("/x/z.mov", 10, 1));
+        sched.set_items(gen, list);
+        let order: Vec<String> = (0..4).map(|_| take(&sched).2.path).collect();
+        assert_eq!(order, ["/x/a.jpg", "/x/c.jpg", "/x/b.mov", "/x/p0.jpg"]);
+        // The same for a video of the folder below on screen.
+        let (sched2, d2) = manual("videoshown2");
+        let gen = sched2.begin("/x");
+        sched2.set_visible(gen, 0, 0);
+        sched2.set_items(gen, (0..100).map(|i| item(&format!("/x/p{i}.jpg"), 10, 1)).collect());
+        sched2.set_extra(gen, vec![("/y".into(), item("/y/v.mov", 10, 1))]);
+        assert_eq!(take(&sched2).2.path, "/x/p0.jpg");
+        assert_eq!(super::pick(&sched2.inner.state.lock().unwrap()), Some(Slot::Extra(0)));
+        std::fs::remove_dir_all(d).ok();
+        std::fs::remove_dir_all(d2).ok();
+    }
+
+    /// Free worker slots are not given to videos off screen while photos are still unfinished,
     /// even when those photos can't start right now.
     #[test]
     fn videos_wait_for_every_photo() {

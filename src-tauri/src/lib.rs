@@ -14,6 +14,8 @@ pub mod taken;
 pub mod thumb;
 pub mod video;
 pub mod views;
+#[cfg(target_os = "macos")]
+pub mod vt;
 #[cfg(windows)]
 pub mod wic;
 #[cfg(windows)]

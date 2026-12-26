@@ -218,7 +218,8 @@ pub fn apply_transforms(mut img: RgbImage, transforms: &[crate::heif::Transform]
 /// What this build can do for video frames. Stored with each video result; a video
 /// stored "without a frame" by an older/less capable version (lower number, or no
 /// number) is tried again. Negative numbers: `Codec::missing_code`.
-pub const VIDEO_FRAME_VERSION: i64 = if cfg!(any(target_os = "macos", windows)) { 1 } else { 0 };
+/// 2: Motion JPEG, and on the Mac every codec the system decodes (`vt.rs`).
+pub const VIDEO_FRAME_VERSION: i64 = if cfg!(any(target_os = "macos", windows)) { 2 } else { 0 };
 
 /// What is stored with a video besides its frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -245,7 +246,7 @@ pub fn installed_codec_codes() -> Vec<i64> {
 
 /// Video: duration (ms) and, where the OS can decode it, a thumbnail of the first
 /// key frame. Reads only the index and that one frame (≈0.2–0.35 MB measured on
-/// iPhone/Android clips of 3–100 s, 5–190 MB; at most ≈12.5 MB: `video::MAX_MOOV` + `MAX_FRAME`). `Err(Decode)` = not a video we understand.
+/// iPhone/Android clips of 3–100 s, 5–190 MB; at most ≈20 MB: `video::MAX_MOOV` + `MAX_FRAME`). `Err(Decode)` = not a video we understand.
 pub fn video(src: &mut Source) -> Result<(Option<Thumb>, VideoMeta), Error> {
     let info = crate::video::probe(src)?.ok_or_else(|| Error::Decode("no video index".into()))?;
     #[cfg_attr(not(windows), allow(unused_mut))]
@@ -257,8 +258,7 @@ pub fn video(src: &mut Source) -> Result<(Option<Thumb>, VideoMeta), Error> {
     #[cfg(target_os = "macos")]
     {
         let Some(frame) = crate::video::read_keyframe(src, &info)? else { return Ok((None, meta)) };
-        let Some(still) = crate::video::frame_as_heic(&info, &frame) else { return Ok((None, meta)) };
-        match crate::imageio::decode_thumbnail(&still, MAX_SIZE) {
+        match mac_frame(&info, &frame, MAX_SIZE, false) {
             Ok(img) => Ok((Some(finish(img, "video-frame")), meta)),
             Err(e) => {
                 log::debug!("video frame not decodable: {e}");
@@ -268,6 +268,10 @@ pub fn video(src: &mut Source) -> Result<(Option<Thumb>, VideoMeta), Error> {
     }
     #[cfg(windows)]
     {
+        if crate::video::is_motion_jpeg(&info) {
+            let Some(frame) = crate::video::read_keyframe(src, &info)? else { return Ok((None, meta)) };
+            return Ok((motion_jpeg(&info, &frame, MAX_SIZE).map(|i| finish(i, "video-frame")), meta));
+        }
         let Some(codec) = crate::video::codec_of(&info) else { return Ok((None, meta)) };
         // No decoder: don't even read the frame. Remembered by codec, so the video is
         // tried again once one is installed (e.g. "HEVC Video Extensions").
@@ -348,17 +352,49 @@ pub fn view(src: &mut Source, kind: Kind, max: u32) -> Result<RgbImage, Error> {
     r.map(|(img, _)| img)
 }
 
+/// Motion JPEG (many older digital cameras): the frame is a JPEG picture.
+/// `None`: another codec, or not decodable that way.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+fn motion_jpeg(info: &crate::video::VideoInfo, frame: &[u8], max: u32) -> Option<RgbImage> {
+    if !crate::video::is_motion_jpeg(info) {
+        return None;
+    }
+    let img = jpeg_scaled(frame, max).ok()?;
+    Some(apply_transforms(fit(img, max), &crate::video::frame_transforms(info)))
+}
+
+/// A key frame, upright, at most `max` pixels. H.264 / HEVC as a still by ImageIO;
+/// what that does not take (MPEG-4 of older cameras, Motion JPEG, ProRes, DV...) by
+/// the system's video decoders.
+#[cfg(target_os = "macos")]
+fn mac_frame(info: &crate::video::VideoInfo, frame: &[u8], max: u32, large: bool) -> Result<RgbImage, String> {
+    if let Some(still) = crate::video::frame_as_heic(info, frame) {
+        match crate::imageio::decode_image(&still, max, large) {
+            Ok(img) => return Ok(img),
+            Err(e) => log::debug!("not as a still: {e}"),
+        }
+    }
+    if let Some(img) = motion_jpeg(info, frame, max) {
+        return Ok(img);
+    }
+    let _permit = DecodePermit::acquire(); // (a whole frame in memory, like PNG)
+    let img = crate::vt::decode_frame(&info.entry, frame)?;
+    Ok(apply_transforms(fit(img, max), &crate::video::frame_transforms(info)))
+}
+
 /// First key frame of a video at up to `max` pixels (only the index and that frame are read).
 fn view_video(src: &mut Source, max: u32) -> Result<RgbImage, Error> {
     let info = crate::video::probe(src)?.ok_or_else(|| Error::Decode("no video index".into()))?;
     let frame = crate::video::read_keyframe(src, &info)?.ok_or_else(|| Error::Decode("no key frame".into()))?;
     #[cfg(target_os = "macos")]
     {
-        let still = crate::video::frame_as_heic(&info, &frame).ok_or_else(|| Error::Decode("frame".into()))?;
-        crate::imageio::decode_image(&still, max, true).map_err(Error::Decode)
+        mac_frame(&info, &frame, max, true).map_err(Error::Decode)
     }
     #[cfg(windows)]
     {
+        if let Some(img) = motion_jpeg(&info, &frame, max) {
+            return Ok(img);
+        }
         let (codec, stream) = crate::video::annexb(&info, &frame).ok_or_else(|| Error::Decode("frame".into()))?;
         let img = crate::mf::decode_frame(&info, codec, &stream).map_err(|e| Error::Unavailable(e.to_string()))?;
         Ok(fit(apply_transforms(img, &crate::video::frame_transforms(&info)), max))
@@ -977,6 +1013,14 @@ pub(crate) mod tests {
             // Shown turned a quarter clockwise (rotation 270 = a quarter counter-
             // clockwise in HEIF terms): the right side goes up.
             ("clip-h264-rot.mp4", "byrg", (32, 64), -1),
+            // Older cameras. (0: made on every system.)
+            ("clip-mjpeg.mov", "rbgy", (64, 32), 0),
+            // MPEG-4: the Mac's own decoder; a plain video tile on Windows.
+            #[cfg(target_os = "macos")]
+            ("clip-mpeg4.mov", "rbgy", (64, 32), 0),
+            // ...with a clock of 16 (see `vt::mpeg4_clock_fixed`).
+            #[cfg(target_os = "macos")]
+            ("clip-mpeg4-16.mov", "rbgy", (64, 32), 0),
         ] {
             let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/test").join(name);
             let mut src = Source::open(&p, Arc::new(AtomicBool::new(false))).unwrap();
