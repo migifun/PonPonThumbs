@@ -5,7 +5,7 @@ import { invoke, convertFileSrc } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { open as openDialog, ask } from '@tauri-apps/plugin-dialog'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
-import { formatDuration } from './format.ts'
+import { dateLabel, formatDuration, type DateLabel } from './format.ts'
 import { CacheStatusStore, type CacheStatus } from './cachestatus.ts'
 import { baseName, isUnder, join, looksLikeMediaFile, parentOf } from './paths.ts'
 import { heicNotice, storeFailedText, storeLabel, type HeicSupport } from './heicnotice.ts'
@@ -21,6 +21,8 @@ type FileInfo = {
   video: boolean
   /** video duration in ms, once known */
   dur: number | null
+  /** capture time (see format.ts parseTaken): null = not known yet, "" = the file records none */
+  taken: string | null
 }
 type ListingOut = {
   gen: number
@@ -33,11 +35,18 @@ type ListingOut = {
   seq: number
 }
 type OpenResult = { gen: number; cached: ListingOut | null }
-/** items: [path, state, seq, size, mtime, dur] (size/mtime as seen when the file was opened) */
-type ThumbItem = [string, number, number, number | null, number | null, number | null]
+/** items: [path, state, seq, size, mtime, dur, taken] (size/mtime as seen when the file was opened) */
+type ThumbItem = [string, number, number, number | null, number | null, number | null, string | null]
 type ThumbsOut = { gen: number; items: ThumbItem[]; done: number; total: number; elapsed_ms: number }
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T
+
+/** Settings are saved, except during a development self test (which must not
+ * change the user's own settings: last folder, sizes, label mode). */
+const saving: Promise<boolean> = invoke<boolean>('selftest_enabled').then((t) => !t, () => true)
+function save(key: string, value: string) {
+  saving.then((ok) => ok && localStorage.setItem(key, value))
+}
 
 // ------------------------------------------------------------------ state
 
@@ -54,7 +63,13 @@ let finishedMs = 0
 /** latest thumbnail result per path, to apply to listings made before it */
 let lateStates = new Map<string, ThumbItem>()
 /** events for a session whose id we don't know yet (open_folder still returning) */
-let early: { kind: 'listing' | 'thumbs' | 'confirmed' | 'error'; payload: any }[] = []
+let early: { kind: 'listing' | 'thumbs' | 'confirmed' | 'error' | 'dates'; payload: any }[] = []
+/** selected photo/video (path); single click or arrow keys */
+let sel: string | null = null
+/** label under the tiles */
+let labelMode: 'name' | 'date' = localStorage.getItem('label') === 'date' ? 'date' : 'name'
+/** capture times of old thumbnails are being looked up (see fill_dates) */
+let datesPending = false
 
 const scroller = $<HTMLDivElement>('scroller')
 const spacer = $<HTMLDivElement>('spacer')
@@ -127,6 +142,24 @@ function fillBox(el: HTMLDivElement, box: HTMLDivElement, f: FileInfo) {
   }
 }
 
+function dateOf(f: FileInfo): DateLabel {
+  return dateLabel(f.taken, f.mtime, f.state === 0 || datesPending)
+}
+
+function fillLabel(el: HTMLDivElement, lbl: HTMLDivElement, f: FileInfo) {
+  lbl.classList.remove('file-date', 'wait')
+  if (labelMode === 'name') {
+    lbl.textContent = f.name
+    el.title = f.name
+    return
+  }
+  const d = dateOf(f)
+  lbl.textContent = d.short
+  if (d.kind === 'file') lbl.classList.add('file-date')
+  if (d.kind === 'wait') lbl.classList.add('wait')
+  el.title = `${f.name}\n${d.kind === 'taken' ? '撮影 ' + d.long : d.kind === 'file' ? '撮影日の記録なし（ファイルの日付 ' + d.long + '）' : d.long}`
+}
+
 function makeTile(i: number): HTMLDivElement {
   const el = document.createElement('div')
   el.className = 'tile'
@@ -143,9 +176,9 @@ function makeTile(i: number): HTMLDivElement {
     el.title = baseName(dirs[i])
   } else {
     const f = files[i - dirs.length]
-    lbl.textContent = f.name
-    el.title = f.name
+    fillLabel(el, lbl, f)
     fillBox(el, box, f)
+    if (f.path === sel) el.classList.add('sel')
   }
   return el
 }
@@ -217,20 +250,136 @@ new ResizeObserver(() => {
   resizeRaf = requestAnimationFrame(() => render(true))
 }).observe(scroller)
 
-scroller.addEventListener('click', (e) => {
+function tileAt(e: Event): number | null {
   const el = (e.target as HTMLElement).closest('.tile') as HTMLDivElement | null
-  if (!el) return
-  const i = Number(el.dataset.i)
+  return el ? Number(el.dataset.i) : null
+}
+
+// One click selects (and shows it in the preview); folders still open at once,
+// as they have nothing to preview. Double click (or Enter) opens.
+scroller.addEventListener('click', (e) => {
+  const i = tileAt(e)
+  if (i === null) return
   if (i < dirs.length) openFolder(dirs[i])
-  else invoke('open_file', { path: files[i - dirs.length].path }).catch((err) => alertStatus(String(err)))
+  else select(files[i - dirs.length].path)
 })
+scroller.addEventListener('dblclick', (e) => {
+  const i = tileAt(e)
+  if (i === null || i < dirs.length) return
+  openItem(files[i - dirs.length])
+})
+scroller.addEventListener('contextmenu', (e) => {
+  const i = tileAt(e)
+  e.preventDefault()
+  if (i === null || i < dirs.length) return
+  const f = files[i - dirs.length]
+  select(f.path)
+  showMenu(e.clientX, e.clientY, f)
+})
+
+function openInOs(f: FileInfo) {
+  invoke('open_file', { path: f.path }).catch((err) => alertStatus(String(err)))
+}
+
+/** Photos: the large view in the app. Videos: the OS app (they are not played here). */
+function openItem(f: FileInfo) {
+  if (f.video) openInOs(f)
+  else viewer.open(f.path)
+}
+
+function select(path: string | null, scroll = false) {
+  if (path === sel) {
+    if (scroll && path) ensureVisible(path)
+    return
+  }
+  const old = sel === null ? undefined : index.get(sel)
+  if (old !== undefined) rendered.get(old + dirs.length)?.classList.remove('sel')
+  sel = path
+  const i = path === null ? undefined : index.get(path)
+  if (i !== undefined) {
+    rendered.get(i + dirs.length)?.classList.add('sel')
+    if (scroll) ensureVisible(path!)
+  }
+  preview.show(i === undefined ? null : files[i])
+}
+
+/** Scrolls just enough for the selected tile to be fully on screen. */
+function ensureVisible(path: string) {
+  const i = index.get(path)
+  if (i === undefined) return
+  const y = PAD + Math.floor((i + dirs.length) / cols) * rowH
+  if (y < scroller.scrollTop) scroller.scrollTop = y - PAD
+  else if (y + rowH > scroller.scrollTop + scroller.clientHeight) scroller.scrollTop = y + rowH - scroller.clientHeight + PAD
+}
+
+/** Arrow keys over the grid: photos and videos only (folders open with a click). */
+function moveSelection(key: string) {
+  if (!files.length) return
+  const cur = sel === null ? undefined : index.get(sel)
+  if (cur === undefined) {
+    // First press: the first photo on screen.
+    const firstRow = Math.max(0, Math.floor((scroller.scrollTop - PAD) / rowH))
+    const first = Math.min(files.length - 1, Math.max(0, firstRow * cols - dirs.length))
+    select(files[first].path, true)
+    return
+  }
+  const step = key === 'ArrowLeft' ? -1 : key === 'ArrowRight' ? 1 : key === 'ArrowUp' ? -cols : cols
+  const next = cur + step
+  if (next < 0 || next >= files.length) {
+    // Down on the last row with a gap below: go to the very last photo.
+    if (key === 'ArrowDown' && Math.floor((cur + dirs.length) / cols) < Math.floor((files.length - 1 + dirs.length) / cols)) {
+      select(files[files.length - 1].path, true)
+    }
+    return
+  }
+  select(files[next].path, true)
+}
+
+const labelBtn = $<HTMLButtonElement>('label')
+function updateLabelButton() {
+  labelBtn.textContent = labelMode === 'name' ? '表示: ファイル名' : '表示: 撮影日'
+}
+updateLabelButton()
+labelBtn.addEventListener('click', () => {
+  labelMode = labelMode === 'name' ? 'date' : 'name'
+  save('label', labelMode)
+  updateLabelButton()
+  refreshLabels()
+  maybeFillDates()
+})
+
+function refreshLabels() {
+  for (const [i, el] of rendered) {
+    if (i >= dirs.length) fillLabel(el, el.lastChild as HTMLDivElement, files[i - dirs.length])
+  }
+}
+
+/** Old thumbnails (from before capture times were kept) get theirs looked up, once
+ * the folder's thumbnails are done. Only when the times are shown. */
+function maybeFillDates() {
+  if (labelMode !== 'date' || !cur || !gen) return
+  if (!files.some((f) => f.taken === null && f.state !== 0)) return
+  datesPending = true
+  refreshLabels()
+  invoke('fill_dates', { gen, path: cur }).catch(() => {})
+}
+
+function handleDates(d: { gen: number; items: [string, string][]; done?: boolean }) {
+  for (const [path, taken] of d.items) {
+    const i = index.get(path)
+    if (i !== undefined) files[i].taken = taken
+  }
+  if (d.done) datesPending = false
+  refreshLabels()
+  preview.refreshMeta()
+}
 
 const zoom = $<HTMLInputElement>('zoom')
 zoom.value = String(tileW)
 zoom.addEventListener('input', () => {
   const anchor = scroller.scrollTop / Math.max(1, scroller.scrollHeight)
   tileW = Number(zoom.value)
-  localStorage.setItem('zoom', zoom.value)
+  save('zoom', zoom.value)
   resetGrid()
   layout()
   scroller.scrollTop = anchor * scroller.scrollHeight
@@ -291,6 +440,11 @@ function applyListing(l: ListingOut, keepScroll: boolean) {
   updateStatus()
   tree.setChildren(l.path, l.dirs)
   maybeShowHeicNotice(files)
+  // The selection stays if the photo is still there (the preview follows its new data).
+  const s = sel
+  sel = null
+  select(s !== null && index.has(s) ? s : null)
+  maybeFillDates()
 }
 
 // ------------------------------------------------------------------ HEIC notice (Windows)
@@ -338,6 +492,7 @@ function applyResult(f: FileInfo, t: ThumbItem) {
   if (t[3] !== null) f.size = t[3]
   if (t[4] !== null) f.mtime = t[4]
   if (t[5] !== null) f.dur = t[5]
+  if (t[6] !== null && t[6] !== undefined) f.taken = t[6]
 }
 
 function handleThumbs(t: ThumbsOut) {
@@ -348,13 +503,18 @@ function handleThumbs(t: ThumbsOut) {
     if (i === undefined) continue
     applyResult(files[i], item)
     const el = rendered.get(i + dirs.length)
-    if (el) fillBox(el, el.firstChild as HTMLDivElement, files[i])
+    if (el) {
+      fillBox(el, el.firstChild as HTMLDivElement, files[i])
+      fillLabel(el, el.lastChild as HTMLDivElement, files[i])
+    }
+    if (item[0] === sel) preview.update(files[i])
   }
   updateStatus()
   csRefreshCurrent()
+  if (t.done === t.total) maybeFillDates()
 }
 
-function dispatch(kind: 'listing' | 'thumbs' | 'confirmed' | 'error', payload: any) {
+function dispatch(kind: 'listing' | 'thumbs' | 'confirmed' | 'error' | 'dates', payload: any) {
   if (payload.gen > gen) {
     early.push({ kind, payload }) // belongs to the folder we're just opening
     return
@@ -362,6 +522,7 @@ function dispatch(kind: 'listing' | 'thumbs' | 'confirmed' | 'error', payload: a
   if (payload.gen !== gen) return
   if (kind === 'listing') handleListing(payload)
   else if (kind === 'thumbs') handleThumbs(payload)
+  else if (kind === 'dates') handleDates(payload)
   else if (kind === 'confirmed') {
     listing = 'fresh'
     listMs = payload.list_ms
@@ -382,7 +543,12 @@ let opening = 0
 async function openFolder(path: string, opts: { reroot?: boolean } = {}) {
   const ticket = ++opening
   cur = path
-  localStorage.setItem('last', path)
+  save('last', path)
+  viewer.close(false)
+  hideMenu()
+  sel = null
+  datesPending = false
+  preview.show(null)
   pathEl.textContent = path
   pathEl.title = path
   // Marks may be out of date now (the last folder's final thumbnails, cache limit):
@@ -434,6 +600,7 @@ listen<ListingOut>('listing', (e) => dispatch('listing', e.payload))
 listen<ThumbsOut>('thumbs', (e) => dispatch('thumbs', e.payload))
 listen<{ gen: number; list_ms: number }>('listing-confirmed', (e) => dispatch('confirmed', e.payload))
 listen<{ gen: number; message: string }>('listing-error', (e) => dispatch('error', e.payload))
+listen<{ gen: number; items: [string, string][]; done?: boolean }>('dates', (e) => dispatch('dates', e.payload))
 listen<{ path: string; dirs: string[] }>('subdirs', (e) => tree.setChildren(e.payload.path, e.payload.dirs))
 
 // ------------------------------------------------------------------ folder cache status
@@ -491,7 +658,7 @@ const tree = new (class {
 
   setRoot(path: string) {
     this.root = path
-    localStorage.setItem('root', path)
+    save('root', path)
     if (!this.nodes.has(path)) this.nodes.set(path, { path, children: null, open: true })
     this.nodes.get(path)!.open = true
     this.render()
@@ -584,6 +751,28 @@ $('up').addEventListener('click', () => {
 $('reload').addEventListener('click', () => cur && openFolder(cur))
 
 document.addEventListener('keydown', (e) => {
+  if (!$('menu').hidden && e.key === 'Escape') {
+    hideMenu()
+    return
+  }
+  if (viewer.isOpen()) {
+    viewer.key(e)
+    return
+  }
+  const plain = !e.metaKey && !e.ctrlKey && !e.altKey
+  if (plain && ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) {
+    e.preventDefault()
+    moveSelection(e.key)
+    return
+  }
+  if (plain && e.key === 'Enter' && sel !== null) {
+    const i = index.get(sel)
+    if (i !== undefined) {
+      e.preventDefault()
+      openItem(files[i])
+    }
+    return
+  }
   if ((e.key === 'Backspace' || (e.key === 'ArrowUp' && (e.metaKey || e.altKey))) && cur) {
     e.preventDefault()
     $('up').click()
@@ -626,6 +815,385 @@ async function refreshCacheInfo() {
 }
 setInterval(refreshCacheInfo, 10000)
 refreshCacheInfo()
+
+// ------------------------------------------------------------------ preview (bottom left)
+
+/** URL of a picture for viewing, made from the whole file (see view_response).
+ * `ch`: "p" preview / "v" large view; a newer request on a channel cancels the older. */
+function viewUrl(f: FileInfo, max: number, ch: 'p' | 'v') {
+  return convertFileSrc(f.path, 'view') + `?max=${max}&ch=${ch}&v=${f.size}-${f.mtime}`
+}
+
+/** Pixels needed for a box (device pixels, in steps so small changes reuse the image). */
+function neededPx(w: number, h: number, limit: number) {
+  const px = Math.max(w, h) * (window.devicePixelRatio || 1)
+  return Math.min(limit, Math.max(256, Math.ceil(px / 256) * 256))
+}
+
+function placeholderFor(f: FileInfo): HTMLElement {
+  if (f.state === 0) {
+    const s = document.createElement('div')
+    s.className = 'spin'
+    return s
+  }
+  const ph = document.createElement('div')
+  ph.className = 'ph'
+  ph.textContent = f.video ? '▶' : (f.name.split('.').pop() || '?').toUpperCase()
+  return ph
+}
+
+function dateText(f: FileInfo): { text: string; file: boolean } {
+  const d = dateOf(f)
+  if (d.kind === 'taken') return { text: `撮影 ${d.long}`, file: false }
+  if (d.kind === 'wait') return { text: d.long, file: false }
+  return { text: d.long === '日付なし' ? '撮影日の記録なし' : `撮影日の記録なし（ファイルの日付 ${d.long}）`, file: true }
+}
+
+const preview = new (class {
+  box = $<HTMLDivElement>('pv-box')
+  nameEl = $<HTMLDivElement>('pv-name')
+  dateEl = $<HTMLDivElement>('pv-date')
+  f: FileInfo | null = null
+  /** what is on screen: path + version + thumbnail state */
+  key = ''
+  token = 0
+  timer = 0
+  loading: HTMLImageElement | null = null
+  /** size of the whole-file picture shown (0 = none yet) */
+  shownMax = 0
+
+  show(f: FileInfo | null) {
+    const key = f ? `${f.path}|${f.size}|${f.mtime}|${f.state}` : ''
+    const sameFile = !!f && !!this.f && f.path === this.f.path && f.size === this.f.size && f.mtime === this.f.mtime
+    this.f = f
+    if (key === this.key || sameFile) {
+      // Same picture, e.g. its thumbnail just arrived: the sharp one keeps loading
+      // (or stays); the thumbnail only replaces a placeholder.
+      this.key = key
+      if (f && f.state === 1 && !this.shownMax && !this.box.querySelector('img')) {
+        this.box.querySelectorAll('.ph, .spin').forEach((e) => e.remove())
+        const img = new Image()
+        img.draggable = false
+        img.src = thumbUrl(f)
+        this.box.prepend(img)
+      }
+      this.refreshMeta()
+      return
+    }
+    this.key = key
+    this.cancel()
+    this.shownMax = 0
+    this.box.replaceChildren()
+    this.refreshMeta()
+    if (!f) {
+      const e = document.createElement('div')
+      e.id = 'pv-empty'
+      e.textContent = '写真を選ぶとここに表示します'
+      this.box.append(e)
+      return
+    }
+    // The thumbnail at once (already on this computer)...
+    if (f.state === 1) {
+      const img = new Image()
+      img.draggable = false
+      img.src = thumbUrl(f)
+      this.box.append(img)
+    } else {
+      this.box.append(placeholderFor(f))
+    }
+    if (f.video) {
+      const badge = document.createElement('div')
+      badge.className = 'vbadge'
+      badge.textContent = f.dur !== null ? `▶ ${formatDuration(f.dur)}` : '▶'
+      this.box.append(badge)
+    }
+    // ...then the sharp one from the file, once the selection has settled (holding
+    // an arrow key must not start a read for every photo passed).
+    this.timer = window.setTimeout(() => this.load(), 150)
+  }
+
+  /** The selected file's data changed (thumbnail made, size learned). */
+  update(f: FileInfo) {
+    this.show(f)
+  }
+
+  cancel() {
+    this.token++
+    clearTimeout(this.timer)
+    if (this.loading) {
+      this.loading.onload = this.loading.onerror = null
+      this.loading.src = '' // the WebView drops the request; the backend stops the read
+      this.loading = null
+    }
+  }
+
+  load() {
+    const f = this.f
+    if (!f || f.size === null) return // names only: wait for the size (comes with the thumbnail)
+    const t = ++this.token
+    const max = neededPx(this.box.clientWidth, this.box.clientHeight, 2048)
+    const img = new Image()
+    img.draggable = false
+    img.decoding = 'async'
+    this.loading = img
+    img.onload = () => {
+      if (t !== this.token) return
+      this.loading = null
+      this.shownMax = max
+      // On top of the thumbnail (the badge stays above both).
+      const badge = this.box.querySelector('.vbadge')
+      this.box.querySelectorAll('img, .ph, .spin').forEach((e) => e.remove())
+      this.box.prepend(img)
+      if (badge) this.box.append(badge)
+    }
+    img.onerror = () => {
+      if (t !== this.token) return
+      this.loading = null
+      // Keep the thumbnail if there is one; otherwise say so.
+      if (!this.box.querySelector('img')) {
+        this.box.querySelectorAll('.ph, .spin').forEach((e) => e.remove())
+        const ph = document.createElement('div')
+        ph.className = 'ph'
+        ph.textContent = f.video ? '▶ この動画の絵は出せません' : 'この写真は表示できません'
+        this.box.prepend(ph)
+      }
+    }
+    img.src = viewUrl(f, max, 'p')
+  }
+
+  /** Bigger box after resizing: fetch a sharper picture if needed. */
+  resized() {
+    if (this.f && this.shownMax && neededPx(this.box.clientWidth, this.box.clientHeight, 2048) > this.shownMax) {
+      this.cancel()
+      this.timer = window.setTimeout(() => this.load(), 150)
+    }
+  }
+
+  refreshMeta() {
+    const f = this.f
+    this.nameEl.textContent = f ? f.name : ''
+    this.nameEl.title = f ? f.path : ''
+    if (!f) {
+      this.dateEl.textContent = ''
+      return
+    }
+    const d = dateText(f)
+    const dur = f.video && f.dur !== null ? `  ·  ▶ ${formatDuration(f.dur)}` : ''
+    this.dateEl.textContent = d.text + dur
+    this.dateEl.title = d.text
+    this.dateEl.classList.toggle('file-date', d.file)
+  }
+})()
+
+// Preview height: drag the line above it. Remembered; the tree keeps a minimum
+// (CSS), and the preview gives way first when the window is small.
+{
+  const pv = $<HTMLDivElement>('preview')
+  const handle = $<HTMLDivElement>('pv-handle')
+  const side = $<HTMLElement>('side')
+  const clampH = (h: number) => Math.round(Math.max(90, Math.min(h, side.clientHeight - 220)))
+  const setH = (h: number) => pv.style.setProperty('--pvh', `${h}px`)
+  setH(Number(localStorage.getItem('previewH')) || 260)
+  let startY = 0
+  let startH = 0
+  handle.addEventListener('pointerdown', (e) => {
+    startY = e.clientY
+    startH = pv.getBoundingClientRect().height
+    handle.setPointerCapture(e.pointerId)
+    handle.classList.add('drag')
+  })
+  handle.addEventListener('pointermove', (e) => {
+    if (!handle.hasPointerCapture(e.pointerId)) return
+    setH(clampH(startH + (startY - e.clientY)))
+  })
+  const end = (e: PointerEvent) => {
+    if (!handle.hasPointerCapture(e.pointerId)) return
+    handle.releasePointerCapture(e.pointerId)
+    handle.classList.remove('drag')
+    save('previewH', String(Math.round(pv.getBoundingClientRect().height)))
+    preview.resized()
+  }
+  handle.addEventListener('pointerup', end)
+  handle.addEventListener('pointercancel', end)
+}
+$('preview').addEventListener('dblclick', () => {
+  const f = preview.f
+  if (f) openItem(f)
+})
+$('preview').addEventListener('contextmenu', (e) => {
+  e.preventDefault()
+  if (preview.f) showMenu(e.clientX, e.clientY, preview.f)
+})
+
+// ------------------------------------------------------------------ large view
+
+const viewer = new (class {
+  el = $<HTMLDivElement>('viewer')
+  stage = $<HTMLDivElement>('vw-stage')
+  msg = $<HTMLDivElement>('vw-msg')
+  path: string | null = null
+  token = 0
+  loading: HTMLImageElement | null = null
+  /** ms from asking to showing the last picture (self test) */
+  loadMs = 0
+
+  isOpen() {
+    return !this.el.hidden
+  }
+
+  /** Photos in folder order (videos open in the OS app, so they are skipped). */
+  photos() {
+    return files.filter((f) => !f.video)
+  }
+
+  open(path: string) {
+    hideMenu()
+    this.el.hidden = false
+    this.go(path)
+  }
+
+  go(path: string) {
+    const i = index.get(path)
+    if (i === undefined) return
+    const f = files[i]
+    this.path = path
+    this.cancel()
+    const t = this.token
+    // Only the picture on screen is kept: big ones are tens of MB decoded.
+    this.stage.querySelectorAll('img').forEach((e) => e.remove())
+    this.msg.textContent = ''
+    const list = this.photos()
+    const k = list.findIndex((p) => p.path === path)
+    $('vw-count').textContent = `${k + 1} / ${list.length}`
+    $<HTMLButtonElement>('vw-prev').disabled = k <= 0
+    $<HTMLButtonElement>('vw-next').disabled = k < 0 || k >= list.length - 1
+    $('vw-name').textContent = f.name
+    $('vw-name').title = f.path
+    const d = dateText(f)
+    $('vw-date').textContent = d.text
+    $('vw-date').classList.toggle('file-date', d.file)
+    // The thumbnail, enlarged, until the real picture is ready.
+    if (f.state === 1) {
+      const th = new Image()
+      th.draggable = false
+      th.className = 'vw-thumb'
+      th.src = thumbUrl(f)
+      this.stage.prepend(th)
+    }
+    if (f.size === null) {
+      this.msg.textContent = '読み込み待ち…'
+      return
+    }
+    const max = neededPx(this.stage.clientWidth, this.stage.clientHeight, 4096)
+    const img = new Image()
+    img.draggable = false
+    img.decoding = 'async'
+    this.loading = img
+    const slow = window.setTimeout(() => t === this.token && (this.msg.textContent = '読み込み中…'), 400)
+    const t0 = performance.now()
+    img.onload = () => {
+      clearTimeout(slow)
+      if (t !== this.token) return
+      this.loadMs = Math.round(performance.now() - t0)
+      this.loading = null
+      this.msg.textContent = ''
+      this.stage.querySelectorAll('img').forEach((e) => e.remove())
+      this.stage.prepend(img)
+    }
+    img.onerror = () => {
+      clearTimeout(slow)
+      if (t !== this.token) return
+      this.loading = null
+      this.msg.textContent = 'この写真は表示できません（「OSのアプリで開く」で開けることがあります）'
+    }
+    img.src = viewUrl(f, max, 'v')
+  }
+
+  cancel() {
+    this.token++
+    if (this.loading) {
+      this.loading.onload = this.loading.onerror = null
+      this.loading.src = ''
+      this.loading = null
+    }
+  }
+
+  step(d: number) {
+    const list = this.photos()
+    const k = list.findIndex((p) => p.path === this.path)
+    const next = list[k + d]
+    if (k >= 0 && next) this.go(next.path)
+  }
+
+  /** reselect: the last photo seen becomes the selection (and is scrolled to). */
+  close(reselect = true) {
+    if (!this.isOpen()) return
+    this.cancel()
+    this.el.hidden = true
+    this.stage.querySelectorAll('img').forEach((e) => e.remove())
+    if (reselect && this.path) select(this.path, true)
+    scroller.focus({ preventScroll: true })
+  }
+
+  key(e: KeyboardEvent) {
+    if (e.key === 'Escape') this.close()
+    else if (e.key === 'ArrowLeft') this.step(-1)
+    else if (e.key === 'ArrowRight') this.step(1)
+    else return
+    e.preventDefault()
+  }
+})()
+
+$('vw-close').addEventListener('click', () => viewer.close())
+$('vw-prev').addEventListener('click', () => viewer.step(-1))
+$('vw-next').addEventListener('click', () => viewer.step(1))
+$('vw-os').addEventListener('click', () => {
+  const i = viewer.path === null ? undefined : index.get(viewer.path)
+  if (i !== undefined) openInOs(files[i])
+})
+$('vw-stage').addEventListener('contextmenu', (e) => {
+  e.preventDefault()
+  const i = viewer.path === null ? undefined : index.get(viewer.path)
+  if (i !== undefined) showMenu(e.clientX, e.clientY, files[i], true)
+})
+// Resized window: a sharper picture if the stage grew past it.
+let resizeViewTimer = 0
+window.addEventListener('resize', () => {
+  if (viewer.isOpen() && viewer.path) {
+    clearTimeout(resizeViewTimer)
+    resizeViewTimer = window.setTimeout(() => viewer.isOpen() && viewer.path && viewer.go(viewer.path), 300)
+  }
+})
+
+// ------------------------------------------------------------------ right-click menu
+
+function showMenu(x: number, y: number, f: FileInfo, inViewer = false) {
+  const m = $<HTMLDivElement>('menu')
+  m.replaceChildren()
+  const item = (text: string, run: () => void) => {
+    const b = document.createElement('button')
+    b.textContent = text
+    b.addEventListener('click', () => {
+      hideMenu()
+      run()
+    })
+    m.append(b)
+  }
+  if (!f.video && !inViewer) item('大きく表示', () => viewer.open(f.path))
+  item(f.video ? 'OSのアプリで再生' : 'OSのアプリで開く', () => openInOs(f))
+  m.hidden = false
+  const r = m.getBoundingClientRect()
+  m.style.left = `${Math.min(x, window.innerWidth - r.width - 4)}px`
+  m.style.top = `${Math.min(y, window.innerHeight - r.height - 4)}px`
+}
+function hideMenu() {
+  $('menu').hidden = true
+}
+document.addEventListener('pointerdown', (e) => {
+  if (!$('menu').contains(e.target as Node)) hideMenu()
+})
+window.addEventListener('blur', hideMenu)
+scroller.addEventListener('scroll', hideMenu)
 
 // ------------------------------------------------------------------ start
 
@@ -704,8 +1272,87 @@ async function selftest() {
     await wait(500)
     report(`after up: ${cur}`)
   }
+  await selectionTest(log, wait)
   function bad() {
     return [...scroller.querySelectorAll('img')].some((i) => (i as HTMLImageElement).complete && (i as HTMLImageElement).naturalWidth === 0)
   }
 }
 selftest()
+
+/** Selection, preview, large view and labels, driven like a user would (never
+ * opens anything in another app). Logged as "[ui] ..." lines. */
+async function selectionTest(log: (m: string) => Promise<unknown>, wait: (ms: number) => Promise<unknown>) {
+  if (!files.length) return
+  scroller.scrollTop = 0
+  await wait(300)
+  const until = async (ok: () => boolean, ms: number) => {
+    const t = performance.now()
+    while (!ok() && performance.now() - t < ms) await wait(20)
+    return Math.round(performance.now() - t)
+  }
+  const pvImg = () => preview.box.querySelector('img') as HTMLImageElement | null
+  const sharp = () => {
+    const i = pvImg()
+    return !!i && i.src.startsWith(convertFileSrc('', 'view').replace(/\/$/, '')) && i.complete && i.naturalWidth > 0
+  }
+  const tile = (k: number) => scroller.querySelector(`.tile[data-i="${k + dirs.length}"]`) as HTMLElement | null
+  // 1. One click: selected, preview shows it, nothing opens. (A failed file shows a
+  //    message instead; checked once, then a photo.)
+  const failed = files.findIndex((f) => f.state === 2 && !f.video)
+  if (failed >= 0) {
+    tile(failed)?.click()
+    await wait(1500)
+    log(`select failed file: sel=${sel === files[failed].path} text="${preview.box.textContent}" name="${preview.nameEl.textContent}"`)
+  }
+  const first = Math.max(0, files.findIndex((f) => f.state === 1 && !f.video))
+  tile(first)?.click()
+  const tSharp = await until(sharp, 10000)
+  const img = pvImg()
+  log(
+    `select: sel=${sel === files[first].path} tileSel=${!!tile(first)?.classList.contains('sel')} viewer=${viewer.isOpen()} ` +
+      `preview=${img ? img.naturalWidth + 'x' + img.naturalHeight : '-'} sharp=${sharp()} in ${tSharp} ms ` +
+      `box=${preview.box.clientWidth}x${preview.box.clientHeight} date="${preview.dateEl.textContent}" fileDate=${preview.dateEl.classList.contains('file-date')}`,
+  )
+  // 2. Arrow keys, fast: only the last one is loaded, no stale picture afterwards.
+  const key = (k: string) => document.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true }))
+  for (let k = 0; k < 4; k++) key('ArrowRight')
+  key('ArrowDown')
+  await wait(30)
+  const target = sel
+  await until(sharp, 10000)
+  await wait(500) // anything stale would have arrived by now
+  const shown = pvImg()?.src ?? ''
+  const want = convertFileSrc(target ?? '', 'view')
+  log(`arrows: sel=${target ? baseName(target) : '-'} (index ${target ? index.get(target) : '-'}, cols ${cols}) previewMatches=${shown.startsWith(want)} name="${preview.nameEl.textContent}"`)
+  // 3. Double click: the large view, upright and sharp; ← → move; Esc returns.
+  const k0 = target ? index.get(target)! : 0
+  tile(k0)?.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
+  const vImg = () => viewer.stage.querySelector('img:not(.vw-thumb)') as HTMLImageElement | null
+  const tView = await until(() => !!vImg()?.complete && (vImg()?.naturalWidth ?? 0) > 0 && vImg()!.src.includes('ch=v'), 15000)
+  log(`viewer: open=${viewer.isOpen()} img=${vImg() ? vImg()!.naturalWidth + 'x' + vImg()!.naturalHeight : '-'} in ${tView} ms (load ${viewer.loadMs} ms) count="${$('vw-count').textContent}" date="${$('vw-date').textContent}" msg="${viewer.msg.textContent}"`)
+  key('ArrowRight')
+  key('ArrowRight')
+  await until(() => !!vImg()?.complete && (vImg()?.naturalWidth ?? 0) > 0, 15000)
+  const last = viewer.path
+  log(`viewer next: load ${viewer.loadMs} ms count="${$('vw-count').textContent}" name="${$('vw-name').textContent}" img=${vImg() ? vImg()!.naturalWidth + 'x' + vImg()!.naturalHeight : '-'}`)
+  key('Escape')
+  await wait(100)
+  log(`viewer closed: open=${viewer.isOpen()} selIsLastSeen=${sel === last} tileSel=${!!(sel && rendered.get(index.get(sel)! + dirs.length)?.classList.contains('sel'))}`)
+  // 4. Labels: capture time / file name.
+  const labels = () =>
+    [...scroller.querySelectorAll('.tile:not(.dir) .lbl')]
+      .slice(0, 8)
+      .map((e) => e.textContent + (e.classList.contains('file-date') ? '[file]' : e.classList.contains('wait') ? '[wait]' : ''))
+      .join(' | ')
+  const before = labelMode
+  if (labelMode === 'name') labelBtn.click()
+  await until(() => !datesPending, 20000)
+  await wait(200)
+  log(`labels date: button="${labelBtn.textContent}" ${labels()}`)
+  labelBtn.click()
+  await wait(100)
+  log(`labels name: button="${labelBtn.textContent}" ${labels()}`)
+  if (before !== labelMode) labelBtn.click()
+  // 5. Side panel: the tree keeps room.
+  log(`side: tree=${$('tree').clientHeight}px preview=${$('preview').clientHeight}px window=${window.innerHeight}px`)
+}

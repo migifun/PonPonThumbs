@@ -25,6 +25,9 @@ pub struct Thumb {
     pub w: u32,
     pub h: u32,
     pub method: &'static str,
+    /// When the photo was taken, from the file's own record (see `crate::taken`):
+    /// `None` = not looked for, `Some("")` = looked, none recorded.
+    pub taken: Option<String>,
 }
 
 #[derive(Debug)]
@@ -103,7 +106,9 @@ pub fn fast(src: &mut Source, kind: Kind) -> Result<Option<Thumb>, Error> {
         Kind::Heic => {
             let Some(small) = crate::heif::extract_thumbnail_heic(src)? else { return Ok(None) };
             match crate::imageio::decode_thumbnail(&small, MAX_SIZE) {
-                Ok(img) if img.width().max(img.height()) >= MIN_EMBEDDED => Ok(Some(finish(img, "heic-thumb"))),
+                Ok(img) if img.width().max(img.height()) >= MIN_EMBEDDED => {
+                    Ok(Some(Thumb { taken: heic_taken(src), ..finish(img, "heic-thumb") }))
+                }
                 Ok(_) => Ok(None),
                 Err(e) => {
                     log::debug!("HEIC thumbnail item not decodable: {e}");
@@ -119,7 +124,7 @@ pub fn fast(src: &mut Source, kind: Kind) -> Result<Option<Thumb>, Error> {
             let Some((small, transforms)) = crate::heif::extract_thumbnail_plain(src)? else { return Ok(None) };
             match crate::wic::decode(&small, MAX_SIZE, MAX_HEIC_PIXELS) {
                 Ok(img) if img.width().max(img.height()) >= MIN_EMBEDDED => {
-                    Ok(Some(finish(apply_transforms(img, &transforms), "heic-thumb-wic")))
+                    Ok(Some(Thumb { taken: heic_taken(src), ..finish(apply_transforms(img, &transforms), "heic-thumb-wic") }))
                 }
                 Ok(_) => Ok(None),
                 // A broken thumbnail item: try the whole picture.
@@ -133,6 +138,12 @@ pub fn fast(src: &mut Source, kind: Kind) -> Result<Option<Thumb>, Error> {
         }
         _ => Ok(None),
     }
+}
+
+/// Capture time of a HEIC file whose thumbnail was just read (meta is in the block cache).
+#[cfg(any(target_os = "macos", windows))]
+fn heic_taken(src: &mut Source) -> Option<String> {
+    Some(crate::heif::exif_taken(&mut |o, l| src.read_range(o, l)).ok().flatten().unwrap_or_default())
 }
 
 /// Windows: HEIC thumbnails need the check (`wic::wait`) to have found a working
@@ -210,12 +221,14 @@ pub fn apply_transforms(mut img: RgbImage, transforms: &[crate::heif::Transform]
 pub const VIDEO_FRAME_VERSION: i64 = if cfg!(any(target_os = "macos", windows)) { 1 } else { 0 };
 
 /// What is stored with a video besides its frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VideoMeta {
     /// Duration in ms; `None` when the index doesn't say (e.g. fragmented MP4).
     pub dur: Option<u64>,
     /// `VIDEO_FRAME_VERSION`, or the code of the codec whose decoder was missing.
     pub fver: i64,
+    /// When it was recorded (see `crate::taken`): "" = not recorded.
+    pub taken: Option<String>,
 }
 
 /// Negative frame-version codes (see `Codec::missing_code`) whose decoder is
@@ -236,7 +249,11 @@ pub fn installed_codec_codes() -> Vec<i64> {
 pub fn video(src: &mut Source) -> Result<(Option<Thumb>, VideoMeta), Error> {
     let info = crate::video::probe(src)?.ok_or_else(|| Error::Decode("no video index".into()))?;
     #[cfg_attr(not(windows), allow(unused_mut))]
-    let mut meta = VideoMeta { dur: (info.duration_ms > 0).then_some(info.duration_ms), fver: VIDEO_FRAME_VERSION };
+    let mut meta = VideoMeta {
+        dur: (info.duration_ms > 0).then_some(info.duration_ms),
+        fver: VIDEO_FRAME_VERSION,
+        taken: Some(info.taken.clone().unwrap_or_default()),
+    };
     #[cfg(target_os = "macos")]
     {
         let Some(frame) = crate::video::read_keyframe(src, &info)? else { return Ok((None, meta)) };
@@ -294,34 +311,166 @@ pub fn full(src: &mut Source, kind: Kind) -> Result<Thumb, Error> {
         Err(e) if e.kind() == io::ErrorKind::FileTooLarge => return Err(Error::Decode(e.to_string())),
         Err(e) => return Err(e.into()),
     };
+    #[cfg(windows)]
+    let t = full_decode(&data, kind, heic);
+    #[cfg(not(windows))]
+    let t = full_decode(&data, kind);
+    // The whole file is in memory: its capture time costs nothing more.
+    t.map(|t| Thumb { taken: Some(taken_in_memory(&data, kind).unwrap_or_default()), ..t })
+}
+
+/// Longest side of a picture for viewing. Bigger requests are cut to this: a 4K
+/// screen at most, and ≈50 MB of pixels while it is made.
+pub const VIEW_MAX: u32 = 4096;
+
+/// A picture for viewing (preview / large view): the whole file decoded, upright,
+/// with its longest side at most `max` (never enlarged). Reads the file once; a
+/// cancelled `src` stops the read. Videos: their first frame, like the thumbnail.
+pub fn view(src: &mut Source, kind: Kind, max: u32) -> Result<RgbImage, Error> {
+    let max = max.clamp(64, VIEW_MAX);
+    if let Some(why) = skip_reason(kind, Some(src.size)) {
+        return Err(if supported(kind) { Error::Decode(why.into()) } else { Error::Unavailable(why.into()) });
+    }
+    if kind == Kind::Video {
+        return view_video(src, max);
+    }
+    #[cfg(windows)]
+    let heic = if kind == Kind::Heic { Some(heic_decoder()?) } else { None };
+    let data = match src.read_all() {
+        Ok(d) => d,
+        Err(e) if e.kind() == io::ErrorKind::FileTooLarge => return Err(Error::Decode(e.to_string())),
+        Err(e) => return Err(e.into()),
+    };
+    #[cfg(windows)]
+    let r = decode_scaled(&data, kind, max, true, heic);
+    #[cfg(not(windows))]
+    let r = decode_scaled(&data, kind, max, true);
+    r.map(|(img, _)| img)
+}
+
+/// First key frame of a video at up to `max` pixels (only the index and that frame are read).
+fn view_video(src: &mut Source, max: u32) -> Result<RgbImage, Error> {
+    let info = crate::video::probe(src)?.ok_or_else(|| Error::Decode("no video index".into()))?;
+    let frame = crate::video::read_keyframe(src, &info)?.ok_or_else(|| Error::Decode("no key frame".into()))?;
+    #[cfg(target_os = "macos")]
+    {
+        let still = crate::video::frame_as_heic(&info, &frame).ok_or_else(|| Error::Decode("frame".into()))?;
+        crate::imageio::decode_image(&still, max, true).map_err(Error::Decode)
+    }
+    #[cfg(windows)]
+    {
+        let (codec, stream) = crate::video::annexb(&info, &frame).ok_or_else(|| Error::Decode("frame".into()))?;
+        let img = crate::mf::decode_frame(&info, codec, &stream).map_err(|e| Error::Unavailable(e.to_string()))?;
+        Ok(fit(apply_transforms(img, &crate::video::frame_transforms(&info)), max))
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (frame, max);
+        Err(Error::Unavailable("no video decoder here".into()))
+    }
+}
+
+/// JPEG for a viewed picture.
+pub fn encode_view(img: &RgbImage) -> Vec<u8> {
+    let mut jpeg = Vec::with_capacity(img.width() as usize * img.height() as usize / 4);
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90);
+    enc.encode_image(img).expect("encoding to memory cannot fail");
+    jpeg
+}
+
+/// Capture time only, for files whose thumbnail was made before dates were kept.
+/// Reads just the bytes that hold it (EXIF block, HEIF `meta` + `Exif` item, video
+/// index): usually one or two 16 KB blocks. "" = the file records none.
+pub fn taken_only(src: &mut Source, kind: Kind) -> io::Result<String> {
+    let mut read = |o: u64, l: usize| src.read_range(o, l);
+    Ok(match kind {
+        Kind::Jpeg => read_exif(&mut read)?.and_then(|i| i.taken),
+        Kind::Heic => crate::heif::exif_taken(&mut read)?,
+        Kind::Video => return Ok(crate::video::probe(src)?.and_then(|i| i.taken).unwrap_or_default()),
+        Kind::Other => {
+            let h = read(0, 4)?;
+            if h.starts_with(b"II*\0") || h.starts_with(b"MM\0*") {
+                parse_tiff(&mut read, 0, u32::MAX as u64)?.and_then(|i| i.taken)
+            } else {
+                None
+            }
+        }
+    }
+    .unwrap_or_default())
+}
+
+/// Capture time recorded in a whole file held in memory (JPEG / TIFF EXIF, HEIC `Exif` item).
+pub fn taken_in_memory(data: &[u8], kind: Kind) -> Option<String> {
+    let read = |off: u64, len: usize| -> io::Result<Vec<u8>> {
+        let s = (off as usize).min(data.len());
+        Ok(data[s..s.saturating_add(len).min(data.len())].to_vec())
+    };
+    match kind {
+        Kind::Jpeg => read_exif(read).ok().flatten()?.taken,
+        Kind::Heic => crate::heif::exif_taken(&mut { read }).ok().flatten(),
+        // TIFF carries EXIF itself.
+        Kind::Other if data.starts_with(b"II*\0") || data.starts_with(b"MM\0*") => tiff_taken(data, 0),
+        _ => None,
+    }
+}
+
+/// Capture time of a TIFF/EXIF block starting at `start` in `data`.
+pub(crate) fn tiff_taken(data: &[u8], start: usize) -> Option<String> {
+    let mut read = |off: u64, len: usize| -> io::Result<Vec<u8>> {
+        let s = (off as usize).min(data.len());
+        Ok(data[s..s.saturating_add(len).min(data.len())].to_vec())
+    };
+    let len = data.len().checked_sub(start)? as u64;
+    parse_tiff(&mut read, start as u64, len).ok().flatten()?.taken
+}
+
+fn full_decode(data: &[u8], kind: Kind, #[cfg(windows)] heic: Option<&'static crate::wic::Probe>) -> Result<Thumb, Error> {
+    #[cfg(windows)]
+    let r = decode_scaled(data, kind, MAX_SIZE, false, heic);
+    #[cfg(not(windows))]
+    let r = decode_scaled(data, kind, MAX_SIZE, false);
+    r.map(|(img, method)| finish(img, method))
+}
+
+/// Decodes a whole file held in memory into an upright picture whose longest side
+/// is at most `max` (decoders shrink while decoding where they can). `large`: the
+/// picture is for viewing, so an embedded small preview must not be used instead.
+pub fn decode_scaled(
+    data: &[u8],
+    kind: Kind,
+    max: u32,
+    large: bool,
+    #[cfg(windows)] heic: Option<&'static crate::wic::Probe>,
+) -> Result<(RgbImage, &'static str), Error> {
+    let _ = large;
     // PNG/TIFF/… are decoded at full resolution (up to DECODE_LIMIT each); cap how many
     // run at once so the total stays bounded too.
     let _permit = (kind == Kind::Other || (cfg!(windows) && kind == Kind::Heic)).then(DecodePermit::acquire);
     #[cfg(target_os = "macos")]
     {
-        match crate::imageio::decode_thumbnail(&data, MAX_SIZE) {
-            Ok(img) => return Ok(finish(img, "imageio")),
+        match crate::imageio::decode_image(data, max, large) {
+            Ok(img) => return Ok((img, "imageio")),
             Err(e) if kind == Kind::Heic => return Err(Error::Decode(e)),
             Err(e) => log::debug!("ImageIO failed ({e}); trying Rust decoders"),
         }
     }
     #[cfg(windows)]
     if let Some(p) = heic {
-        let img = crate::wic::decode(&data, MAX_SIZE, MAX_HEIC_PIXELS).map_err(|e| {
+        let img = crate::wic::decode(data, max, MAX_HEIC_PIXELS).map_err(|e| {
             if e.is_bad_data() {
                 Error::Decode(e.to_string())
             } else {
                 Error::Unavailable(e.to_string())
             }
         })?;
-        let steps = remaining_steps(&crate::heif::primary_transforms(&data), p.applies_rotation, p.applies_mirror);
-        return Ok(finish(apply_transforms(img, &steps), "wic"));
+        let steps = remaining_steps(&crate::heif::primary_transforms(data), p.applies_rotation, p.applies_mirror);
+        return Ok((apply_transforms(img, &steps), "wic"));
     }
     match kind {
-        Kind::Jpeg => jpeg_scaled(&data).map(|i| finish(i, "jpeg-scaled")),
+        Kind::Jpeg => jpeg_scaled(data, max).map(|i| (i, "jpeg-scaled")),
         Kind::Heic => Err(Error::Decode("HEIC is not supported on this platform yet".into())),
-        Kind::Other => generic(&data).map(|i| finish(i, "generic")),
-        Kind::Video => unreachable!("checked above"),
+        Kind::Other => generic(data, max).map(|i| (i, "generic")),
+        Kind::Video => Err(Error::Decode("videos are never read whole".into())),
     }
 }
 
@@ -331,7 +480,7 @@ fn finish(img: RgbImage, method: &'static str) -> Thumb {
     let mut jpeg = Vec::with_capacity(16 * 1024);
     let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 82);
     enc.encode_image(&img).expect("encoding to memory cannot fail");
-    Thumb { jpeg, w, h, method }
+    Thumb { jpeg, w, h, method, taken: None }
 }
 
 fn fit(img: RgbImage, max: u32) -> RgbImage {
@@ -352,6 +501,8 @@ fn fit(img: RgbImage, max: u32) -> RgbImage {
 
 struct ExifInfo {
     orientation: u32,
+    /// Capture time as recorded (camera's local time), normalised by `taken::exif`.
+    taken: Option<String>,
     /// Main image size according to EXIF (before rotation), if recorded.
     main_dims: Option<(u32, u32)>,
     /// (offset, length) of the embedded thumbnail, relative to file start.
@@ -423,8 +574,10 @@ where
         let x = [b[o], b[o + 1], b[o + 2], b[o + 3]];
         if le { u32::from_le_bytes(x) } else { u32::from_be_bytes(x) }
     };
-    // Returns (tag -> value) for SHORT/LONG entries, and the next-IFD offset.
-    let mut read_ifd = |off: u32| -> io::Result<Option<(Vec<(u32, u32)>, u32)>> {
+    // Returns (tag -> value) for SHORT/LONG entries, and the next-IFD offset. ASCII
+    // entries are returned as (tag, offset or inline bytes, count) in `ascii`.
+    let mut ascii: Vec<(u32, u32, u32)> = Vec::new();
+    let mut read_ifd = |off: u32, ascii: &mut Vec<(u32, u32, u32)>| -> io::Result<Option<(Vec<(u32, u32)>, u32)>> {
         if off < 8 || off as u64 + 2 > len {
             return Ok(None);
         }
@@ -444,6 +597,11 @@ where
         for k in 0..n {
             let e = &body[k * 12..k * 12 + 12];
             let (tag, typ, count) = (u16_(e, 0), u16_(e, 2), u32_(e, 4));
+            // Dates: ASCII "YYYY:MM:DD HH:MM:SS\0" (20 bytes, stored elsewhere).
+            if typ == 2 && matches!(tag, 0x9003 | 0x9004 | 0x0132) && (20..=64).contains(&count) {
+                ascii.push((tag, u32_(e, 8), count));
+                continue;
+            }
             if count != 1 {
                 continue;
             }
@@ -458,11 +616,11 @@ where
     };
     let get = |t: &Vec<(u32, u32)>, tag: u32| t.iter().find(|x| x.0 == tag).map(|x| x.1);
 
-    let Some((ifd0, next)) = read_ifd(u32_(&h, 4))? else { return Ok(None) };
+    let Some((ifd0, next)) = read_ifd(u32_(&h, 4), &mut ascii)? else { return Ok(None) };
     let orientation = get(&ifd0, 0x0112).unwrap_or(1);
     let mut main_dims = None;
     if let Some(exif_off) = get(&ifd0, 0x8769) {
-        if let Some((exif, _)) = read_ifd(exif_off)? {
+        if let Some((exif, _)) = read_ifd(exif_off, &mut ascii)? {
             if let (Some(w), Some(h)) = (get(&exif, 0xA002), get(&exif, 0xA003)) {
                 if w > 0 && h > 0 {
                     main_dims = Some((w, h));
@@ -472,7 +630,7 @@ where
     }
     let mut thumb = None;
     if next != 0 {
-        if let Some((ifd1, _)) = read_ifd(next)? {
+        if let Some((ifd1, _)) = read_ifd(next, &mut Vec::new())? {
             if let (Some(o), Some(l)) = (get(&ifd1, 0x0201), get(&ifd1, 0x0202)) {
                 if l > 0 && o as u64 + l as u64 <= len {
                     thumb = Some((base + o as u64, l as usize));
@@ -480,7 +638,20 @@ where
             }
         }
     }
-    Ok(Some(ExifInfo { orientation, main_dims, thumb }))
+    // Taken: DateTimeOriginal, else DateTimeDigitized, else the IFD0 DateTime. The
+    // strings sit next to the IFDs, in bytes the block cache usually holds already.
+    let mut taken = None;
+    for tag in [0x9003, 0x9004, 0x0132] {
+        let Some(&(_, off, count)) = ascii.iter().find(|a| a.0 == tag) else { continue };
+        if off as u64 + count as u64 > len {
+            continue;
+        }
+        if let Some(t) = crate::taken::exif(&read(base + off as u64, count as usize)?) {
+            taken = Some(t);
+            break;
+        }
+    }
+    Ok(Some(ExifInfo { orientation, taken, main_dims, thumb }))
 }
 
 fn jpeg_exif_thumb(src: &mut Source) -> Result<Option<Thumb>, Error> {
@@ -497,7 +668,7 @@ fn jpeg_exif_thumb(src: &mut Source) -> Result<Option<Thumb>, Error> {
     }
     let img = crop_letterbox(img, info.main_dims);
     let img = orient(img, info.orientation);
-    Ok(Some(finish(img, "exif")))
+    Ok(Some(Thumb { taken: Some(info.taken.unwrap_or_default()), ..finish(img, "exif") }))
 }
 
 /// Many cameras store a 4:3 (160x120) preview even for 3:2 or 16:9 photos, padded
@@ -558,7 +729,7 @@ fn decode_jpeg(data: &[u8], scale_to: Option<u16>) -> Result<RgbImage, Error> {
     RgbImage::from_raw(w, h, rgb).ok_or_else(|| Error::Decode("bad buffer".into()))
 }
 
-fn jpeg_scaled(data: &[u8]) -> Result<RgbImage, Error> {
+fn jpeg_scaled(data: &[u8], max: u32) -> Result<RgbImage, Error> {
     let orientation = read_exif(|off, len| {
         let s = (off as usize).min(data.len());
         let e = (s + len).min(data.len());
@@ -568,8 +739,8 @@ fn jpeg_scaled(data: &[u8]) -> Result<RgbImage, Error> {
     .flatten()
     .map(|i| i.orientation)
     .unwrap_or(1);
-    let img = decode_jpeg(data, Some(MAX_SIZE as u16))?;
-    Ok(orient(fit(img, MAX_SIZE), orientation))
+    let img = decode_jpeg(data, Some(max.min(u16::MAX as u32) as u16))?;
+    Ok(orient(fit(img, max), orientation))
 }
 
 /// Per-image allocation cap for full-resolution decodes.
@@ -599,7 +770,7 @@ impl Drop for DecodePermit {
     }
 }
 
-fn generic(data: &[u8]) -> Result<RgbImage, Error> {
+fn generic(data: &[u8], max: u32) -> Result<RgbImage, Error> {
     // Cap the decoded size: a 30000x30000 PNG would otherwise need gigabytes.
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(DECODE_LIMIT);
@@ -610,7 +781,7 @@ fn generic(data: &[u8]) -> Result<RgbImage, Error> {
         .map_err(|e| Error::Decode(e.to_string()))?;
     reader.limits(limits);
     let img = reader.decode().map_err(|e| Error::Decode(e.to_string()))?;
-    let img = img.thumbnail(MAX_SIZE, MAX_SIZE);
+    let img = img.thumbnail(max, max);
     // Put transparent images on white.
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
@@ -625,7 +796,7 @@ fn generic(data: &[u8]) -> Result<RgbImage, Error> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -822,6 +993,138 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// A JPEG of `img` with an EXIF block: orientation, an optional capture time
+    /// (DateTimeOriginal) and an optional embedded thumbnail.
+    pub(crate) fn exif_jpeg(img: &RgbImage, orientation: u16, date: Option<&str>, thumb: Option<&[u8]>) -> Vec<u8> {
+        let mut main = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut main, 95).encode_image(img).unwrap();
+        // Big-endian TIFF: IFD0 (orientation, EXIF pointer) at 8, EXIF IFD, IFD1, then data.
+        let ifd = |entries: &[(u16, u16, u32, u32)], next: u32| {
+            let mut b = (entries.len() as u16).to_be_bytes().to_vec();
+            for &(tag, typ, count, val) in entries {
+                b.extend_from_slice(&tag.to_be_bytes());
+                b.extend_from_slice(&typ.to_be_bytes());
+                b.extend_from_slice(&count.to_be_bytes());
+                // A SHORT value sits in the first two bytes of the field.
+                if typ == 3 && count == 1 {
+                    b.extend_from_slice(&(val as u16).to_be_bytes());
+                    b.extend_from_slice(&[0, 0]);
+                } else {
+                    b.extend_from_slice(&val.to_be_bytes());
+                }
+            }
+            b.extend_from_slice(&next.to_be_bytes());
+            b
+        };
+        let ifd0_len = 2 + 12 * 2 + 4;
+        let exif_off = 8 + ifd0_len as u32;
+        let exif_len = 2 + 12 + 4;
+        let ifd1_off = exif_off + exif_len;
+        let ifd1_len = 2 + 12 * 2 + 4;
+        let date_off = ifd1_off + ifd1_len;
+        let date_bytes: Vec<u8> = date.map(|d| [d.as_bytes(), b"\0"].concat()).unwrap_or_default();
+        let thumb_off = date_off + date_bytes.len() as u32;
+        let mut tiff = b"MM\0\x2A\0\0\0\x08".to_vec();
+        tiff.extend(ifd(&[(0x0112, 3, 1, orientation as u32), (0x8769, 4, 1, exif_off)], if thumb.is_some() { ifd1_off } else { 0 }));
+        // Without a date the EXIF IFD holds something else.
+        let dt = if date.is_some() { (0x9003, 2, date_bytes.len() as u32, date_off) } else { (0xA002, 4, 1, img.width()) };
+        tiff.extend(ifd(&[dt], 0));
+        tiff.extend(ifd(&[(0x0201, 4, 1, thumb_off), (0x0202, 4, 1, thumb.map_or(0, |t| t.len() as u32))], 0));
+        tiff.extend_from_slice(&date_bytes);
+        tiff.extend_from_slice(thumb.unwrap_or_default());
+        let mut out = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        out.extend_from_slice(&((tiff.len() + 8) as u16).to_be_bytes());
+        out.extend_from_slice(b"Exif\0\0");
+        out.extend_from_slice(&tiff);
+        out.extend_from_slice(&main[2..]);
+        out
+    }
+
+    fn source_of(bytes: &[u8], name: &str) -> (Source, std::path::PathBuf) {
+        let p = std::env::temp_dir().join(format!("pv-taken-{}-{name}", std::process::id()));
+        std::fs::write(&p, bytes).unwrap();
+        (Source::open(&p, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))).unwrap(), p)
+    }
+
+    #[test]
+    fn capture_time_comes_with_the_thumbnail() {
+        // Noisy, so the file is bigger than the head read at once.
+        let big = RgbImage::from_fn(640, 480, |x, y| image::Rgb([(x * 7 ^ y * 13) as u8, (x * y) as u8, (x + y) as u8]));
+        let mut small = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut small).encode_image(&RgbImage::from_pixel(160, 120, image::Rgb([1, 2, 3]))).unwrap();
+
+        // Fast path (embedded thumbnail): the time is read from the same EXIF block,
+        // so making the thumbnail reads not one byte more.
+        let with = exif_jpeg(&big, 1, Some("2024:08:01 12:34:56"), Some(&small));
+        let without = exif_jpeg(&big, 1, None, Some(&small));
+        let (mut a, pa) = source_of(&with, "fast-a.jpg");
+        let (mut b, pb) = source_of(&without, "fast-b.jpg");
+        let ta = fast(&mut a, Kind::Jpeg).unwrap().unwrap();
+        let tb = fast(&mut b, Kind::Jpeg).unwrap().unwrap();
+        assert_eq!(ta.taken.as_deref(), Some("2024-08-01 12:34:56"));
+        assert_eq!(tb.taken.as_deref(), Some(""), "looked, none recorded");
+        assert!(with.len() > 64 * 1024);
+        assert_eq!(a.bytes_read, b.bytes_read);
+        assert_eq!(a.bytes_read, HEAD.load(std::sync::atomic::Ordering::Relaxed) as u64);
+
+        // Whole-file path (no embedded thumbnail).
+        let (mut c, pc) = source_of(&exif_jpeg(&big, 1, Some("2023:12:31 23:59:59"), None), "full.jpg");
+        assert!(fast(&mut c, Kind::Jpeg).unwrap().is_none());
+        assert_eq!(full(&mut c, Kind::Jpeg).unwrap().taken.as_deref(), Some("2023-12-31 23:59:59"));
+
+        // Time only (for thumbnails made before times were kept): one block.
+        let (mut d, pd) = source_of(&with, "only.jpg");
+        assert_eq!(taken_only(&mut d, Kind::Jpeg).unwrap(), "2024-08-01 12:34:56");
+        assert!(d.bytes_read <= 16 * 1024, "{}", d.bytes_read);
+        let (mut e, pe) = source_of(b"\x89PNG\r\n\x1a\n not really", "x.png");
+        assert_eq!(taken_only(&mut e, Kind::Other).unwrap(), "");
+        for p in [pa, pb, pc, pd, pe] {
+            std::fs::remove_file(p).ok();
+        }
+    }
+
+    #[test]
+    fn broken_exif_dates_do_not_panic() {
+        let img = RgbImage::from_pixel(64, 48, image::Rgb([9, 9, 9]));
+        let good = exif_jpeg(&img, 1, Some("2024:08:01 12:34:56"), None);
+        for cut in (0..good.len().min(400)).step_by(3) {
+            let _ = taken_in_memory(&good[..cut], Kind::Jpeg);
+            let mut bad = good.clone();
+            bad[cut] ^= 0xFF;
+            let _ = taken_in_memory(&bad, Kind::Jpeg);
+        }
+        assert_eq!(taken_in_memory(&good, Kind::Jpeg).as_deref(), Some("2024-08-01 12:34:56"));
+    }
+
+    #[test]
+    fn views_are_upright_and_bounded() {
+        let img = quad_image();
+        // EXIF orientation 6: shown turned a quarter clockwise.
+        let file = exif_jpeg(&img, 6, None, None);
+        let (mut src, p) = source_of(&file, "view.jpg");
+        let v = view(&mut src, Kind::Jpeg, 2048).unwrap();
+        assert_eq!((v.dimensions(), quadrants(&v).as_str()), ((32, 64), "gryb"));
+        // Our own decoder path (Windows/Linux JPEGs) agrees.
+        let v = jpeg_scaled(&file, 2048).unwrap();
+        assert_eq!((v.dimensions(), quadrants(&v).as_str()), ((32, 64), "gryb"));
+        // Never bigger than asked (but not below 64).
+        let big = RgbImage::from_fn(1200, 800, |x, y| image::Rgb([(x % 256) as u8, (y % 256) as u8, 0]));
+        let (mut s2, p2) = source_of(&exif_jpeg(&big, 1, None, None), "big.jpg");
+        let v = view(&mut s2, Kind::Jpeg, 300).unwrap();
+        assert!(v.width().max(v.height()) <= 300 && v.width().max(v.height()) >= 150, "{:?}", v.dimensions());
+        // A big request is limited too.
+        assert!(VIEW_MAX <= 4096);
+        // Cancelled: the read stops.
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        assert!(Source::open(&p2, cancel).is_err());
+        // Broken files fail cleanly.
+        let (mut s3, p3) = source_of(&file[..file.len() / 3], "cut.jpg");
+        let _ = view(&mut s3, Kind::Jpeg, 512);
+        for f in [p, p2, p3] {
+            std::fs::remove_file(f).ok();
         }
     }
 }

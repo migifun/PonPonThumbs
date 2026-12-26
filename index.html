@@ -18,6 +18,11 @@
           <span><span class="cs cs-partial"></span>一部だけ</span>
           <span><span class="cs cs-none"></span>まだ</span>
         </div>
+        <div id="pv-handle" title="ドラッグでプレビューの高さを変える"></div>
+        <div id="preview">
+          <div id="pv-box"><div id="pv-empty">写真を選ぶとここに表示します</div></div>
+          <div id="pv-meta"><div id="pv-name"></div><div id="pv-date"></div></div>
+        </div>
         <div id="cache"></div>
       </aside>
       <main>
@@ -27,12 +32,25 @@
           <div id="path"></div>
           <div id="status"></div>
           <button id="reload" title="読み直す">↻</button>
+          <button id="label" title="サムネイルの下の文字を切り替える（ファイル名 / 撮影日）"></button>
           <input id="zoom" type="range" min="100" max="280" step="20" title="サムネイルの大きさ" />
         </header>
         <div id="notice" hidden><span id="notice-text"></span><span id="notice-links"></span><button id="notice-close" title="閉じる">閉じる</button></div>
-        <div id="scroller"><div id="spacer"></div><div id="empty"></div></div>
+        <div id="scroller" tabindex="0"><div id="spacer"></div><div id="empty"></div></div>
       </main>
     </div>
+    <div id="viewer" hidden>
+      <div id="vw-stage"><div id="vw-msg"></div></div>
+      <button id="vw-prev" class="vw-nav" title="前の写真（←）">‹</button>
+      <button id="vw-next" class="vw-nav" title="次の写真（→）">›</button>
+      <div id="vw-bar">
+        <div id="vw-info"><span id="vw-name"></span><span id="vw-date"></span></div>
+        <span id="vw-count"></span>
+        <button id="vw-os" title="OSの標準のアプリで開く">OSのアプリで開く</button>
+        <button id="vw-close" title="閉じる（Esc）">×</button>
+      </div>
+    </div>
+    <div id="menu" hidden></div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

@@ -87,6 +87,19 @@ struct State {
     seq: u64,
     cancel: Arc<AtomicBool>,
     started: Instant,
+    /// Pictures the user is waiting for (preview, large view) being read: no new
+    /// thumbnail job starts meanwhile, so they don't share the disk or network.
+    holds: usize,
+}
+
+/// See `Scheduler::hold`.
+pub struct Hold(Arc<Inner>);
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.0.state.lock().unwrap().holds -= 1;
+        self.0.cv.notify_all();
+    }
 }
 
 enum Outcome {
@@ -108,6 +121,8 @@ struct Finished {
     seq: u64,
     /// Videos: duration and frame version.
     video: Option<thumb::VideoMeta>,
+    /// Capture time, if the job looked for it (see `crate::taken`).
+    taken: Option<String>,
 }
 
 /// A finished thumbnail, as sent to the UI.
@@ -119,6 +134,8 @@ pub struct ThumbUpdate {
     pub mtime: Option<i64>,
     /// Videos: duration in ms.
     pub dur: Option<u64>,
+    /// Capture time (see `crate::taken`); None = not looked for.
+    pub taken: Option<String>,
 }
 
 /// Whole-file reads of files whose size we don't know yet are budgeted at the most
@@ -175,6 +192,7 @@ impl Scheduler {
                 seq: 0,
                 cancel: Arc::new(AtomicBool::new(false)),
                 started: Instant::now(),
+                holds: 0,
             }),
             cv: Condvar::new(),
             cache,
@@ -300,6 +318,22 @@ impl Scheduler {
         }
     }
 
+    /// Pauses starting thumbnail jobs while the returned guard lives (running ones
+    /// finish). For a picture the user is looking at right now.
+    pub fn hold(&self) -> Hold {
+        self.inner.state.lock().unwrap().holds += 1;
+        Hold(self.inner.clone())
+    }
+
+    /// Waits while a picture the user is looking at is being read (for background
+    /// work that is not a thumbnail job).
+    pub fn hold_wait(&self) {
+        let mut s = self.inner.state.lock().unwrap();
+        while s.holds > 0 {
+            s = self.inner.cv.wait_timeout(s, Duration::from_millis(200)).unwrap().0;
+        }
+    }
+
     /// Cancellation flag of a session (shared with its file reads), for the folder listing.
     pub fn cancel_flag(&self, gen: u64) -> Option<Arc<AtomicBool>> {
         let s = self.inner.state.lock().unwrap();
@@ -356,7 +390,7 @@ fn priority(i: usize, phase: Phase, kind: Kind, vis: (usize, usize)) -> (u8, usi
 }
 
 fn pick(s: &State) -> Option<usize> {
-    if s.running >= s.limit {
+    if s.running >= s.limit || s.holds > 0 {
         return None;
     }
     let slow_ok = s.running_slow < s.slow_limit;
@@ -428,7 +462,8 @@ fn worker(inner: Arc<Inner>) {
             }
         };
         let video = std::cell::Cell::new(None);
-        let result = guarded(|| run_job(&item, phase, cancel.clone(), &on_open, &video));
+        let taken = std::cell::Cell::new(None);
+        let result = guarded(|| run_job(&item, phase, cancel.clone(), &on_open, &video, &taken));
         // What the open file handle said: the real size/time, stored with the thumbnail.
         let mut item = item;
         let charged = charged.get();
@@ -449,7 +484,7 @@ fn worker(inner: Arc<Inner>) {
         let send = finish_job(&inner, gen, token, &item, charged, phase, result);
         inner.cv.notify_all();
         if let Some((outcome, seq)) = send {
-            let _ = inner.tx.lock().unwrap().send(Finished { gen, dir, item, outcome, seq, video: video.get() });
+            let _ = inner.tx.lock().unwrap().send(Finished { gen, dir, item, outcome, seq, video: video.take(), taken: taken.take() });
         }
     }
 }
@@ -545,13 +580,15 @@ enum JobResult {
 }
 
 /// `on_open` is told the real size and time as soon as the file is open.
-/// Videos report their duration and frame version through `video`.
+/// Videos report their duration and frame version through `video`; the capture
+/// time found on the way goes to `taken`.
 fn run_job(
     item: &Item,
     phase: Phase,
     cancel: Arc<AtomicBool>,
     on_open: &dyn Fn(u64, i64),
     video: &std::cell::Cell<Option<thumb::VideoMeta>>,
+    taken: &std::cell::Cell<Option<String>>,
 ) -> JobResult {
     use std::io::ErrorKind;
     let mut src = match Source::open(Path::new(&item.path), cancel.clone()) {
@@ -578,6 +615,7 @@ fn run_job(
         // Index + one key frame; never a whole-file read. No frame = shown as a video tile.
         return match thumb::video(&mut src) {
             Ok((t, meta)) => {
+                taken.set(meta.taken.clone());
                 video.set(Some(meta));
                 JobResult::Done(t.map_or(Outcome::Broken, |t| Outcome::Thumb(t.jpeg)))
             }
@@ -594,7 +632,10 @@ fn run_job(
     }
     match phase {
         Phase::Fast => match thumb::fast(&mut src, item.kind) {
-            Ok(Some(t)) => JobResult::Done(Outcome::Thumb(t.jpeg)),
+            Ok(Some(t)) => {
+                taken.set(t.taken);
+                JobResult::Done(Outcome::Thumb(t.jpeg))
+            }
             Ok(None) | Err(thumb::Error::Decode(_)) => JobResult::NeedFull,
             Err(thumb::Error::Unavailable(e)) => {
                 log::info!("no decoder for {} now: {e}", item.path);
@@ -603,7 +644,10 @@ fn run_job(
             Err(thumb::Error::Io(e)) => io_err(&e),
         },
         Phase::Slow => match thumb::full(&mut src, item.kind) {
-            Ok(t) => JobResult::Done(Outcome::Thumb(t.jpeg)),
+            Ok(t) => {
+                taken.set(t.taken);
+                JobResult::Done(Outcome::Thumb(t.jpeg))
+            }
             Err(thumb::Error::Decode(e)) => {
                 log::info!("cannot make thumbnail for {}: {e}", item.path);
                 JobResult::Done(Outcome::Broken)
@@ -655,12 +699,14 @@ fn writer(inner: Arc<Inner>, rx: mpsc::Receiver<Finished>, notify: impl Fn(Updat
                     size: f.item.size.unwrap_or(0),
                     mtime: f.item.mtime.unwrap_or(0),
                     jpeg,
-                    dur: f.video.and_then(|v| v.dur),
+                    dur: f.video.as_ref().and_then(|v| v.dur),
+                    taken: f.taken.as_deref(),
                     // Every stored video result carries a frame version, also when its
                     // index could not be read or the job panicked: a video without one
                     // counts as "from before frames" and would be read again each visit.
                     fver: f
                         .video
+                        .as_ref()
                         .map(|v| v.fver)
                         .or((f.item.kind == Kind::Video).then_some(thumb::VIDEO_FRAME_VERSION)),
                 })
@@ -681,7 +727,8 @@ fn writer(inner: Arc<Inner>, rx: mpsc::Receiver<Finished>, notify: impl Fn(Updat
                 seq: f.seq,
                 size: f.item.size,
                 mtime: f.item.mtime,
-                dur: f.video.and_then(|v| v.dur),
+                dur: f.video.as_ref().and_then(|v| v.dur),
+                taken: f.taken,
                 path: f.item.path,
             })
             .collect();
@@ -752,6 +799,24 @@ mod tests {
         let s = sched.inner.state.lock().unwrap();
         let j = &s.jobs[s.index[path]];
         (j.st, j.item.state)
+    }
+
+    /// While a picture the user waits for is read, no thumbnail job starts.
+    #[test]
+    fn hold_pauses_new_jobs() {
+        let (sched, d) = manual("hold");
+        let gen = sched.begin("/x");
+        sched.set_network(gen, false);
+        sched.set_items(gen, vec![item("/x/a.jpg", 1, 1), item("/x/b.jpg", 1, 1)]);
+        take(&sched);
+        let h = sched.hold();
+        let h2 = sched.hold();
+        assert!(pick(&sched.inner.state.lock().unwrap()).is_none());
+        drop(h);
+        assert!(pick(&sched.inner.state.lock().unwrap()).is_none(), "still held by the other");
+        drop(h2);
+        assert!(pick(&sched.inner.state.lock().unwrap()).is_some());
+        std::fs::remove_dir_all(d).ok();
     }
 
     /// Real files, real workers: good photos get thumbnails, and broken files (including
@@ -1075,7 +1140,7 @@ mod tests {
         let gen = sched.begin("/x");
         let (tx, rx) = mpsc::channel();
         for (name, outcome) in [("/x/broken.heic", Outcome::Broken), ("/x/later.heic", Outcome::Unavailable)] {
-            tx.send(Finished { gen, dir: "/x".into(), item: item(name, 10, 1), outcome, seq: 1, video: None }).unwrap();
+            tx.send(Finished { gen, dir: "/x".into(), item: item(name, 10, 1), outcome, seq: 1, video: None, taken: None }).unwrap();
         }
         drop(tx);
         let seen = std::sync::Mutex::new(Vec::new());
@@ -1110,7 +1175,7 @@ mod tests {
         std::fs::write(&path, crate::heif::tests::PROBE).unwrap();
         let it = item(path.to_str().unwrap(), crate::heif::tests::PROBE.len() as u64, 1);
         assert!(thumb::ready(Kind::Heic));
-        let r = run_job(&it, Phase::Fast, Arc::new(AtomicBool::new(false)), &|_, _| {}, &std::cell::Cell::new(None));
+        let r = run_job(&it, Phase::Fast, Arc::new(AtomicBool::new(false)), &|_, _| {}, &std::cell::Cell::new(None), &std::cell::Cell::new(None));
         assert!(matches!(r, JobResult::Done(Outcome::Unavailable)));
         std::fs::remove_dir_all(d).ok();
     }
