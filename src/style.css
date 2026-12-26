@@ -25,7 +25,7 @@ button.primary:hover { filter: brightness(1.1); }
 button:disabled { opacity: .4; cursor: default; }
 
 #app { display: flex; height: 100vh; }
-#side { width: 260px; min-width: 180px; display: flex; flex-direction: column; background: var(--panel); border-right: 1px solid var(--line); }
+#side { flex: none; width: var(--sidew, 260px); min-width: 180px; max-width: max(200px, calc(100vw - 500px)); display: flex; flex-direction: column; background: var(--panel); border-right: 1px solid var(--line); }
 .side-head { padding: 10px; }
 #tree { flex: 1; overflow: auto; padding: 0 4px 8px; }
 #cache { padding: 8px 10px; border-top: 1px solid var(--line); color: var(--dim); font-size: 11px; display: flex; gap: 6px; align-items: center; }
@@ -41,8 +41,18 @@ button:disabled { opacity: .4; cursor: default; }
 main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
 #bar { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--line); background: var(--panel); }
 #path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
-#status { color: var(--dim); white-space: nowrap; font-variant-numeric: tabular-nums; }
-#zoom { width: 90px; }
+#status { color: var(--dim); white-space: nowrap; font-variant-numeric: tabular-nums; min-width: 0; overflow: hidden; text-overflow: ellipsis; flex: 0 1 auto; }
+#bar > button, #bar > input { flex: none; }
+#path { min-width: 60px; }
+#zoom { width: 90px; flex: none; }
+@media (max-width: 760px) { #zoom { width: 64px; } #label { padding: 3px 6px; } }
+
+/* the line between the left column and the photos: drag to change the width.
+   Wider than it looks (it overlaps both sides), so it is easy to catch. */
+#side-handle { flex: none; width: 8px; margin: 0 -4px; position: relative; z-index: 5; cursor: col-resize; }
+#side-handle:hover, #side-handle.drag { background: rgba(255, 255, 255, .08); }
+body.col-drag, body.col-drag * { cursor: col-resize !important; user-select: none; }
+body.row-drag, body.row-drag * { cursor: row-resize !important; user-select: none; }
 
 #scroller { flex: 1; overflow-y: auto; position: relative; }
 #spacer { width: 1px; }
@@ -75,3 +85,47 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
 .tile.dir .lbl .cs { vertical-align: 0; }
 #legend { display: flex; gap: 8px; padding: 4px 10px 6px; color: var(--dim); font-size: 10px; }
 #legend .cs { margin-right: 3px; }
+
+/* selection */
+.tile.sel { background: var(--sel); box-shadow: 0 0 0 2px var(--accent) inset; }
+.tile.sel:hover { background: var(--sel); }
+.tile.sel .lbl { color: var(--text); }
+#scroller:focus { outline: none; }
+.tile .lbl.wait { color: #6b6d74; }
+#label { white-space: nowrap; font-size: 12px; padding: 3px 8px; }
+
+/* preview (bottom left) */
+#tree { min-height: 90px; }
+#pv-handle { flex: none; height: 6px; cursor: row-resize; border-top: 1px solid var(--line); }
+#pv-handle:hover, #pv-handle.drag { background: #2e3036; }
+#preview { flex: 0 1 var(--pvh, 260px); min-height: 0; display: flex; flex-direction: column; padding: 0 10px 6px; overflow: hidden; }
+#pv-box { position: relative; flex: 1; min-height: 0; background: #1d1e22; border-radius: 6px; overflow: hidden; display: flex; align-items: center; justify-content: center; }
+#pv-box img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; }
+#pv-box .ph, #pv-empty { color: #55575e; font-size: 11px; text-align: center; padding: 8px; }
+#pv-box .vbadge { position: absolute; left: 6px; bottom: 6px; padding: 1px 6px; border-radius: 4px; background: rgba(0, 0, 0, .62); color: #fff; font-size: 11px; font-variant-numeric: tabular-nums; }
+#pv-meta { flex: none; padding-top: 5px; font-size: 11px; line-height: 1.45; min-height: 38px; }
+#pv-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#pv-date { color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+
+/* large view */
+#viewer { position: fixed; inset: 0; background: #0c0c0e; z-index: 10; display: flex; flex-direction: column; }
+#viewer[hidden] { display: none; }
+#vw-stage { position: relative; flex: 1; min-height: 0; }
+#vw-stage img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; }
+#vw-msg { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--dim); font-size: 14px; pointer-events: none; }
+#vw-bar { flex: none; display: flex; align-items: center; gap: 10px; padding: 8px 12px; background: rgba(28, 29, 33, .96); border-top: 1px solid #2a2b30; }
+#vw-info { flex: 1; min-width: 0; display: flex; gap: 12px; align-items: baseline; overflow: hidden; white-space: nowrap; }
+#vw-name { overflow: hidden; text-overflow: ellipsis; }
+#vw-date, #vw-count { color: var(--dim); font-variant-numeric: tabular-nums; white-space: nowrap; }
+#vw-close { font-size: 16px; padding: 2px 10px; }
+.vw-nav { position: absolute; top: 50%; transform: translateY(-50%); width: 44px; height: 72px; font-size: 32px; line-height: 1; background: rgba(40, 41, 46, .55); border: none; border-radius: 8px; opacity: .55; }
+.vw-nav:hover { opacity: 1; background: rgba(60, 62, 68, .8); }
+.vw-nav:disabled { visibility: hidden; }
+#vw-prev { left: 12px; }
+#vw-next { right: 12px; }
+
+/* right-click menu */
+#menu { position: fixed; z-index: 20; min-width: 170px; padding: 4px; background: #2b2c31; border: 1px solid #44464d; border-radius: 7px; box-shadow: 0 6px 24px rgba(0, 0, 0, .45); }
+#menu[hidden] { display: none; }
+#menu button { display: block; width: 100%; text-align: left; background: transparent; border: none; border-radius: 4px; padding: 5px 10px; }
+#menu button:hover { background: var(--accent); color: #fff; }

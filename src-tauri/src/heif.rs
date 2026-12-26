@@ -223,30 +223,12 @@ fn parse_meta(m: &[u8]) -> Option<Meta> {
     Some(meta)
 }
 
-/// Reads the HEIC thumbnail item and returns it as a small, self-contained HEIC file.
-/// `Ok(None)` if the file has no usable thumbnail.
-pub fn extract_thumbnail_heic(src: &mut Source) -> io::Result<Option<Vec<u8>>> {
-    Ok(thumbnail_parts(src)?.map(|(props, data)| build_heic(&props, &data)))
-}
-
-/// Like `extract_thumbnail_heic`, but the small file has no rotation/mirror: they are
-/// returned separately for the caller to apply. Used on Windows, so the result does
-/// not depend on whether the installed HEIF decoder applies them.
-pub fn extract_thumbnail_plain(src: &mut Source) -> io::Result<Option<(Vec<u8>, Vec<Transform>)>> {
-    Ok(thumbnail_parts(src)?.map(|(props, data)| {
-        let (rest, transforms) = split_transforms(props);
-        (build_heic(&rest, &data), transforms)
-    }))
-}
-
-/// The thumbnail item's properties (with the primary's rotation/mirror if it has none)
-/// and its coded bytes.
-fn thumbnail_parts(src: &mut Source) -> io::Result<Option<(Vec<Vec<u8>>, Vec<u8>)>> {
-    // Find the top-level meta box.
+/// Finds and parses the top-level `meta` box, reading through `read(offset, len)`.
+fn top_meta<F: FnMut(u64, usize) -> io::Result<Vec<u8>>>(read: &mut F) -> io::Result<Option<Meta>> {
     let mut pos = 0u64;
     let mut meta_range = None;
     for _ in 0..8 {
-        let h = src.read_range(pos, 16)?;
+        let h = read(pos, 16)?;
         if h.len() < 8 {
             break;
         }
@@ -270,8 +252,65 @@ fn thumbnail_parts(src: &mut Source) -> io::Result<Option<(Vec<Vec<u8>>, Vec<u8>
         pos = next;
     }
     let Some((mstart, mlen)) = meta_range else { return Ok(None) };
-    let mbytes = src.read_range(mstart, mlen as usize)?;
-    let Some(meta) = parse_meta(&mbytes) else { return Ok(None) };
+    let mbytes = read(mstart, mlen as usize)?;
+    Ok(parse_meta(&mbytes))
+}
+
+/// Largest `Exif` item read for the capture time. Real ones are 2–60 KB (with a
+/// small embedded preview at most); the dates sit in the first few hundred bytes.
+const MAX_EXIF_ITEM: u64 = 256 * 1024;
+
+/// Capture time from the `Exif` item (normalised like `crate::taken::exif`).
+/// `Ok(Some(""))`: the file was understood and has no date; `Ok(None)`: not a HEIF
+/// file we can read. In iPhone files the item sits right after `meta`, in blocks
+/// the thumbnail read has usually fetched already.
+pub fn exif_taken<F: FnMut(u64, usize) -> io::Result<Vec<u8>>>(read: &mut F) -> io::Result<Option<String>> {
+    let Some(meta) = top_meta(read)? else { return Ok(None) };
+    let Some(&(id, _)) = meta.items.iter().find(|(_, t)| t == b"Exif") else { return Ok(Some(String::new())) };
+    let Some((_, method, extents)) = meta.locs.iter().find(|(i, _, _)| *i == id) else { return Ok(Some(String::new())) };
+    let mut data = Vec::new();
+    for e in extents {
+        let want = e.length.min(MAX_EXIF_ITEM.saturating_sub(data.len() as u64));
+        if want == 0 {
+            break;
+        }
+        match method {
+            0 => data.extend_from_slice(&read(e.offset, want as usize)?),
+            1 => data.extend_from_slice(
+                meta.idat.get(e.offset as usize..e.offset.saturating_add(want).min(meta.idat.len() as u64) as usize).unwrap_or_default(),
+            ),
+            _ => return Ok(Some(String::new())),
+        }
+    }
+    // The item starts with a 4-byte offset to the TIFF header (usually 6: after "Exif\0\0").
+    let Some(skip) = be32(&data, 0) else { return Ok(Some(String::new())) };
+    let start = 4usize.saturating_add(skip as usize);
+    if start >= data.len() {
+        return Ok(Some(String::new()));
+    }
+    Ok(Some(crate::thumb::tiff_taken(&data, start).unwrap_or_default()))
+}
+
+/// Reads the HEIC thumbnail item and returns it as a small, self-contained HEIC file.
+/// `Ok(None)` if the file has no usable thumbnail.
+pub fn extract_thumbnail_heic(src: &mut Source) -> io::Result<Option<Vec<u8>>> {
+    Ok(thumbnail_parts(src)?.map(|(props, data)| build_heic(&props, &data)))
+}
+
+/// Like `extract_thumbnail_heic`, but the small file has no rotation/mirror: they are
+/// returned separately for the caller to apply. Used on Windows, so the result does
+/// not depend on whether the installed HEIF decoder applies them.
+pub fn extract_thumbnail_plain(src: &mut Source) -> io::Result<Option<(Vec<u8>, Vec<Transform>)>> {
+    Ok(thumbnail_parts(src)?.map(|(props, data)| {
+        let (rest, transforms) = split_transforms(props);
+        (build_heic(&rest, &data), transforms)
+    }))
+}
+
+/// The thumbnail item's properties (with the primary's rotation/mirror if it has none)
+/// and its coded bytes.
+fn thumbnail_parts(src: &mut Source) -> io::Result<Option<(Vec<Vec<u8>>, Vec<u8>)>> {
+    let Some(meta) = top_meta(&mut |o, l| src.read_range(o, l))? else { return Ok(None) };
 
     // Thumbnail = item with a 'thmb' reference to the primary item, coded as a single HEVC image.
     let mut cands: Vec<u32> = meta
@@ -695,6 +734,80 @@ pub(crate) mod tests {
         // The rebuilt file carries exactly the thumbnail bytes in its mdat.
         assert!(small.ends_with(b"THUMBDATA"));
         assert!(small.windows(4).any(|w| w == b"hvcC"));
+    }
+
+    /// A HEIF file with a primary image (item 1) and an `Exif` item (item 3) whose
+    /// bytes are `exif`, stored in `mdat` (method 0) or in `idat` (method 1).
+    pub(crate) fn heif_with_exif(exif: &[u8], in_idat: bool) -> Vec<u8> {
+        let mut ftyp = Vec::new();
+        put_box(&mut ftyp, b"ftyp", b"heic\0\0\0\0mif1heic");
+        let build = |off: u32| {
+            let mut m = vec![0, 0, 0, 0];
+            put_box(&mut m, b"pitm", &[0, 0, 0, 0, 0, 1]);
+            let mut iinf = vec![0, 0, 0, 0, 0, 2];
+            for (id, t) in [(1u8, b"hvc1"), (3, b"Exif")] {
+                let mut infe = vec![2, 0, 0, 0, 0, id, 0, 0];
+                infe.extend_from_slice(t);
+                infe.push(0);
+                put_box(&mut iinf, b"infe", &infe);
+            }
+            put_box(&mut m, b"iinf", &iinf);
+            // iloc v1 (has construction methods), 4-byte offsets and lengths.
+            let mut iloc = vec![1, 0, 0, 0, 0x44, 0x00, 0, 1, 0, 3, 0, if in_idat { 1 } else { 0 }, 0, 0, 0, 1];
+            iloc.extend_from_slice(&(if in_idat { 0 } else { off }).to_be_bytes());
+            iloc.extend_from_slice(&(exif.len() as u32).to_be_bytes());
+            put_box(&mut m, b"iloc", &iloc);
+            if in_idat {
+                put_box(&mut m, b"idat", exif);
+            }
+            let mut out = Vec::new();
+            put_box(&mut out, b"meta", &m);
+            out
+        };
+        let off = (ftyp.len() + build(0).len() + 8) as u32;
+        let mut out = ftyp;
+        out.extend_from_slice(&build(off));
+        put_box(&mut out, b"mdat", if in_idat { b"" } else { exif });
+        out
+    }
+
+    fn exif_item(date: Option<&str>) -> Vec<u8> {
+        let img = image::RgbImage::from_pixel(8, 8, image::Rgb([1, 2, 3]));
+        let jpeg = crate::thumb::tests::exif_jpeg(&img, 1, date, None);
+        let len = be16(&jpeg, 4).unwrap() as usize;
+        let mut item = 6u32.to_be_bytes().to_vec();
+        item.extend_from_slice(b"Exif\0\0");
+        item.extend_from_slice(&jpeg[12..4 + len]);
+        item
+    }
+
+    #[test]
+    fn capture_time_from_the_exif_item() {
+        let read_in = |file: &[u8]| {
+            let mut read = |o: u64, l: usize| -> io::Result<Vec<u8>> {
+                let s = (o as usize).min(file.len());
+                Ok(file[s..s.saturating_add(l).min(file.len())].to_vec())
+            };
+            exif_taken(&mut read).unwrap()
+        };
+        for in_idat in [false, true] {
+            let f = heif_with_exif(&exif_item(Some("2024:08:01 12:34:56")), in_idat);
+            assert_eq!(read_in(&f).as_deref(), Some("2024-08-01 12:34:56"), "idat {in_idat}");
+            assert_eq!(crate::thumb::taken_in_memory(&f, crate::listing::Kind::Heic).as_deref(), Some("2024-08-01 12:34:56"));
+            let f = heif_with_exif(&exif_item(None), in_idat);
+            assert_eq!(read_in(&f).as_deref(), Some(""));
+        }
+        // No Exif item at all: understood, nothing recorded. Not HEIF: unknown.
+        assert_eq!(read_in(&sample_heic(b"T")).as_deref(), Some(""));
+        assert_eq!(read_in(b"not a heif file"), None);
+        // Broken items never panic.
+        let good = heif_with_exif(&exif_item(Some("2024:08:01 12:34:56")), false);
+        for cut in 0..good.len() {
+            let _ = read_in(&good[..cut]);
+            let mut bad = good.clone();
+            bad[cut] ^= 0xA5;
+            let _ = read_in(&bad);
+        }
     }
 
     /// Truncated or scribbled-over files must never panic (that used to kill a worker thread).

@@ -41,6 +41,9 @@ jobs:
       - run: npx tsc --noEmit
       - run: npm test
       - run: npm run build
+      # Clicks, the large view and capture-time texts, in Chrome with a stand-in
+      # backend (scripts/uicheck).
+      - run: npm run uicheck
 
       - name: cargo test
         working-directory: src-tauri

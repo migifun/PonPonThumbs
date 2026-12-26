@@ -77,6 +77,7 @@ extern "C" {
 extern "C" {
     static kCGImageSourceShouldCache: CFTypeRef;
     static kCGImageSourceCreateThumbnailFromImageIfAbsent: CFTypeRef;
+    static kCGImageSourceCreateThumbnailFromImageAlways: CFTypeRef;
     static kCGImageSourceThumbnailMaxPixelSize: CFTypeRef;
     static kCGImageSourceCreateThumbnailWithTransform: CFTypeRef;
     fn CGImageSourceCreateWithData(data: CFTypeRef, options: CFTypeRef) -> CFTypeRef;
@@ -111,14 +112,16 @@ fn dict(pairs: &[(CFTypeRef, CFTypeRef)]) -> Cf {
     })
 }
 
-fn thumb_options(max: u32) -> Cf {
+fn thumb_options(max: u32, always: bool) -> Cf {
     let n = max as i32;
     let num = Cf(unsafe { CFNumberCreate(std::ptr::null(), kCFNumberSInt32Type, &n as *const i32 as *const c_void) });
     unsafe {
         let (t, f) = (kCFBooleanTrue, kCFBooleanFalse);
         dict(&[
             (kCGImageSourceShouldCache, f),
-            (kCGImageSourceCreateThumbnailFromImageIfAbsent, t),
+            // A large picture must come from the image itself, not from the small
+            // preview embedded in it.
+            (if always { kCGImageSourceCreateThumbnailFromImageAlways } else { kCGImageSourceCreateThumbnailFromImageIfAbsent }, t),
             (kCGImageSourceThumbnailMaxPixelSize, num.0),
             (kCGImageSourceCreateThumbnailWithTransform, t),
         ])
@@ -159,6 +162,12 @@ fn to_rgb(img: CFTypeRef) -> Result<RgbImage, String> {
 
 /// Decodes a whole file already in memory into a thumbnail (ImageIO subsamples while decoding).
 pub fn decode_thumbnail(data: &[u8], max: u32) -> Result<RgbImage, String> {
+    decode_image(data, max, false)
+}
+
+/// Like `decode_thumbnail`; `large` makes ImageIO decode the image itself even if
+/// the file embeds a small preview.
+pub fn decode_image(data: &[u8], max: u32, large: bool) -> Result<RgbImage, String> {
     unsafe {
         let cfdata = Cf(CFDataCreateWithBytesNoCopy(std::ptr::null(), data.as_ptr(), data.len() as CFIndex, kCFAllocatorNull));
         let no_cache = dict(&[(kCGImageSourceShouldCache, kCFBooleanFalse)]);
@@ -166,7 +175,7 @@ pub fn decode_thumbnail(data: &[u8], max: u32) -> Result<RgbImage, String> {
         if source.0.is_null() {
             return Err("not an image".into());
         }
-        let opts = thumb_options(max);
+        let opts = thumb_options(max, large);
         let img = Cf(CGImageSourceCreateThumbnailAtIndex(source.0, 0, opts.0));
         if img.0.is_null() {
             return Err("ImageIO could not decode".into());

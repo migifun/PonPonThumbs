@@ -10,7 +10,8 @@
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build",
-    "test": "node --experimental-strip-types --no-warnings --test src/*.test.ts"
+    "test": "node --experimental-strip-types --no-warnings --test src/*.test.ts",
+    "uicheck": "node scripts/uicheck/run.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.9.1",

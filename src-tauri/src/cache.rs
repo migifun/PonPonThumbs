@@ -57,6 +57,8 @@ pub struct NewThumb<'a> {
     pub dur: Option<u64>,
     /// Videos: `thumb::VideoMeta::fver` (None for photos).
     pub fver: Option<i64>,
+    /// Capture time (see `crate::taken`): None = not looked for, "" = none recorded.
+    pub taken: Option<&'a str>,
 }
 
 fn now() -> i64 {
@@ -125,6 +127,13 @@ impl Cache {
         let has_fver: bool = write.prepare("SELECT 1 FROM pragma_table_info('thumbs') WHERE name='fver'")?.exists([])?;
         if !has_fver {
             write.execute_batch("ALTER TABLE thumbs ADD COLUMN fver INTEGER;")?;
+        }
+        // ...nor the capture time. Old rows keep NULL ("not looked for yet") and are
+        // filled in later by a light pass (`taken_missing` / `set_taken`), without
+        // making their thumbnails again.
+        let has_taken: bool = write.prepare("SELECT 1 FROM pragma_table_info('thumbs') WHERE name='taken'")?.exists([])?;
+        if !has_taken {
+            write.execute_batch("ALTER TABLE thumbs ADD COLUMN taken TEXT;")?;
         }
         let total: i64 = write.query_row(TOTAL_SQL, [], |r| r.get(0))?;
         let read = open_conn(&file)?;
@@ -227,18 +236,49 @@ impl Cache {
         out
     }
 
-    /// Video durations (ms) stored for a folder.
-    pub fn durations_for_dir(&self, dir: &str) -> HashMap<String, u64> {
+    /// Video durations (ms) and capture times stored for a folder.
+    pub fn extras_for_dir(&self, dir: &str) -> HashMap<String, (Option<u64>, Option<String>)> {
         let c = self.read.lock().unwrap();
         let mut out = HashMap::new();
-        if let Ok(mut st) = c.prepare_cached("SELECT path,dur FROM thumbs WHERE dir=? AND dur IS NOT NULL") {
-            if let Ok(rows) = st.query_map([dir], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
-                for (p, d) in rows.flatten() {
-                    out.insert(p, d.max(0) as u64);
+        if let Ok(mut st) =
+            c.prepare_cached("SELECT path,dur,taken FROM thumbs WHERE dir=? AND (dur IS NOT NULL OR taken IS NOT NULL)")
+        {
+            if let Ok(rows) = st.query_map([dir], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, Option<String>>(2)?))
+            }) {
+                for (p, d, t) in rows.flatten() {
+                    out.insert(p, (d.map(|d| d.max(0) as u64), t));
                 }
             }
         }
         out
+    }
+
+    /// Rows of a folder whose capture time was never looked for (made before the
+    /// column existed): (path, size, mtime).
+    pub fn taken_missing(&self, dir: &str) -> Vec<(String, u64, i64)> {
+        let c = self.read.lock().unwrap();
+        let Ok(mut st) = c.prepare_cached("SELECT path,size,mtime FROM thumbs WHERE dir=? AND taken IS NULL") else {
+            return Vec::new();
+        };
+        st.query_map([dir], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64, r.get::<_, i64>(2)?)))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    /// Stores capture times found later, only where the row still describes the same
+    /// file version: (path, size, mtime, taken).
+    pub fn set_taken(&self, items: &[(String, u64, i64, String)]) {
+        let mut c = self.write.lock().unwrap();
+        if let Ok(tx) = c.transaction() {
+            for (path, size, mtime, taken) in items {
+                let _ = tx.execute(
+                    "UPDATE thumbs SET taken=?1 WHERE path=?2 AND size=?3 AND mtime=?4",
+                    params![taken, path, *size as i64, mtime],
+                );
+            }
+            let _ = tx.commit();
+        };
     }
 
     /// How much of a folder's thumbnails are cached, judged only from the cache
@@ -275,7 +315,7 @@ impl Cache {
                 let bytes = row_bytes(it.path, it.jpeg);
                 if tx
                     .execute(
-                        "INSERT OR REPLACE INTO thumbs(path,dir,size,mtime,data,bytes,atime,dur,fver) VALUES(?,?,?,?,?,?,?,?,?)",
+                        "INSERT OR REPLACE INTO thumbs(path,dir,size,mtime,data,bytes,atime,dur,fver,taken) VALUES(?,?,?,?,?,?,?,?,?,?)",
                         params![
                             it.path,
                             it.dir,
@@ -285,7 +325,8 @@ impl Cache {
                             bytes,
                             t,
                             it.dur.map(|d| d as i64),
-                            it.fver
+                            it.fver,
+                            it.taken
                         ],
                     )
                     .is_ok()
@@ -455,7 +496,7 @@ mod tests {
     fn roundtrip_and_validity() {
         let dir = tmp("rt");
         let c = Cache::open(&dir).unwrap();
-        c.put_thumbs(&[NewThumb { path: "/x/a.jpg", dir: "/x", size: 10, mtime: 5, jpeg: Some(b"abc"), dur: None, fver: None }]);
+        c.put_thumbs(&[NewThumb { path: "/x/a.jpg", dir: "/x", size: 10, mtime: 5, jpeg: Some(b"abc"), dur: None, fver: None, taken: None }]);
         let st = c.states_for_dir("/x");
         assert_eq!(state_of(st.get("/x/a.jpg"), Some(10), Some(5)), ThumbState::Ready);
         // Not listed yet: the cached row counts for now.
@@ -471,7 +512,7 @@ mod tests {
     fn clear_removes_everything() {
         let dir = tmp("clear");
         let c = Cache::open(&dir).unwrap();
-        c.put_thumbs(&[NewThumb { path: "/x/a.jpg", dir: "/x", size: 1, mtime: 1, jpeg: Some(b"abc"), dur: None, fver: None }]);
+        c.put_thumbs(&[NewThumb { path: "/x/a.jpg", dir: "/x", size: 1, mtime: 1, jpeg: Some(b"abc"), dur: None, fver: None, taken: None }]);
         c.put_listing("/x", &Listing { dirs: vec!["sub".into()], files: vec![] });
         assert!(c.total_bytes() > 0);
         c.clear();
@@ -480,7 +521,7 @@ mod tests {
         assert!(c.get_thumb("/x/a.jpg").is_none());
         assert!(c.get_listing("/x").is_none());
         // Still usable afterwards, and reopening sees the same (empty) state.
-        c.put_thumbs(&[NewThumb { path: "/x/b.jpg", dir: "/x", size: 1, mtime: 1, jpeg: Some(b"z"), dur: None, fver: None }]);
+        c.put_thumbs(&[NewThumb { path: "/x/b.jpg", dir: "/x", size: 1, mtime: 1, jpeg: Some(b"z"), dur: None, fver: None, taken: None }]);
         drop(c);
         let c = Cache::open(&dir).unwrap();
         assert!(c.get_thumb("/x/b.jpg").is_some());
@@ -502,7 +543,7 @@ mod tests {
             let rows: Vec<NewThumb> = paths
                 .iter()
                 .enumerate()
-                .map(|(i, p)| NewThumb { path: p, dir: &d, size: 1, mtime: 1, jpeg: (i % 5 != 0).then_some(&blob[..]), dur: None, fver: None })
+                .map(|(i, p)| NewThumb { path: p, dir: &d, size: 1, mtime: 1, jpeg: (i % 5 != 0).then_some(&blob[..]), dur: None, fver: None, taken: None })
                 .collect();
             // Make older folders look older.
             c.put_thumbs(&rows);
@@ -530,7 +571,7 @@ mod tests {
                         let paths: Vec<String> = (0..5).map(|i| format!("{d}/{}.jpg", (round * 5 + i) % 40)).collect();
                         let rows: Vec<NewThumb> = paths
                             .iter()
-                            .map(|p| NewThumb { path: p, dir: &d, size: 1, mtime: round, jpeg: Some(&blob[..]), dur: None, fver: None })
+                            .map(|p| NewThumb { path: p, dir: &d, size: 1, mtime: round, jpeg: Some(&blob[..]), dur: None, fver: None, taken: None })
                             .collect();
                         c.put_thumbs(&rows);
                         if round % 7 == 0 {
@@ -578,7 +619,7 @@ mod tests {
                 let d = format!("/big/{batch}");
                 let paths: Vec<String> = (0..100).map(|i| format!("{d}/IMG_{i:04}.HEIC")).collect();
                 let rows: Vec<NewThumb> =
-                    paths.iter().map(|p| NewThumb { path: p, dir: &d, size: 1, mtime: 1, jpeg: Some(&blob[..]), dur: None, fver: None }).collect();
+                    paths.iter().map(|p| NewThumb { path: p, dir: &d, size: 1, mtime: 1, jpeg: Some(&blob[..]), dur: None, fver: None, taken: None }).collect();
                 c.put_thumbs(&rows);
                 c.write.lock().unwrap().execute("UPDATE thumbs SET atime=? WHERE dir=?", params![batch, d]).unwrap();
             }
@@ -588,7 +629,7 @@ mod tests {
         let c = Cache::open_with_limit(&dir, limit).unwrap();
         assert!(c.total_bytes() > 2 * limit);
         let t = std::time::Instant::now();
-        c.put_thumbs(&[NewThumb { path: "/new/a.jpg", dir: "/new", size: 1, mtime: 1, jpeg: Some(b"x"), dur: None, fver: None }]);
+        c.put_thumbs(&[NewThumb { path: "/new/a.jpg", dir: "/new", size: 1, mtime: 1, jpeg: Some(b"x"), dur: None, fver: None, taken: None }]);
         let took = t.elapsed();
         eprintln!("eviction of ~240 MB cache took {took:?}");
         // Old algorithm: ~370 ms here; new: ~40 ms.
@@ -651,13 +692,24 @@ mod tests {
         assert_eq!(c.total_bytes(), 2 + listing_bytes("/写真", "{\"dirs\":[],\"files\":[]}"));
         assert!(c.get_listing("/写真").is_some());
         // The video duration column was added: old rows have none, new ones keep theirs.
-        assert!(c.durations_for_dir("/写真").is_empty());
+        assert!(c.extras_for_dir("/写真").is_empty());
+        // ...nor capture times: old rows wait for the fill-in pass.
+        assert_eq!(c.taken_missing("/写真").iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["/写真/a.jpg"]);
         c.put_thumbs(&[
-            NewThumb { path: "/写真/v.MOV", dir: "/写真", size: 9, mtime: 9, jpeg: Some(b"f"), dur: Some(83_500), fver: Some(crate::thumb::VIDEO_FRAME_VERSION) },
-            NewThumb { path: "/写真/w.mp4", dir: "/写真", size: 9, mtime: 9, jpeg: None, dur: Some(2_000), fver: Some(crate::thumb::VIDEO_FRAME_VERSION) },
+            NewThumb { path: "/写真/v.MOV", dir: "/写真", size: 9, mtime: 9, jpeg: Some(b"f"), dur: Some(83_500), fver: Some(crate::thumb::VIDEO_FRAME_VERSION), taken: Some("@1722483296") },
+            NewThumb { path: "/写真/w.mp4", dir: "/写真", size: 9, mtime: 9, jpeg: None, dur: Some(2_000), fver: Some(crate::thumb::VIDEO_FRAME_VERSION), taken: Some("") },
         ]);
-        let d = c.durations_for_dir("/写真");
-        assert_eq!((d.len(), d["/写真/v.MOV"], d["/写真/w.mp4"]), (2, 83_500, 2_000));
+        let d = c.extras_for_dir("/写真");
+        assert_eq!(d.len(), 2);
+        assert_eq!(d["/写真/v.MOV"], (Some(83_500), Some("@1722483296".to_string())));
+        assert_eq!(d["/写真/w.mp4"], (Some(2_000), Some(String::new())));
+        // Filled in later, only for the same file version.
+        let a = c.taken_missing("/写真")[0].clone();
+        c.set_taken(&[(a.0.clone(), a.1 + 1, a.2, "2024-08-01 12:34:56".into())]);
+        assert_eq!(c.taken_missing("/写真").len(), 1, "file changed since: not stored");
+        c.set_taken(&[(a.0.clone(), a.1, a.2, "2024-08-01 12:34:56".into())]);
+        assert!(c.taken_missing("/写真").is_empty());
+        assert_eq!(c.extras_for_dir("/写真")["/写真/a.jpg"], (None, Some("2024-08-01 12:34:56".to_string())));
         // A video stored without a frame counts as done for this version...
         let st = c.states_for_dir("/写真");
         assert_eq!(st.get("/写真/w.mp4"), Some(&(9, 9, false)));
@@ -685,12 +737,12 @@ mod tests {
         assert_eq!(c.folder_status(d), FolderStatus::None, "nothing cached yet");
         let p = |n: &str| Path::new(d).join(n).to_string_lossy().into_owned();
         let (pa, pb, pc) = (p("a.jpg"), p("b.jpg"), p("c.png"));
-        c.put_thumbs(&[NewThumb { path: &pa, dir: d, size: 1, mtime: 1, jpeg: Some(b"a"), dur: None, fver: None }]);
+        c.put_thumbs(&[NewThumb { path: &pa, dir: d, size: 1, mtime: 1, jpeg: Some(b"a"), dur: None, fver: None, taken: None }]);
         assert_eq!(c.folder_status(d), FolderStatus::Partial);
         // b's size is unknown in the listing: the cached row counts. c "could not be made" counts too.
         c.put_thumbs(&[
-            NewThumb { path: &pb, dir: d, size: 2, mtime: 2, jpeg: Some(b"b"), dur: None, fver: None },
-            NewThumb { path: &pc, dir: d, size: 3, mtime: 3, jpeg: None, dur: None, fver: None },
+            NewThumb { path: &pb, dir: d, size: 2, mtime: 2, jpeg: Some(b"b"), dur: None, fver: None, taken: None },
+            NewThumb { path: &pc, dir: d, size: 3, mtime: 3, jpeg: None, dur: None, fver: None, taken: None },
         ]);
         assert_eq!(c.folder_status(d), FolderStatus::Full);
         // a changed since its thumbnail was made.
@@ -735,6 +787,7 @@ mod tests {
             jpeg,
             dur,
             fver,
+            taken: None,
         };
         c.put_thumbs(&[
             row("/v/old.mov", None, Some(5), None),      // from before frame versions

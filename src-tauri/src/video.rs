@@ -35,6 +35,8 @@ pub struct VideoInfo {
     pub config: Vec<u8>,
     /// (offset, size) of the first key frame in the file.
     pub keyframe: Option<(u64, u64)>,
+    /// When it was recorded (see `crate::taken`); None = not recorded.
+    pub taken: Option<String>,
 }
 
 fn child<'a>(b: &'a [u8], typ: &[u8; 4]) -> Option<&'a [u8]> {
@@ -115,9 +117,61 @@ pub fn parse_moov(moov: &[u8]) -> Option<VideoInfo> {
             .unwrap_or_default();
         let (rotation, mirror) = child(trak, b"tkhd").map(orientation_of).unwrap_or((0, false));
         let keyframe = keyframe(stbl);
-        return Some(VideoInfo { duration_ms, codec, width, height, rotation, mirror, config, keyframe });
+        let taken = taken_of(moov, mvhd);
+        return Some(VideoInfo { duration_ms, codec, width, height, rotation, mirror, config, keyframe, taken });
     }
     None
+}
+
+/// Recording time, best first: Apple's `com.apple.quicktime.creationdate` (local wall
+/// clock), `©day` in `udta` (Android/cameras; UTC if it ends in Z), then the
+/// `mvhd` creation time (UTC; many cameras write their local time there instead, so
+/// it comes last). All of it is inside `moov`, which is read anyway.
+fn taken_of(moov: &[u8], mvhd: &[u8]) -> Option<String> {
+    let text = |v: &[u8]| std::str::from_utf8(v).ok().and_then(crate::taken::iso);
+    // iPhones put the keys in moov/meta; other writers (e.g. ffmpeg) in moov/udta/meta.
+    let metas = [child(moov, b"meta"), path(moov, &[b"udta", b"meta"])];
+    if let Some(t) = metas.into_iter().flatten().find_map(|m| mdta_value(m, b"com.apple.quicktime.creationdate").and_then(text)) {
+        return Some(t);
+    }
+    if let Some(day) = child(moov, b"udta").and_then(|u| child(u, b"\xA9day")) {
+        // QuickTime text: 2-byte length, 2-byte language, then the text.
+        if let Some(t) = be16(day, 0).and_then(|n| day.get(4..4 + n as usize)).and_then(text) {
+            return Some(t);
+        }
+    }
+    let secs = match mvhd.first()? {
+        1 => ben(mvhd, 4, 8)?,
+        _ => be32(mvhd, 4)? as u64,
+    };
+    crate::taken::quicktime_secs(secs)
+}
+
+/// Value of one key in a QuickTime `mdta` metadata box (`keys` + `ilst`).
+fn mdta_value<'a>(meta: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+    // QuickTime's `meta` has no version/flags; the ISO one has 4 bytes of them.
+    let meta = if meta.get(4..8) == Some(b"hdlr") { meta } else { meta.get(4..)? };
+    let keys = child(meta, b"keys")?;
+    let n = be32(keys, 4)?;
+    let mut o = 8usize;
+    let mut index = None;
+    for i in 1..=n.min(1024) {
+        let size = be32(keys, o)? as usize;
+        if size < 8 {
+            return None;
+        }
+        if keys.get(o + 8..o + size)? == key {
+            index = Some(i);
+            break;
+        }
+        o += size;
+    }
+    let index = index?;
+    let ilst = child(meta, b"ilst")?;
+    let (_, s, e) = boxes(ilst).into_iter().find(|(t, _, _)| u32::from_be_bytes(*t) == index)?;
+    let data = child(&ilst[s..e], b"data")?;
+    // type indicator (4) + locale (4), then the value.
+    data.get(8..)
 }
 
 /// Orientation from the tkhd matrix `{a b u / c d v / x y w}` (points are row
@@ -438,6 +492,61 @@ pub(crate) mod tests {
     /// A small MOV-like file: `mdat` (frames) first, `moov` (index) at the end, like
     /// phone recordings. 3 chunks of 2 samples; sync samples 3 and 5.
     /// Returns (file, offset of sample 3, size of sample 3).
+    #[test]
+    fn recording_time() {
+        let mvhd_at = |secs: u32| full_box(b"mvhd", 0, &u32s(&[secs, secs, 600, 6000]));
+        // mvhd only: an instant (UTC).
+        let mvhd = mvhd_at((1_722_483_296u64 + 2_082_844_800) as u32);
+        let mut moov = mvhd.clone();
+        assert_eq!(taken_of(&moov, &mvhd[8..]).as_deref(), Some("@1722483296"));
+        // 0 = no clock.
+        let zero = mvhd_at(0);
+        assert_eq!(taken_of(&zero, &zero[8..]), None);
+        // ©day (Android): Z = UTC instant.
+        let mut day = 24u16.to_be_bytes().to_vec();
+        day.extend_from_slice(&[0x15, 0xC7]);
+        day.extend_from_slice(b"2024-08-01T03:34:56.000Z");
+        let mut udta = Vec::new();
+        put_box(&mut udta, b"\xA9day", &day);
+        put_box(&mut moov, b"udta", &udta);
+        assert_eq!(taken_of(&moov, &mvhd[8..]).as_deref(), Some("@1722483296"));
+        // Apple's creation date wins: local wall clock, offset dropped.
+        let key = b"com.apple.quicktime.creationdate";
+        let mut keys = vec![0, 0, 0, 0, 0, 0, 0, 2];
+        for k in [&b"com.apple.quicktime.make"[..], key] {
+            keys.extend_from_slice(&((k.len() + 8) as u32).to_be_bytes());
+            keys.extend_from_slice(b"mdta");
+            keys.extend_from_slice(k);
+        }
+        let mut ilst = Vec::new();
+        for (i, v) in [(1u32, &b"Apple"[..]), (2, b"2024-08-01T12:34:56+0900")] {
+            let mut data = vec![0, 0, 0, 1, 0, 0, 0, 0];
+            data.extend_from_slice(v);
+            let mut item = Vec::new();
+            put_box(&mut item, b"data", &data);
+            put_box(&mut ilst, &i.to_be_bytes(), &item);
+        }
+        let mut meta = Vec::new();
+        put_box(&mut meta, b"hdlr", &[0u8; 25]);
+        put_box(&mut meta, b"keys", &keys);
+        put_box(&mut meta, b"ilst", &ilst);
+        // Also where ffmpeg writes them: moov/udta/meta (an ISO meta, with version/flags).
+        let mut udta2 = Vec::new();
+        put_box(&mut udta2, b"meta", &[&[0u8, 0, 0, 0][..], &meta].concat());
+        let mut moov2 = zero.clone();
+        put_box(&mut moov2, b"udta", &udta2);
+        assert_eq!(taken_of(&moov2, &zero[8..]).as_deref(), Some("2024-08-01 12:34:56"));
+        put_box(&mut moov, b"meta", &meta);
+        assert_eq!(taken_of(&moov, &mvhd[8..]).as_deref(), Some("2024-08-01 12:34:56"));
+        // Broken metadata never panics.
+        for cut in 0..moov.len() {
+            let _ = taken_of(&moov[..cut], &mvhd[8..]);
+            let mut bad = moov.clone();
+            bad[cut] ^= 0x5A;
+            let _ = taken_of(&bad, &mvhd[8..]);
+        }
+    }
+
     pub(crate) fn sample_video(mdat_len: usize, rotation_90: bool, co64: bool) -> (Vec<u8>, u64, u64) {
         let sizes = [100u32, 200, 300, 400, 500, 600];
         let mut ftyp = Vec::new();
