@@ -7,6 +7,7 @@ import { open as openDialog, ask } from '@tauri-apps/plugin-dialog'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { dateLabel, formatDuration, type DateLabel } from './format.ts'
 import { ClickPairs } from './clicks.ts'
+import { clampSide, scrollForAnchor } from './layout.ts'
 import { CacheStatusStore, type CacheStatus } from './cachestatus.ts'
 import { baseName, isUnder, join, looksLikeMediaFile, parentOf } from './paths.ts'
 import { heicNotice, storeFailedText, storeLabel, type HeicSupport } from './heicnotice.ts'
@@ -242,7 +243,19 @@ let lastVisible = ''
 let visTimer = 0
 function render(relayout = false) {
   if (relayout) {
+    // Keep the photo at the top of the screen where it is when the number of
+    // columns changes (window or left column resized).
+    // During a drag of the left column the photo of where it started is kept, so
+    // many changes back and forth do not creep.
+    const oldCols = cols
+    const oldRowH = rowH
+    const pos = Math.max(0, scroller.scrollTop - PAD) / oldRowH
+    const anchor = (colDragging && dragAnchor) || { item: Math.floor(pos) * oldCols, frac: pos % 1 }
+    if (colDragging) dragAnchor = anchor
     layout()
+    if ((cols !== oldCols || rowH !== oldRowH) && (pos > 0 || anchor.item > 0)) {
+      scroller.scrollTop = scrollForAnchor(anchor.item, anchor.frac, cols, rowH, PAD)
+    }
     for (const [i, el] of rendered) placeTile(el, i)
   }
   const n = dirs.length + files.length
@@ -272,7 +285,7 @@ function render(relayout = false) {
   const vFirst = Math.max(0, firstRow * cols - dirs.length)
   const vLast = Math.min(files.length - 1, (lastRow + 1) * cols - 1 - dirs.length)
   const key = `${gen}:${vFirst}:${vLast}`
-  if (files.length && vLast >= 0 && key !== lastVisible) {
+  if (files.length && vLast >= 0 && key !== lastVisible && !colDragging) {
     lastVisible = key
     clearTimeout(visTimer)
     const g = gen
@@ -291,6 +304,10 @@ let raf = 0
 scroller.addEventListener('scroll', () => {
   if (!raf) raf = requestAnimationFrame(() => ((raf = 0), render()))
 })
+/** the left column's width is being dragged (the backend hears where we are once, at the end) */
+let colDragging = false
+/** the photo at the top when that drag started */
+let dragAnchor: { item: number; frac: number } | null = null
 let resizeRaf = 0
 new ResizeObserver(() => {
   cancelAnimationFrame(resizeRaf)
@@ -953,6 +970,8 @@ const preview = new (class {
     this.cancel()
     this.shownMax = 0
     this.box.replaceChildren()
+    // Before the text: an unread capture time shows "reading", not "could not read".
+    if (f) readTaken(f)
     this.refreshMeta()
     if (!f) {
       invoke('cancel_view', { ch: 'p' }).catch(() => {})
@@ -977,7 +996,6 @@ const preview = new (class {
       badge.textContent = f.dur !== null ? `▶ ${formatDuration(f.dur)}` : '▶'
       this.box.append(badge)
     }
-    readTaken(f)
     // ...then the sharp one from the file, once the selection has settled (holding
     // an arrow key must not start a read for every photo passed).
     this.timer = window.setTimeout(() => this.load(), 150)
@@ -1077,25 +1095,97 @@ const preview = new (class {
   setH(Number(localStorage.getItem('previewH')) || 260)
   let startY = 0
   let startH = 0
+  let dragId: number | null = null
   handle.addEventListener('pointerdown', (e) => {
     startY = e.clientY
     startH = pv.getBoundingClientRect().height
-    handle.setPointerCapture(e.pointerId)
+    dragId = e.pointerId
+    try {
+      handle.setPointerCapture(e.pointerId)
+    } catch {
+      // (not a real pointer, e.g. the UI check)
+    }
     handle.classList.add('drag')
   })
   handle.addEventListener('pointermove', (e) => {
-    if (!handle.hasPointerCapture(e.pointerId)) return
+    if (e.pointerId !== dragId) return
     setH(clampH(startH + (startY - e.clientY)))
   })
   const end = (e: PointerEvent) => {
-    if (!handle.hasPointerCapture(e.pointerId)) return
-    handle.releasePointerCapture(e.pointerId)
+    if (e.pointerId !== dragId) return
+    dragId = null
+    if (handle.hasPointerCapture(e.pointerId)) handle.releasePointerCapture(e.pointerId)
     handle.classList.remove('drag')
     save('previewH', String(Math.round(pv.getBoundingClientRect().height)))
     preview.resized()
   }
   handle.addEventListener('pointerup', end)
   handle.addEventListener('pointercancel', end)
+}
+// Left column width: drag the line between it and the photos; double click goes
+// back to the first width. Remembered. CSS keeps the tree readable and the photo
+// list usable (also when the window is made smaller); while dragging only tiles
+// move: the preview's sharper picture and the backend's "on screen" list wait
+// until the line is let go.
+{
+  const side = $<HTMLElement>('side')
+  const handle = $<HTMLDivElement>('side-handle')
+  const setW = (w: number | null) => (w ? side.style.setProperty('--sidew', `${w}px`) : side.style.removeProperty('--sidew'))
+  const stored = Number(localStorage.getItem('sideW'))
+  // As wanted: CSS fits it to the window (so it comes back when the window grows).
+  if (stored) setW(stored)
+  let startX = 0
+  let startW = 0
+  let dragId: number | null = null
+  const done = () => {
+    render(true)
+    colDragging = false
+    dragAnchor = null
+    render() // now tells the backend what is on screen
+    preview.resized()
+  }
+  handle.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return
+    e.preventDefault()
+    startX = e.clientX
+    startW = side.getBoundingClientRect().width
+    dragId = e.pointerId
+    try {
+      handle.setPointerCapture(e.pointerId)
+    } catch {
+      // (not a real pointer, e.g. the UI check: moves still reach the handle)
+    }
+    handle.classList.add('drag')
+    document.body.classList.add('col-drag')
+    colDragging = true
+    dragAnchor = null
+  })
+  handle.addEventListener('pointermove', (e) => {
+    if (e.pointerId !== dragId) return
+    setW(clampSide(startW + (e.clientX - startX), window.innerWidth))
+  })
+  const end = (e: PointerEvent) => {
+    if (e.pointerId !== dragId) return
+    dragId = null
+    if (handle.hasPointerCapture(e.pointerId)) handle.releasePointerCapture(e.pointerId)
+    handle.classList.remove('drag')
+    document.body.classList.remove('col-drag')
+    save('sideW', String(Math.round(side.getBoundingClientRect().width)))
+    done()
+  }
+  handle.addEventListener('pointerup', end)
+  handle.addEventListener('pointercancel', end)
+  handle.addEventListener('dblclick', () => {
+    setW(null)
+    save('sideW', '')
+    done()
+  })
+  // Window resized: the preview may have grown (the column is limited by the window).
+  let t = 0
+  window.addEventListener('resize', () => {
+    clearTimeout(t)
+    t = window.setTimeout(() => preview.resized(), 300)
+  })
 }
 $('preview').addEventListener('dblclick', () => {
   const f = preview.f

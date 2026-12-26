@@ -15,8 +15,10 @@
     taken: '2025-04-01 08:00:00',
     ...extra,
   })
+  const MANY = A + '/Zmany'
   const listings = {
-    [A]: { dirs: ['Sub'], files: ['a1.jpg', 'a2.jpg', 'a3.jpg', 'a4.jpg'].map((n) => file(A, n)) },
+    [MANY]: { dirs: [], files: Array.from({ length: 300 }, (_, i) => file(MANY, `m${String(i).padStart(3, '0')}.jpg`)) },
+    [A]: { dirs: ['Sub', 'Zmany'], files: ['a1.jpg', 'a2.jpg', 'a3.jpg', 'a4.jpg'].map((n) => file(A, n)) },
     [SUB]: {
       dirs: [],
       files: [
@@ -29,7 +31,7 @@
         // ...and one whose time cannot be read.
         file(SUB, 'unreadable.jpg', { taken: null }),
         // More old ones, passed over quickly.
-        ...['n1.jpg', 'n2.jpg', 'n3.jpg', 'n4.jpg'].map((n) => file(SUB, n, { taken: null })),
+        ...['n1.jpg', 'n2.jpg', 'n3.jpg', 'n4.jpg', 'n5.jpg'].map((n) => file(SUB, n, { taken: null })),
       ],
     },
   }
@@ -42,6 +44,8 @@
   localStorage.clear()
   localStorage.setItem('root', ROOT)
   localStorage.setItem('last', A)
+  // A left column width chosen last time comes back.
+  localStorage.setItem('sideW', '300')
   window.__TAURI_INTERNALS__ = {
     metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main', windowLabel: 'main' } },
     transformCallback(cb) {
@@ -101,6 +105,8 @@
   async function run() {
     for (let t = 0; t < 100 && !tileAt(0); t++) await wait(50)
     await wait(300)
+
+    check('left column width remembered', $('side').getBoundingClientRect().width === 300, `${$('side').getBoundingClientRect().width}px`)
 
     // (3) Double click on a folder: the second click lands on the new folder's
     // first tile (a photo, then a video). Nothing may open.
@@ -191,7 +197,110 @@
     await wait(100)
     check('Enter held on a video: opened once', opened() - before2 === 1, `open_file calls=${opened() - before2}`)
 
+    // Review 3: an old cache photo's time never shows "could not read" first.
+    click(tileByName('n5.jpg'))
+    const atOnce = $('pv-date').textContent
+    check('unread time: "reading" at once, not "could not read"', !atOnce.includes('読めませんでした'), `"${atOnce}"`)
+    await wait(400)
+
+    await sideColumn()
     document.body.dataset.result = JSON.stringify(results)
+  }
+
+  // The line between the left column and the photos.
+  async function sideColumn() {
+    const side = $('side')
+    const handle = $('side-handle')
+    const sideW = () => side.getBoundingClientRect().width
+    if (!handle) return check('column line: there is one', false, 'none')
+    const css = getComputedStyle(handle)
+    check('column line: easy to catch, col-resize cursor', css.cursor === 'col-resize' && handle.getBoundingClientRect().width >= 8, `${css.cursor} ${handle.getBoundingClientRect().width}px`)
+    const pointer = (type, x) => handle.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: 7, button: 0, clientX: x, clientY: 300 }))
+    const drag = async (dx, steps = 20) => {
+      const x0 = handle.getBoundingClientRect().left + 4
+      pointer('pointerdown', x0)
+      for (let k = 1; k <= steps; k++) {
+        pointer('pointermove', x0 + (dx * k) / steps)
+        await wait(16)
+      }
+      pointer('pointerup', x0 + dx)
+    }
+    // A photo in the preview, sharp picture loaded.
+    click(tileByName('s1.jpg'))
+    await wait(800)
+    const pvSrcs = () => [...$('pv-box').querySelectorAll('img')].map((i) => i.src).filter((s) => s.includes('ch=p'))
+    const maxOf = (s) => Number(new URL(s, location.href).searchParams.get('max'))
+    const before = pvSrcs()
+    const views0 = before.length
+    const vis0 = calls.filter((c) => c[0] === 'set_visible').length
+    const w0 = sideW()
+    const x0 = handle.getBoundingClientRect().left + 4
+    pointer('pointerdown', x0)
+    let readsDuring = 0
+    for (let k = 1; k <= 30; k++) {
+      pointer('pointermove', x0 + k * 10)
+      await wait(16)
+      readsDuring = Math.max(readsDuring, pvSrcs().filter((s) => !before.includes(s)).length)
+    }
+    const visDuring = calls.filter((c) => c[0] === 'set_visible').length - vis0
+    pointer('pointerup', x0 + 300)
+    await wait(800)
+    const after = pvSrcs()
+    check('drag: left column wider', sideW() === Math.min(w0 + 300, innerWidth - 500), `${w0} -> ${sideW()}px`)
+    check('drag: no picture read or "on screen" list while dragging', readsDuring === 0 && visDuring === 0, `reads=${readsDuring} set_visible=${visDuring}`)
+    check(
+      'drag: one sharper preview after letting go',
+      views0 === 1 && after.length === 1 && after[0] !== before[0] && maxOf(after[0]) > maxOf(before[0]),
+      `${before.map(maxOf)} -> ${after.map(maxOf)}`,
+    )
+    // Limits: the photo list stays usable, the tree readable.
+    await drag(3000)
+    await wait(100)
+    check('limit: photo list keeps 500px', Math.round($('scroller').getBoundingClientRect().width) >= 500 - 8, `side=${sideW()} list=${$('scroller').getBoundingClientRect().width}`)
+    await drag(-3000)
+    await wait(100)
+    check('limit: tree stays readable', sideW() === 180, `${sideW()}px`)
+    handle.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
+    await wait(100)
+    check('double click: first width again', sideW() === 260, `${sideW()}px`)
+    // With the preview height changed as well.
+    const pvh = $('pv-handle')
+    const py = pvh.getBoundingClientRect().top + 3
+    pvh.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 1, clientY: py }))
+    pvh.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerId: 1, clientY: py - 150 }))
+    pvh.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 1, clientY: py - 150 }))
+    await drag(200)
+    await wait(300)
+    const box = $('pv-box').getBoundingClientRect()
+    const tree = $('tree').getBoundingClientRect()
+    check('with preview height: both apply, nothing overlaps', box.width > 400 && box.height > 300 && tree.height >= 89 && tree.bottom <= $('pv-handle').getBoundingClientRect().top + 1, `box=${Math.round(box.width)}x${Math.round(box.height)} tree=${Math.round(tree.height)}`)
+
+    // The photo at the top stays near the top when the columns change.
+    $('up').click()
+    for (let t = 0; t < 40 && !tileByName('Zmany'); t++) await wait(50)
+    click(tileByName('Zmany'))
+    for (let t = 0; t < 40 && !tileByName('m000.jpg'); t++) await wait(50)
+    const sc = $('scroller')
+    // First photo whose row shows at the top, and how many photos a row has.
+    const top = () => {
+      const r = sc.getBoundingClientRect()
+      const tiles = [...sc.querySelectorAll('.tile')].map((t) => ({ i: Number(t.dataset.i), b: t.getBoundingClientRect() }))
+      const first = tiles.filter((t) => t.b.bottom > r.top + 1).sort((x, y) => x.i - y.i)[0]
+      return { i: first.i, cols: tiles.filter((t) => Math.abs(t.b.top - first.b.top) < 1).length }
+    }
+    sc.scrollTop = sc.scrollHeight / 2
+    // (No animation frames in this headless run, so the scroll does not draw the
+    // tiles by itself: letting go of the line, unmoved, draws them.)
+    await drag(0, 1)
+    await wait(200)
+    const { i: t0, cols: cols0 } = top()
+    await drag(-250)
+    await wait(300)
+    const { i: t1, cols: cols1 } = top()
+    const lastVis = calls.filter((c) => c[0] === 'set_visible').pop()?.[1]
+    await wait(100)
+    check('after the drag: the backend hears what is on screen', !!lastVis && lastVis.first <= t1 && t1 <= lastVis.last, JSON.stringify(lastVis))
+    check('columns changed: the top photo stays in view', cols0 !== cols1 && Math.abs(t1 - t0) <= Math.max(cols0, cols1), `top ${t0} -> ${t1}, cols ${cols0} -> ${cols1}, scrolled ${sc.scrollTop}`)
   }
   window.addEventListener('load', () => run().catch((e) => (document.body.dataset.result = JSON.stringify([{ name: 'script', ok: false, detail: String(e) }]))))
 })()
