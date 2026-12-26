@@ -450,3 +450,48 @@ fn a_copy_stays_if_its_original_is_gone() {
         assert!(matches!(&r, Moved::AlsoAtSource(_, both, _) if both == &[0]), "{r:?}");
     }
 }
+
+/// The rename was done, but its answer was lost: the system asks again and is told that
+/// there is no such file. What has the new name is the photo then, the only one there is.
+#[test]
+fn a_rename_done_but_reported_as_failed_keeps_the_photo() {
+    struct Lost(io::ErrorKind);
+    impl Watch for Lost {
+        fn at(&self, _: Step) -> io::Result<()> {
+            Ok(())
+        }
+        fn no_exclusive(&self) -> bool {
+            true
+        }
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            std::fs::rename(from, to)?;
+            Err(self.0.into())
+        }
+    }
+    for kind in [io::ErrorKind::NotFound, io::ErrorKind::ConnectionReset, io::ErrorKind::TimedOut] {
+        let d = dirs("lost");
+        let (items, before) = pair(&d);
+        let r = move_all(&items, &d.j, &Lost(kind));
+        assert!(matches!(r, Moved::Done(_)), "{kind:?} {r:?}");
+        assert_eq!(all(&d.b), before, "{kind:?}");
+        assert!(all(&d.a).is_empty() && d.j.is_empty());
+        d.j.sweep();
+        assert_eq!(all(&d.b), before);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_read_only_photo_stays_read_only() {
+    for (other, plain) in WAYS {
+        let d = dirs("readonly");
+        let (items, before) = pair(&d);
+        let lock = |p: &Path| std::fs::metadata(p).unwrap().permissions().readonly();
+        let mut p = std::fs::metadata(&items[0].from).unwrap().permissions();
+        p.set_readonly(true);
+        std::fs::set_permissions(&items[0].from, p).unwrap();
+        assert!(matches!(move_all(&items, &d.j, &watch(other, plain, |_| Ok(()))), Moved::Done(_)));
+        assert_eq!(all(&d.b), before);
+        assert_eq!([lock(&items[0].to), lock(&items[1].to)], [true, false], "{other} {plain}");
+    }
+}

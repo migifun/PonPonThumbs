@@ -99,6 +99,10 @@ pub trait Watch {
     fn no_exclusive(&self) -> bool {
         false
     }
+    /// The plain rename. Tests: a drive that does it and then answers something else.
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        std::fs::rename(from, to)
+    }
 }
 
 // ---------------------------------------------------------------- journal
@@ -184,9 +188,9 @@ impl Journal {
         for l in list.into_iter().rev() {
             let finished = match &l {
                 Left::Temp(p) => is_temp(p) && remove_if(p, |_| true),
-                Left::Name { at, size: 1.., .. } => remove_if(at, |s| s.size == 0),
+                Left::Name { at, size: 1.., .. } => remove_holder(at),
                 Left::Name { at, from, .. } => match stamp(from) {
-                    Ok(_) => remove_if(at, |s| s.size == 0),
+                    Ok(_) => remove_holder(at),
                     Err(_) => from.parent().is_some_and(Path::is_dir),
                 },
             };
@@ -294,7 +298,7 @@ fn rename_new(from: &Path, to: &Path, j: &Journal, w: &dyn Watch) -> Renamed {
         let give_up = |r: Renamed| {
             // Only our empty file, and only while the photo is still in its place.
             if stamp(from).is_ok() {
-                remove_if(to, |s| s.size == 0);
+                remove_holder(to);
             }
             r
         };
@@ -306,13 +310,15 @@ fn rename_new(from: &Path, to: &Path, j: &Journal, w: &dyn Watch) -> Renamed {
             // Someone wrote into it meanwhile: theirs now.
             _ => return Renamed::Fail(Fail::Exists(to.to_path_buf())),
         }
-        match std::fs::rename(from, to) {
+        match w.rename(from, to) {
             Ok(()) => Renamed::Ok,
             Err(e) if sys::is_other_drive(&e) => give_up(Renamed::OtherDrive),
             Err(e) if matches!(stamp(from), Err(Fail::Gone(_))) => {
                 // Gone from its old place. Either the call was carried out although it
                 // reported an error (the connection broke, say), or someone else took
                 // the photo away and what has the new name is still our empty file.
+                // "Not found" does not tell them apart: after a lost answer a Mac asks
+                // the server a second time, and by then the old name is gone.
                 let holder = size > 0 && is_empty_now(to);
                 if !holder && stamp(to).is_ok_and(|s| s.size == size) {
                     return Renamed::Ok;
@@ -320,7 +326,7 @@ fn rename_new(from: &Path, to: &Path, j: &Journal, w: &dyn Watch) -> Renamed {
                 // Removed only if the drive itself said that there was nothing to
                 // rename; else `sweep` looks again later.
                 if holder && e.kind() == io::ErrorKind::NotFound {
-                    remove_if(to, |s| s.size == 0);
+                    remove_holder(to);
                 }
                 Renamed::Fail(if e.kind() == io::ErrorKind::NotFound { Fail::Gone(from.to_path_buf()) } else { io_fail(from, e) })
             }
@@ -339,6 +345,11 @@ fn rename_new(from: &Path, to: &Path, j: &Journal, w: &dyn Watch) -> Renamed {
 /// be an old one.
 fn is_empty_now(p: &Path) -> bool {
     File::open(p).and_then(|mut f| f.read(&mut [0u8; 1])).is_ok_and(|n| n == 0)
+}
+
+/// Our empty file, only if nothing is in it.
+fn remove_holder(p: &Path) -> bool {
+    remove_if(p, |s| s.size == 0 && is_empty_now(p))
 }
 
 /// The file is gone, and its folder is there to say so (not just a drive away).
@@ -574,6 +585,7 @@ fn copy_all(items: &[Item], j: &Journal, w: &dyn Watch) -> Moved {
     let mut left = Vec::new();
     let mut why = None;
     for (k, it) in items.iter().enumerate() {
+        let locked = std::fs::metadata(&it.from).is_ok_and(|m| m.permissions().readonly());
         let r = w.at(Step::Unlink(k)).map_err(|e| io_fail(&it.from, e)).and_then(|_| match same(&it.from, it.stamp) {
             Err(Fail::Gone(_)) => Ok(()),
             Err(e) => Err(e),
@@ -583,7 +595,15 @@ fn copy_all(items: &[Item], j: &Journal, w: &dyn Watch) -> Moved {
                 _ => Ok(()),
             }),
         });
-        let Err(e) = r else { continue };
+        let Err(e) = r else {
+            // Read-only as the original was. (Last: until now it may have to be removed.)
+            if let (true, Ok(m)) = (locked, std::fs::metadata(&it.to)) {
+                let mut p = m.permissions();
+                p.set_readonly(true);
+                let _ = std::fs::set_permissions(&it.to, p);
+            }
+            continue;
+        };
         // None removed yet: undone as a whole, if the originals are surely there.
         if k == 0 && items.iter().all(|it| stamp(&it.from).is_ok()) {
             let copies = items.iter().zip(&stamps);
