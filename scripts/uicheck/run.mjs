@@ -10,6 +10,7 @@ import { join, extname, dirname } from 'node:path'
 import { execFile } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { tmpdir } from 'node:os'
+import { runMouse } from './mouse.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const dist = process.argv[2] || join(here, '../../dist')
@@ -41,9 +42,10 @@ const server = createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'image/png' })
     return res.end(decodeURIComponent(url.pathname).includes('tall') ? tallPng : png)
   }
-  if (url.pathname === '/uicheck-mock.js' || url.pathname === '/uicheck-chain.js') {
+  const mocks = { '/uicheck-mock.js': 'mock.js', '/uicheck-chain.js': 'chain.js', '/uicheck-review.js': 'review.js' }
+  if (mocks[url.pathname]) {
     res.writeHead(200, { 'Content-Type': 'text/javascript' })
-    return res.end(readFileSync(join(here, url.pathname === '/uicheck-chain.js' ? 'chain.js' : 'mock.js')))
+    return res.end(readFileSync(join(here, mocks[url.pathname])))
   }
   const f = join(dist, url.pathname === '/' ? 'index.html' : url.pathname)
   if (!existsSync(f)) {
@@ -52,7 +54,7 @@ const server = createServer((req, res) => {
   }
   let body = readFileSync(f)
   if (f.endsWith('index.html')) {
-    const mock = url.searchParams.has('chain') ? '/uicheck-chain.js' : '/uicheck-mock.js'
+    const mock = url.searchParams.has('chain') ? '/uicheck-chain.js' : url.searchParams.has('review') ? '/uicheck-review.js' : '/uicheck-mock.js'
     body = body.toString().replace('<script type="module"', `<script src="${mock}"></script>\n<script type="module"`)
   }
   res.writeHead(200, { 'Content-Type': types[extname(f)] || 'application/octet-stream' })
@@ -81,14 +83,16 @@ function runPage(port, query, profile) {
 server.listen(0, '127.0.0.1', async () => {
   const port = server.address().port
   const base = join(tmpdir(), 'ppt-uicheck-' + process.pid)
-  // The main run, and next to it the app opened twice in one profile (closed and opened again).
-  const [main, chain, reopen] = await Promise.all([
+  // The main run, and next to it the app opened twice in one profile (closed and
+  // opened again), and the checks with real mouse input (mouse.mjs).
+  const [main, chain, reopen, mouse] = await Promise.all([
     runPage(port, '', base + '-main'),
     runPage(port, '?chain=1', base + '-chain'),
     (async () => [...(await runPage(port, '?reopen=1', base + '-reopen')), ...(await runPage(port, '?reopen=2', base + '-reopen'))])(),
+    process.env.UICHECK_ONLY === 'dump' ? [] : runMouse(chrome, port, base),
   ])
   server.close()
-  const results = [...main, ...chain, ...reopen]
+  const results = [...main, ...chain, ...reopen, ...mouse]
   let failed = 0
   for (const r of results) {
     if (!r.ok) failed++

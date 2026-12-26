@@ -1,5 +1,7 @@
 // Folders shown one after another in the photo list (see DESIGN.md "続くスクロール").
-// Geometry only, kept apart from main.ts so it can be tested.
+// Geometry and order only, kept apart from main.ts so they can be tested.
+
+import { isUnder, parentOf } from './paths.ts'
 
 /** What the geometry needs to know about one folder's part of the list. */
 export type Part = {
@@ -63,6 +65,10 @@ export function anchorAt(parts: Part[], tops: number[], g: Geo, scrollTop: numbe
   const k = partAt(tops, scrollTop)
   const p = parts[k]
   const off = scrollTop - tops[k]
+  // A folder not read yet is one placeholder row now and much taller once read:
+  // the screen keeps to the folder below it (its end), so the rows read come in
+  // above the screen instead of pushing the screen down to the folder's start.
+  if (!p.ready && k + 1 < parts.length) return { path: parts[k + 1].path, cell: null, frac: 0, off: scrollTop - tops[k + 1] }
   if (!p.ready || off < g.hdr || !cellsOf(p)) return { path: p.path, cell: null, frac: 0, off }
   const pos = (off - g.hdr) / g.rowH
   const row = Math.min(Math.floor(pos), Math.max(0, Math.ceil(cellsOf(p) / g.cols) - 1))
@@ -74,7 +80,7 @@ export function scrollForAnchor(a: Anchor, parts: Part[], tops: number[], g: Geo
   const k = parts.findIndex((p) => p.path === a.path)
   if (k < 0) return null
   const p = parts[k]
-  if (a.cell === null || !p.ready || !cellsOf(p)) return tops[k] + Math.min(a.off, partHeight(p, g))
+  if (a.cell === null || !p.ready || !cellsOf(p)) return Math.max(0, tops[k] + Math.min(a.off, partHeight(p, g)))
   const cell = Math.min(a.cell, cellsOf(p) - 1)
   return cellY(tops[k], cell, g) + a.frac * g.rowH
 }
@@ -133,10 +139,29 @@ export function moveAcross(parts: Part[], at: Pos, key: string, cols: number): P
   return null
 }
 
-/** The folders shown around `path`: its siblings, in the order of the folder list. */
-export function neighbor(siblings: string[] | null, path: string, d: number): string | null {
-  if (!siblings) return null
-  const k = siblings.indexOf(path)
+/** The folder before (d = -1) or after (d = 1) `path` in the photo list: the
+ * next folder at the same depth in the order of the folder list, across the
+ * folders above it (the last day of a year goes on to the first day of the next
+ * year), never past `root`. `kids` gives the subfolders of a folder, null if not
+ * known yet: then `need` names the folder to list first (names only, one at a
+ * time, only those on the way). null: nothing more. */
+export type Next = { path: string } | { need: string } | null
+export function nextFolder(path: string, d: number, root: string | null, kids: (p: string) => string[] | null): Next {
+  if (!root || path === root || !isUnder(path, root)) return null
+  const parent = parentOf(path)
+  if (!parent) return null
+  const sib = kids(parent)
+  if (sib === null) return { need: parent }
+  const k = sib.indexOf(path)
   if (k < 0) return null
-  return siblings[k + d] ?? null
+  if (k + d >= 0 && k + d < sib.length) return { path: sib[k + d] }
+  // The end of this folder's siblings: on to the next folder above, and down into it.
+  let up = nextFolder(parent, d, root, kids)
+  while (up && 'path' in up) {
+    const c = kids(up.path)
+    if (c === null) return { need: up.path }
+    if (c.length) return { path: d > 0 ? c[0] : c[c.length - 1] }
+    up = nextFolder(up.path, d, root, kids) // (no subfolders: the one after it)
+  }
+  return up
 }

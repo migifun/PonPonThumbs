@@ -22,7 +22,7 @@ pub mod mf;
 use cache::{Cache, ThumbState};
 use listing::Listing;
 use scheduler::{Item, Scheduler};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -170,10 +170,12 @@ struct PeekOut {
 }
 
 /// A folder shown next to the current one in the photo list (the folders before
-/// and after it). Its contents as last seen, from the cache; no thumbnails are
-/// made for it. Not in the cache: `read` lists its names (one round trip on the
-/// drive, nothing else; stored like any listing), else None. The folder only
-/// gets a session (and its thumbnails) when it becomes the current one.
+/// and after it). Its contents as last seen, from the cache. Not in the cache:
+/// `read` lists its names (one round trip on the drive, nothing else), else None.
+/// That listing is not stored: when the folder becomes the current one it counts
+/// as a first visit (no size check after its thumbnails, see `open_folder`).
+/// Thumbnails are made for its photos only while they are on screen (`set_shown`);
+/// the whole folder only once it is the current one.
 #[tauri::command]
 async fn peek_folder(app: AppHandle, path: String, read: bool) -> Result<Option<PeekOut>, String> {
     let st = app.state::<AppState>();
@@ -181,11 +183,9 @@ async fn peek_folder(app: AppHandle, path: String, read: bool) -> Result<Option<
         Some(l) => l,
         None if read => {
             let p = PathBuf::from(&path);
-            let l = on_own_thread(move || listing::list_names_cancellable(&p, &AtomicBool::new(false)))
+            on_own_thread(move || listing::list_names_cancellable(&p, &AtomicBool::new(false)))
                 .await?
-                .map_err(|e| e.to_string())?;
-            st.cache.put_listing(&path, &l);
-            l
+                .map_err(|e| e.to_string())?
         }
         None => return Ok(None),
     };
@@ -274,6 +274,33 @@ async fn open_folder(app: AppHandle, path: String) -> Result<OpenOut, String> {
         }
     });
     Ok(OpenOut { gen, cached })
+}
+
+#[derive(Deserialize)]
+struct ShownPart {
+    dir: String,
+    /// file names in that folder, top first
+    names: Vec<String>,
+}
+
+/// Photos of other folders of the photo list that are on screen and have no
+/// thumbnail yet: made along with the visible photos of the current folder (see
+/// `Scheduler::set_extra`). Each call replaces the last one.
+#[tauri::command]
+fn set_shown(state: State<'_, AppState>, gen: u64, parts: Vec<ShownPart>) {
+    let mut items = Vec::new();
+    for p in parts {
+        for n in p.names {
+            // Names only: nothing outside the folder.
+            if n.is_empty() || n == "." || n == ".." || n.contains('/') || n.contains('\\') {
+                continue;
+            }
+            let Some(kind) = listing::image_kind(&n) else { continue };
+            let path = join(&p.dir, &n);
+            items.push((p.dir.clone(), Item { path, size: None, mtime: None, kind, state: ThumbState::Missing }));
+        }
+    }
+    state.sched.set_extra(gen, items);
 }
 
 #[tauri::command]
@@ -628,6 +655,7 @@ pub fn run() {
             selftest_enabled,
             ui_log,
             set_visible,
+            set_shown,
             list_subdirs,
             folder_status,
             open_file,

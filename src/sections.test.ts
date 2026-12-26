@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { anchorAt, cellY, layoutParts, moveAcross, neighbor, partAt, partHeight, scrollForAnchor, type Geo, type Part } from './sections.ts'
+import { anchorAt, cellY, layoutParts, moveAcross, nextFolder, partAt, partHeight, scrollForAnchor, type Geo, type Part } from './sections.ts'
 
 const g: Geo = { cols: 4, rowH: 100, hdr: 30, pad: 10, emptyH: 34 }
 const part = (path: string, files: number, dirs = 0, ready = true): Part => ({ path, files, dirs, ready })
@@ -81,11 +81,51 @@ test('arrow keys across folders', () => {
   assert.deepEqual(moveAcross(gap, { part: 2, file: 0 }, 'ArrowUp', 4), { part: 0, file: 0 })
 })
 
-test('neighbors are the siblings in folder-list order', () => {
-  const sib = ['/p/2024-01', '/p/2024-02', '/p/2024-03']
-  assert.equal(neighbor(sib, '/p/2024-02', 1), '/p/2024-03')
-  assert.equal(neighbor(sib, '/p/2024-02', -1), '/p/2024-01')
-  assert.equal(neighbor(sib, '/p/2024-03', 1), null)
-  assert.equal(neighbor(null, '/p/x', 1), null)
-  assert.equal(neighbor(sib, '/q', 1), null)
+test('next folder: siblings in folder-list order, then across the folders above', () => {
+  const tree: Record<string, string[] | null> = {
+    '/p': ['/p/2023', '/p/empty', '/p/2024'],
+    '/p/2023': ['/p/2023/12-30', '/p/2023/12-31'],
+    '/p/empty': [],
+    '/p/2024': null, // not listed yet
+  }
+  const kids = (x: string) => tree[x] ?? null
+  const next = (x: string, d: number) => nextFolder(x, d, '/p', kids)
+  assert.deepEqual(next('/p/2023/12-30', 1), { path: '/p/2023/12-31' })
+  assert.deepEqual(next('/p/2023/12-31', -1), { path: '/p/2023/12-30' })
+  // The last day of 2023: 2024 has to be listed first (names only), then its first day.
+  assert.deepEqual(next('/p/2023/12-31', 1), { need: '/p/2024' })
+  tree['/p/2024'] = ['/p/2024/01-01', '/p/2024/01-02']
+  assert.deepEqual(next('/p/2023/12-31', 1), { path: '/p/2024/01-01' }, 'a folder without subfolders is passed over')
+  assert.deepEqual(next('/p/2024/01-01', -1), { path: '/p/2023/12-31' })
+  assert.equal(next('/p/2024/01-02', 1), null, 'the end of the folder list')
+  assert.equal(next('/p/2023/12-30', -1), null)
+  // Siblings at the top level; nothing past the top of the list or outside it.
+  assert.deepEqual(next('/p/2023', 1), { path: '/p/empty' })
+  assert.equal(next('/p', 1), null)
+  assert.equal(nextFolder('/q/x', 1, '/p', kids), null)
+  // Deeper: month folders inside years, days inside months.
+  const t2: Record<string, string[]> = {
+    '/r': ['/r/2023', '/r/2024'],
+    '/r/2023': ['/r/2023/12'],
+    '/r/2023/12': ['/r/2023/12/31'],
+    '/r/2024': ['/r/2024/01'],
+    '/r/2024/01': ['/r/2024/01/01'],
+  }
+  assert.deepEqual(nextFolder('/r/2023/12/31', 1, '/r', (x) => t2[x] ?? null), { path: '/r/2024/01/01' })
+  assert.deepEqual(nextFolder('/r/2024/01/01', -1, '/r', (x) => t2[x] ?? null), { path: '/r/2023/12/31' })
+})
+
+test('screen on a folder not read yet: it keeps to the folder below', () => {
+  // Scrolling up into c (not read yet, one placeholder row) above d.
+  const parts = [part('c', 0, 0, false), part('d', 30)]
+  const before = layoutParts(parts, g)
+  const st = before.tops[0] + 60 // in c's placeholder
+  const a = anchorAt(parts, before.tops, g, st)!
+  assert.equal(a.path, 'd')
+  // c is read: 100 photos (25 rows). The screen shows c's last rows, just above d.
+  parts[0] = part('c', 100)
+  const after = layoutParts(parts, g)
+  const y = scrollForAnchor(a, parts, after.tops, g)!
+  assert.equal(after.tops[1] - y, before.tops[1] - st, 'same distance to d as before')
+  assert.ok(y > after.tops[0] + 30 + 20 * 100, 'near the end of c, not its first photo')
 })
