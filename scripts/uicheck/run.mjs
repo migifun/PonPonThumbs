@@ -57,31 +57,41 @@ const server = createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': types[extname(f)] || 'application/octet-stream' })
   res.end(body)
 })
-server.listen(0, '127.0.0.1', () => {
-  const port = server.address().port
+// One page load in headless Chrome; the results the mock left in the page.
+function runPage(port, query, profile) {
   const args = [
     '--headless=new',
     '--disable-gpu',
-    `--user-data-dir=${join(tmpdir(), 'ppt-uicheck-' + process.pid)}`,
+    `--user-data-dir=${profile}`,
     '--window-size=1200,800',
     '--virtual-time-budget=90000',
     '--dump-dom',
-    `http://127.0.0.1:${port}/`,
+    `http://127.0.0.1:${port}/${query}`,
   ]
-  execFile(chrome, args, { maxBuffer: 1 << 24 }, (err, stdout) => {
-    server.close()
-    const m = /data-result="([^"]*)"/.exec(stdout)
-    if (!m) {
-      console.log('no result', err ? String(err) : '')
-      process.exit(1)
-    }
-    const results = JSON.parse(m[1].replace(/&quot;/g, '"').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>'))
-    let failed = 0
-    for (const r of results) {
-      if (!r.ok) failed++
-      console.log(`${r.ok ? 'ok  ' : 'FAIL'} ${r.name}${r.ok ? '' : '  — ' + r.detail}`)
-    }
-    console.log(`${results.length - failed} passed, ${failed} failed`)
-    process.exit(failed ? 1 : 0)
+  return new Promise((resolve) => {
+    execFile(chrome, args, { maxBuffer: 1 << 24 }, (err, stdout) => {
+      const m = /data-result="([^"]*)"/.exec(stdout)
+      if (!m) return resolve([{ name: `page ${query || '/'}`, ok: false, detail: 'no result ' + (err ? String(err) : '') }])
+      resolve(JSON.parse(m[1].replace(/&quot;/g, '"').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')))
+    })
   })
+}
+
+server.listen(0, '127.0.0.1', async () => {
+  const port = server.address().port
+  const base = join(tmpdir(), 'ppt-uicheck-' + process.pid)
+  // The main run, and next to it the app opened twice in one profile (closed and opened again).
+  const [main, reopen] = await Promise.all([
+    runPage(port, '', base + '-main'),
+    (async () => [...(await runPage(port, '?reopen=1', base + '-reopen')), ...(await runPage(port, '?reopen=2', base + '-reopen'))])(),
+  ])
+  server.close()
+  const results = [...main, ...reopen]
+  let failed = 0
+  for (const r of results) {
+    if (!r.ok) failed++
+    console.log(`${r.ok ? 'ok  ' : 'FAIL'} ${r.name}${r.ok ? '' : '  — ' + r.detail}`)
+  }
+  console.log(`${results.length - failed} passed, ${failed} failed`)
+  process.exit(failed ? 1 : 0)
 })

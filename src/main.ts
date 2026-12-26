@@ -1109,9 +1109,14 @@ const preview = new (class {
   // As wanted: CSS fits it to the window (so it comes back when the window grows).
   const storedW = storedNumber(localStorage.getItem('sideW'))
   if (storedW) setW(storedW)
-  // (Before the ratio, the height itself was kept.)
+  // (Before the ratio, the height itself was kept: turned into a ratio once, and
+  // kept as one at once, or a wider column would lose it at the next start.)
+  let ratio = storedNumber(localStorage.getItem('previewR')) ?? PV_RATIO
   const oldH = storedNumber(localStorage.getItem('previewH'))
-  let ratio = storedNumber(localStorage.getItem('previewR')) ?? (oldH ? oldH / sideW() : PV_RATIO)
+  if (oldH && !storedNumber(localStorage.getItem('previewR'))) {
+    ratio = oldH / sideW()
+    save('previewR', String(ratio))
+  }
   const fit = () => setH(previewHeight(ratio, sideW(), side.clientHeight))
   fit()
 
@@ -1169,6 +1174,8 @@ const preview = new (class {
 
   // Width.
   let startW = 0
+  /** the wanted width before the drag (CSS may show it narrower in a small window) */
+  let startWanted = ''
   const settled = () => {
     render(true)
     colDragging = false
@@ -1181,6 +1188,7 @@ const preview = new (class {
     cursor: 'col-drag',
     start() {
       startW = sideW()
+      startWanted = side.style.getPropertyValue('--sidew')
       colDragging = true
       dragAnchor = null
     },
@@ -1195,7 +1203,8 @@ const preview = new (class {
       settled()
     },
     cancel() {
-      setW(startW)
+      if (startWanted) side.style.setProperty('--sidew', startWanted)
+      else setW(null)
       fit()
       settled()
     },

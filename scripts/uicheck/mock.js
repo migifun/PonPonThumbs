@@ -62,11 +62,21 @@
   let nextId = 1
   let gen = 0
   const emit = (event, payload) => (handlers[event] || []).forEach((h) => cbs[h]({ event, payload, id: 0 }))
-  localStorage.clear()
-  localStorage.setItem('root', ROOT)
-  localStorage.setItem('last', A)
-  // A left column width chosen last time comes back.
-  localStorage.setItem('sideW', '300')
+  // ?reopen=1, then ?reopen=2 in the same browser profile: the app closed and
+  // opened again (see reopenCheck).
+  const reopen = new URLSearchParams(location.search).get('reopen')
+  if (reopen !== '2') {
+    localStorage.clear()
+    localStorage.setItem('root', ROOT)
+    localStorage.setItem('last', A)
+  }
+  if (reopen === '1') {
+    // Settings of the version before the ratio: the preview height line was moved.
+    localStorage.setItem('previewH', '300')
+  } else if (!reopen) {
+    // A left column width chosen last time comes back.
+    localStorage.setItem('sideW', '300')
+  }
   window.__TAURI_INTERNALS__ = {
     metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main', windowLabel: 'main' } },
     transformCallback(cb) {
@@ -128,6 +138,11 @@
   async function run() {
     for (let t = 0; t < 100 && !tileAt(0); t++) await wait(50)
     await wait(300)
+    if (reopen) {
+      await reopenCheck()
+      document.body.dataset.result = JSON.stringify(results)
+      return
+    }
 
     check('left column width remembered', $('side').getBoundingClientRect().width === 300, `${$('side').getBoundingClientRect().width}px`)
 
@@ -228,6 +243,31 @@
 
     await sideColumn()
     document.body.dataset.result = JSON.stringify(results)
+  }
+
+  // Must fix (5th review): someone who moved the preview height line in the
+  // version before the ratio widens the column; after reopening, the preview
+  // is as big as when the app was closed.
+  async function reopenCheck() {
+    const size = () => ({ w: Math.round($('side').getBoundingClientRect().width), h: Math.round($('preview').getBoundingClientRect().height) })
+    if (reopen === '1') {
+      const first = size()
+      const handle = $('side-handle')
+      const x0 = handle.getBoundingClientRect().left + 4
+      const pointer = (type, x) => handle.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: 7, button: 0, clientX: x, clientY: 300 }))
+      pointer('pointerdown', x0)
+      pointer('pointermove', x0 + 240)
+      pointer('pointerup', x0 + 240)
+      await wait(300)
+      const wide = size()
+      localStorage.setItem('uicheck-closed', JSON.stringify(wide))
+      check('old height 300: first open as before', first.w === 260 && first.h === 300, JSON.stringify(first))
+      check('old height 300: wider column, taller preview', wide.w === 500 && wide.h > 450, JSON.stringify(wide))
+    } else {
+      const closed = JSON.parse(localStorage.getItem('uicheck-closed') || 'null')
+      const now = size()
+      check('reopened: preview as big as when closed', !!closed && now.w === closed.w && now.h === closed.h, `closed ${JSON.stringify(closed)}, now ${JSON.stringify(now)}`)
+    }
   }
 
   // The line between the left column and the photos.
