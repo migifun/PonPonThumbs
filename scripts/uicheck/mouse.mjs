@@ -78,6 +78,16 @@ export async function openPage(chrome, profile, url, flags = []) {
         if (n < count) await sleep(gap)
       }
     },
+    /** Clicks again and again, by the clock: not waiting for the page in between (as
+     *  a hand does not), which on a slow computer would spread them out. */
+    async burst(pt, count, gap) {
+      const sent = [mouse('mouseMoved', pt.x, pt.y)]
+      for (let n = 1; n <= count; n++) {
+        for (const type of ['mousePressed', 'mouseReleased']) sent.push(mouse(type, pt.x, pt.y, { button: 'left', clickCount: n }))
+        if (n < count) await sleep(gap)
+      }
+      await Promise.all(sent)
+    },
     async wheel(dy, times = 1, gap = 50) {
       const pt = await ev('__rv.scrollerAt()')
       for (let k = 0; k < times; k++) {

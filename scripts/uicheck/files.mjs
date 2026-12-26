@@ -31,7 +31,7 @@ async function hurried(p, act, before) {
     await before()
     await p.ev('__rv.pause()')
     const r = await act()
-    if ((await p.ev('__rv.pause()')) < 650 || k === 4) return r
+    if ((await p.ev('__rv.pause()')) < 650 || k === 2) return r
     await p.key('Escape')
     await sleep(200)
   }
@@ -67,7 +67,7 @@ export const fileCases = {
     for (const [where, r] of [['ok', r1], ['no', r2]]) {
       for (const [count, gap] of [[2, 80], [2, 250], [2, 450], [14, 130]]) {
         let m = null
-        await hurried(p, () => m && p.click(m, count, gap), async () => (m = await deleteAt(p, mid(r))))
+        await hurried(p, () => m && p.burst(m, count, gap), async () => (m = await deleteAt(p, mid(r))))
         if (!m) {
           out.push({ name: 'files: the menu could be put there', ok: false, detail: j({ where, r }) })
           continue
@@ -98,7 +98,7 @@ export const fileCases = {
     const s = await p.state()
     for (const [k, [part, count, gap]] of [[0.1, 2, 250], [0.5, 2, 80], [0.95, 2, 250], [0.95, 2, 450], [0.5, 14, 130]].entries()) {
       let [pt, n] = [null, 0]
-      await hurried(p, () => p.click(pt, count, gap), async () => {
+      await hurried(p, () => p.burst(pt, count, gap), async () => {
         await p.ev('__rv.again()') // (refused at first again)
         await p.rightClick(await at(p, s.visibleNames[k]))
         await p.click(await p.ev('__rv.menuAt("削除")'))
@@ -164,7 +164,7 @@ export const fileCases = {
       }
     }
     // The move question, clicked in a hurry where its button is.
-    await hurried(p, async () => p.click(await p.ev('__rv.btnAt("ask-ok")'), 6, 120), async () => {
+    await hurried(p, async () => p.burst(await p.ev('__rv.btnAt("ask-ok")'), 6, 120), async () => {
       await asks.move()
       await sleep(100)
     })
