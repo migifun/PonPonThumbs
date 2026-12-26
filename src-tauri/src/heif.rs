@@ -260,14 +260,13 @@ fn top_meta<F: FnMut(u64, usize) -> io::Result<Vec<u8>>>(read: &mut F) -> io::Re
 /// small embedded preview at most); the dates sit in the first few hundred bytes.
 const MAX_EXIF_ITEM: u64 = 256 * 1024;
 
-/// Capture time from the `Exif` item (normalised like `crate::taken::exif`).
-/// `Ok(Some(""))`: the file was understood and has no date; `Ok(None)`: not a HEIF
-/// file we can read. In iPhone files the item sits right after `meta`, in blocks
-/// the thumbnail read has usually fetched already.
-pub fn exif_taken<F: FnMut(u64, usize) -> io::Result<Vec<u8>>>(read: &mut F) -> io::Result<Option<String>> {
+/// The `Exif` item: its bytes and where the TIFF header starts in them.
+/// `Ok(Some(None))`: a HEIF file without one; `Ok(None)`: not a HEIF file we can read.
+#[allow(clippy::type_complexity)]
+pub fn exif_item<F: FnMut(u64, usize) -> io::Result<Vec<u8>>>(read: &mut F) -> io::Result<Option<Option<(Vec<u8>, usize)>>> {
     let Some(meta) = top_meta(read)? else { return Ok(None) };
-    let Some(&(id, _)) = meta.items.iter().find(|(_, t)| t == b"Exif") else { return Ok(Some(String::new())) };
-    let Some((_, method, extents)) = meta.locs.iter().find(|(i, _, _)| *i == id) else { return Ok(Some(String::new())) };
+    let Some(&(id, _)) = meta.items.iter().find(|(_, t)| t == b"Exif") else { return Ok(Some(None)) };
+    let Some((_, method, extents)) = meta.locs.iter().find(|(i, _, _)| *i == id) else { return Ok(Some(None)) };
     let mut data = Vec::new();
     for e in extents {
         let want = e.length.min(MAX_EXIF_ITEM.saturating_sub(data.len() as u64));
@@ -279,16 +278,20 @@ pub fn exif_taken<F: FnMut(u64, usize) -> io::Result<Vec<u8>>>(read: &mut F) -> 
             1 => data.extend_from_slice(
                 meta.idat.get(e.offset as usize..e.offset.saturating_add(want).min(meta.idat.len() as u64) as usize).unwrap_or_default(),
             ),
-            _ => return Ok(Some(String::new())),
+            _ => return Ok(Some(None)),
         }
     }
     // The item starts with a 4-byte offset to the TIFF header (usually 6: after "Exif\0\0").
-    let Some(skip) = be32(&data, 0) else { return Ok(Some(String::new())) };
-    let start = 4usize.saturating_add(skip as usize);
-    if start >= data.len() {
-        return Ok(Some(String::new()));
-    }
-    Ok(Some(crate::thumb::tiff_taken(&data, start).unwrap_or_default()))
+    let start = be32(&data, 0).map_or(usize::MAX, |skip| 4usize.saturating_add(skip as usize));
+    Ok(Some((start < data.len()).then_some((data, start))))
+}
+
+/// Capture time from the `Exif` item (normalised like `crate::taken::exif`).
+/// `Ok(Some(""))`: the file was understood and has no date; `Ok(None)`: not a HEIF
+/// file we can read. In iPhone files the item sits right after `meta`, in blocks
+/// the thumbnail read has usually fetched already.
+pub fn exif_taken<F: FnMut(u64, usize) -> io::Result<Vec<u8>>>(read: &mut F) -> io::Result<Option<String>> {
+    Ok(exif_item(read)?.map(|x| x.and_then(|(data, start)| crate::thumb::tiff_taken(&data, start)).unwrap_or_default()))
 }
 
 /// Reads the HEIC thumbnail item and returns it as a small, self-contained HEIC file.

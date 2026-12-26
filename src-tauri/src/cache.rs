@@ -352,6 +352,35 @@ impl Cache {
         }
     }
 
+    /// A photo was moved: its thumbnail and capture time go with it (`was`, `now`: size
+    /// and time before and after), so nothing has to be read again.
+    pub fn move_file(&self, from: &str, to: &str, to_dir: &str, was: (u64, i64), now_: (u64, i64)) {
+        let mut c = self.write.lock().unwrap();
+        let Ok(tx) = c.transaction() else { return };
+        let bytes = |p: &str| tx.query_row("SELECT bytes FROM thumbs WHERE path=?", [p], |r| r.get::<_, i64>(0)).optional().ok().flatten();
+        let before = bytes(from).unwrap_or(0) + bytes(to).unwrap_or(0);
+        let longer = (to.len() as i64 - from.len() as i64) * 2;
+        let _ = tx.execute("DELETE FROM thumbs WHERE path=?", [to]);
+        let _ = tx.execute(
+            "UPDATE thumbs SET path=?1, dir=?2, size=?3, mtime=?4, bytes=bytes+?5 WHERE path=?6 AND size=?7 AND mtime=?8",
+            params![to, to_dir, now_.0 as i64, now_.1, longer, from, was.0 as i64, was.1],
+        );
+        let _ = tx.execute("DELETE FROM thumbs WHERE path=?", [from]); // (of another version)
+        let after = bytes(to).unwrap_or(0);
+        if tx.commit().is_ok() {
+            self.total.fetch_add(after - before, Ordering::Relaxed);
+        }
+    }
+
+    /// A photo was deleted.
+    pub fn remove_file(&self, path: &str) {
+        let c = self.write.lock().unwrap();
+        let old: Option<i64> = c.query_row("SELECT bytes FROM thumbs WHERE path=?", [path], |r| r.get(0)).optional().ok().flatten();
+        if let (Some(b), Ok(1)) = (old, c.execute("DELETE FROM thumbs WHERE path=?", [path])) {
+            self.total.fetch_sub(b, Ordering::Relaxed);
+        }
+    }
+
     /// Deletes the least recently viewed thumbnails (and old listings) until we are
     /// at 90% of the limit, in one transaction. The total is counted once before and
     /// once after (both from indexes); in between, the sizes of the deleted rows are
@@ -512,6 +541,29 @@ mod tests {
         assert_eq!(state_of(st.get("/x/zz.jpg"), None, None), ThumbState::Missing);
         assert_eq!(state_of(st.get("/x/a.jpg"), Some(11), Some(5)), ThumbState::Missing);
         assert_eq!(c.get_thumb("/x/a.jpg").unwrap(), b"abc");
+        assert_eq!(c.total_bytes(), exact_total(&c));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_moved_photo_keeps_its_thumbnail() {
+        let dir = tmp("move");
+        let c = Cache::open(&dir).unwrap();
+        let t = |path, d| NewThumb { path, dir: d, size: 10, mtime: 5, jpeg: Some(b"abc"), dur: Some(7), fver: None, taken: Some("2024-01-01 00:00:00") };
+        c.put_thumbs(&[t("/x/a.jpg", "/x"), t("/x/b.jpg", "/x"), t("/x/c.jpg", "/x"), t("/long/y/a.jpg", "/long/y")]);
+        // (the drive there keeps times in coarser steps)
+        c.move_file("/x/a.jpg", "/long/y/a.jpg", "/long/y", (10, 5), (10, 4));
+        assert_eq!(c.get_thumb("/long/y/a.jpg").unwrap(), b"abc");
+        assert!(c.get_thumb("/x/a.jpg").is_none());
+        let row = c.states_for_dir("/long/y");
+        assert_eq!(state_of(row.get("/long/y/a.jpg"), Some(10), Some(4)), ThumbState::Ready);
+        assert_eq!(c.extras_for_dir("/long/y")["/long/y/a.jpg"], (Some(7), Some("2024-01-01 00:00:00".into())));
+        // A thumbnail of another version of the file does not go along.
+        c.move_file("/x/b.jpg", "/long/y/b.jpg", "/long/y", (11, 5), (11, 5));
+        assert!(c.get_thumb("/x/b.jpg").is_none() && c.get_thumb("/long/y/b.jpg").is_none());
+        c.remove_file("/x/c.jpg");
+        c.remove_file("/x/none.jpg");
+        assert!(c.states_for_dir("/x").is_empty());
         assert_eq!(c.total_bytes(), exact_total(&c));
         std::fs::remove_dir_all(dir).ok();
     }
