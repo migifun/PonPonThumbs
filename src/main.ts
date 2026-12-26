@@ -2136,6 +2136,10 @@ async function selftest() {
   await firstScreen('jump to bottom')
   report('bottom')
   if (bad()) log('broken images present')
+  // (the jumps may have gone on into the folders after it: back to the folder opened)
+  const opened = sections[0]?.path ?? null
+  scroller.scrollTop = 0
+  for (let k = 0; k < 100 && cur !== opened; k++) await wait(20)
   if (dirs.length) {
     scroller.scrollTop = 0
     await wait(100)
@@ -2172,9 +2176,12 @@ selftest()
 /** Selection, preview, large view and labels, driven like a user would (never
  * opens anything in another app). Logged as "[ui] ..." lines. */
 async function selectionTest(log: (m: string) => Promise<unknown>, wait: (ms: number) => Promise<unknown>) {
-  if (!files.length) return
+  if (!curSec?.files.length) return
   scroller.scrollTop = 0
   await wait(300)
+  // (the folder of the list tested: the current one may change with the screen)
+  const files = [...(curSec?.files ?? [])]
+  if (!files.length) return
   const until = async (ok: () => boolean, ms: number) => {
     const t = performance.now()
     while (!ok() && performance.now() - t < ms) await wait(20)

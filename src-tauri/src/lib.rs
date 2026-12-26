@@ -188,6 +188,7 @@ async fn peek_folder(app: AppHandle, path: String, read: bool) -> Result<Option<
             let l = on_own_thread(move || listing::list_names_cancellable(&p, &AtomicBool::new(false)))
                 .await?
                 .map_err(|e| e.to_string())?;
+            eprintln!("[pv] listed {} for the photo list ({} dirs, {} images)", path, l.dirs.len(), l.files.len());
             (l, true)
         }
         None => return Ok(None),
