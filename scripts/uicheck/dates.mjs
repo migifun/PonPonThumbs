@@ -62,6 +62,9 @@ async function toAndFro(p, what) {
   return { name: `dates: nothing selected, headings to and fro (${what}): the photo on top stays, no drift`, ok: !bad.length, detail: JSON.stringify(bad.slice(0, 5)) }
 }
 
+/** Where the first heading of a folder is on screen (0: at the top). */
+const startOf = (p, dir) => p.ev(`Math.round(Math.min(...[...document.querySelectorAll('.sec-head')].filter((e) => e.dataset.folder === '/lib/${dir}').map((e) => e.getBoundingClientRect().top)) - document.getElementById('scroller').getBoundingClientRect().top)`)
+
 export const dateCases = {
   async daymix(p) {
     const out = []
@@ -159,6 +162,30 @@ export const dateCases = {
   },
   async daybroken(p) {
     return [await shortLast(p, 'a photo without a date to be had does not keep it waiting', 1, true)]
+  },
+
+  // At the start of a folder, nothing touched: it stays at the start when the photos
+  // go under their days (not with the first photo by name, wherever that goes).
+  async dayopen(p) {
+    await sleep(500)
+    const a = await p.state()
+    await p.ev('__rv.start()')
+    for (let k = 0; k < 100 && !(await p.state()).sticky.includes('月'); k++) await sleep(100)
+    await sleep(500)
+    const b = await p.state()
+    const y = await startOf(p, 'big')
+    return [{ name: 'dates: folder opened by day, nothing touched: still at its start once the dates are known', ok: a.headTop.big === 0 && y === 0 && b.sticky === '2024年8月1日（木）' && b.top === 'big/big-p102.jpg', detail: JSON.stringify([y, a.scrollTop, b.scrollTop, a.sticky, b.sticky, b.top]) }]
+  },
+  async daypress(p) {
+    await sleep(500)
+    const a = await p.state()
+    const seen = []
+    for (const g of ['day', 'folder', 'month', 'day', 'folder']) {
+      await p.click(await p.ev(`__rv.groupAt("${g}")`))
+      await sleep(150)
+      seen.push(await startOf(p, 'big'))
+    }
+    return [{ name: 'dates: headings changed at the start of a folder: still at its start', ok: a.headTop.big === 0 && seen.every((y) => y === 0), detail: JSON.stringify(seen) }]
   },
 
   // Nothing selected: the photo on top stays on screen, and back in the first order
