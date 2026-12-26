@@ -729,15 +729,17 @@ mod tests {
         std::fs::remove_dir_all(&d).ok();
         std::fs::create_dir_all(&d).unwrap();
         let cache = Cache::open(&d.join("cache")).unwrap();
+        let p = |n: &str| join("/b", n); // (the OS's separator)
+        let (done, bad) = (p("done.jpg"), p("bad.jpg"));
         cache.put_thumbs(&[
-            cache::NewThumb { path: "/b/done.jpg", dir: "/b", size: 1, mtime: 1, jpeg: Some(b"x"), dur: None, fver: None, taken: None },
-            cache::NewThumb { path: "/b/bad.jpg", dir: "/b", size: 1, mtime: 1, jpeg: None, dur: None, fver: None, taken: None },
+            cache::NewThumb { path: &done, dir: "/b", size: 1, mtime: 1, jpeg: Some(b"x"), dur: None, fver: None, taken: None },
+            cache::NewThumb { path: &bad, dir: "/b", size: 1, mtime: 1, jpeg: None, dur: None, fver: None, taken: None },
         ]);
-        let names = ["new.jpg", "done.jpg", "bad.jpg", "clip.mov", "../x.jpg", "a/b.jpg", "notes.txt"];
+        let names = ["new.jpg", "done.jpg", "bad.jpg", "clip.mov", "../x.jpg", "a/b.jpg", "a\\b.jpg", "notes.txt"];
         let (items, known) = shown_items(&cache, vec![ShownPart { dir: "/b".into(), names: names.iter().map(|n| n.to_string()).collect() }]);
-        let paths: Vec<_> = items.iter().map(|(dir, i)| (dir.as_str(), i.path.as_str(), i.kind)).collect();
-        assert_eq!(paths, [("/b", "/b/new.jpg", listing::Kind::Jpeg), ("/b", "/b/clip.mov", listing::Kind::Video)]);
-        assert_eq!(known, [("/b/done.jpg".to_string(), 1), ("/b/bad.jpg".to_string(), 2)]);
+        let paths: Vec<_> = items.iter().map(|(dir, i)| (dir.clone(), i.path.clone(), i.kind)).collect();
+        assert_eq!(paths, [("/b".to_string(), p("new.jpg"), listing::Kind::Jpeg), ("/b".to_string(), p("clip.mov"), listing::Kind::Video)]);
+        assert_eq!(known, [(done, 1), (bad, 2)]);
         std::fs::remove_dir_all(d).ok();
     }
 
