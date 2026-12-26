@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { anchorAt, cellY, layoutParts, moveAcross, nextPhotoFolder, partAt, partHeight, scrollForAnchor, type Geo, type Part } from './sections.ts'
+import { anchorAt, blocksOf, blockTops, cellsBetween, cellY, colOf, layoutParts, moveAcross, nextPhotoFolder, partAt, partHeight, scrollForAnchor, type Geo, type Part } from './sections.ts'
 
 const g: Geo = { cols: 4, rowH: 100, hdr: 30, pad: 10, emptyH: 34 }
 const part = (path: string, files: number, dirs = 0, ready = true): Part => ({ path, files, dirs, ready })
@@ -21,7 +21,7 @@ test('layout and finding the part at a height', () => {
   assert.equal(partAt(tops, 139), 0)
   assert.equal(partAt(tops, 140), 1)
   assert.equal(partAt(tops, 9999), 2)
-  assert.equal(cellY(140, 5, g), 140 + 30 + 100)
+  assert.equal(cellY(part('b', 5), 140, 5, g), 140 + 30 + 100)
 })
 
 test('a folder added above: the screen stays on the same photo', () => {
@@ -168,4 +168,52 @@ test('screen on a folder not read yet: it keeps to the folder below', () => {
   const y = scrollForAnchor(a, parts, after.tops, g)!
   assert.equal(after.tops[1] - y, before.tops[1] - st, 'same distance to d as before')
   assert.ok(y > after.tops[0] + 30 + 20 * 100, 'near the end of c, not its first photo')
+})
+
+// Headings by month or day inside a folder.
+const days: Part = { path: 'd', dirs: 0, files: 11, ready: true, groups: [5, 2, 4] }
+
+test('date headings: each starts a row of its own', () => {
+  assert.deepEqual(blocksOf(days), [{ from: 0, n: 5 }, { from: 5, n: 2 }, { from: 7, n: 4 }])
+  // 5 photos: 2 rows; 2 and 4: 1 row each
+  assert.deepEqual(blockTops(days, g), [0, 240, 380])
+  assert.equal(partHeight(days, g), 520)
+  assert.equal(cellY(days, 1000, 5, g), 1000 + 240 + 30, 'the next day does not share the row')
+  assert.deepEqual([4, 5, 6, 7].map((c) => colOf(days, c, g)), [0, 0, 1, 0])
+  // Subfolder tiles of the folder opened: under the folder's own heading.
+  assert.deepEqual(blocksOf({ ...days, dirs: 2 }).map((b) => b.from), [0, 2, 7, 9])
+  assert.deepEqual(blocksOf({ ...days, files: 0, groups: [] }), [{ from: 0, n: 0 }])
+})
+
+test('date headings: the cells on screen', () => {
+  assert.deepEqual(cellsBetween(days, g, 140, 300), [[4, 4], [5, 6]])
+  assert.deepEqual(cellsBetween(days, g, 0, 5000), [[0, 4], [5, 6], [7, 10]])
+  assert.deepEqual(cellsBetween(part('a', 9), g, 0, 50), [[0, 3]])
+})
+
+test('date headings: the screen stays where it was', () => {
+  const parts = [part('a', 4), days]
+  const { tops } = layoutParts(parts, g)
+  for (const off of [5, 60, 170, 245, 300, 385, 450]) {
+    const a = anchorAt(parts, tops, g, tops[1] + off)!
+    assert.equal(scrollForAnchor(a, parts, tops, g), tops[1] + off, `at ${off}`)
+    const more = [part('x', 30), ...parts]
+    const l = layoutParts(more, g)
+    assert.equal(scrollForAnchor(a, more, l.tops, g), l.tops[2] + off, `at ${off}, a folder added above`)
+  }
+})
+
+test('date headings: arrow keys go on under the next heading', () => {
+  const parts = [part('a', 4), days, part('b', 3)]
+  const mv = (pt: number, f: number, k: string) => moveAcross(parts, { part: pt, file: f }, k, 4)
+  assert.deepEqual(mv(1, 1, 'ArrowDown'), { part: 1, file: 4 }, 'shorter last row')
+  assert.deepEqual(mv(1, 4, 'ArrowDown'), { part: 1, file: 5 })
+  assert.deepEqual(mv(1, 6, 'ArrowDown'), { part: 1, file: 8 }, 'same column')
+  assert.deepEqual(mv(1, 10, 'ArrowDown'), { part: 2, file: 2 }, 'the next folder, nearest column')
+  assert.deepEqual(mv(1, 8, 'ArrowUp'), { part: 1, file: 6 })
+  assert.deepEqual(mv(1, 6, 'ArrowUp'), { part: 1, file: 4 })
+  assert.deepEqual(mv(2, 1, 'ArrowUp'), { part: 1, file: 8 })
+  assert.deepEqual(mv(1, 1, 'ArrowUp'), { part: 0, file: 1 })
+  assert.deepEqual(mv(1, 4, 'ArrowRight'), { part: 1, file: 5 })
+  assert.deepEqual(moveAcross([{ ...days, dirs: 1 }], { part: 0, file: 0 }, 'ArrowUp', 4), null, 'subfolder tiles above')
 })

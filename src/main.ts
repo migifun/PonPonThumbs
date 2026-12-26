@@ -8,7 +8,8 @@ import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { dateLabel, formatDuration, type DateLabel } from './format.ts'
 import { ClickPairs } from './clicks.ts'
 import { clampSide, previewHeight, PV_MIN, PV_RATIO, PV_ROOM, storedNumber } from './layout.ts'
-import { anchorAt, cellY, layoutParts, moveAcross, nextPhotoFolder, partAt, scrollForAnchor, type Anchor, type Geo, type Known, type Part } from './sections.ts'
+import { anchorAt, blockOfCell, blocksOf, blockTops, cellsBetween, cellY, colOf, layoutParts, moveAcross, nextPhotoFolder, partAt, scrollForAnchor, type Anchor, type Geo, type Known, type Part } from './sections.ts'
+import { groupByDate, settled, type Group, type GroupMode } from './dategroups.ts'
 import { CacheStatusStore, type CacheStatus } from './cachestatus.ts'
 import { baseName, isUnder, join, looksLikeMediaFile, parentOf } from './paths.ts'
 import { heicNotice, storeFailedText, storeLabel, type HeicSupport } from './heicnotice.ts'
@@ -70,6 +71,8 @@ let early: { kind: 'listing' | 'thumbs' | 'confirmed' | 'error' | 'dates'; paylo
 let sel: string | null = null
 /** label under the tiles */
 let labelMode: 'name' | 'date' = localStorage.getItem('label') === 'date' ? 'date' : 'name'
+/** what the headings stand for: folders, or the months / days of the photos in them */
+let groupMode: GroupMode = (['month', 'day'] as const).find((m) => m === localStorage.getItem('group')) ?? 'folder'
 /** capture times of old thumbnails are being looked up (see fill_dates) */
 let datesPending = false
 
@@ -89,9 +92,9 @@ let cols = 1
 let cellW = tileW
 let rowH = tileW + LABEL
 /** Something on screen in the photo list: a tile (cell = its place in its folder's
- * part: subfolders first, then photos), a folder heading (-1) or a line that
+ * part: subfolders first, then photos), a heading (-1, of block `block`) or a line that
  * stands for a folder's contents (-2: being read, could not be read, no photos). */
-type Shown = { el: HTMLDivElement; sec: Section; cell: number }
+type Shown = { el: HTMLDivElement; sec: Section; cell: number; block: number }
 const rendered = new Map<string, Shown>()
 
 function thumbUrl(f: FileInfo) {
@@ -116,8 +119,20 @@ type Section = {
   path: string
   /** full paths of its subfolders */
   dirs: string[]
+  /** in the order shown (by month or day: under their headings, see `arrange`) */
   files: FileInfo[]
+  /** where each is in `files` */
   index: Map<string, number>
+  /** in the order of the folder (as listed; what the backend counts by) */
+  list: FileInfo[]
+  /** headings by month or day; null: one heading for the folder */
+  groups: Group[] | null
+  /** shown by month or day once (it does not go back while more dates are read) */
+  grouped: boolean
+  /** capture times missing from the cache were looked up (see fill_dates) */
+  looked: boolean
+  /** ...or are still to be asked for (the current folder: see `maybeFillDates`) */
+  toLook: boolean
   /** pending: contents not known yet; error: could not be read */
   state: 'pending' | 'ready' | 'error'
   message: string
@@ -133,14 +148,16 @@ type Section = {
   triedAt: number
   away: boolean
 }
-const HDR = 30
+/** height of a heading (style.css: #sticky) and the room above the next one */
+const HDR = 46
+const SEC_GAP = 28
 const EMPTY_H = 34
 let sections: Section[] = []
 /** the folder with the backend session (`cur`, `dirs`, `files`, `index` are its) */
 let curSec: Section | null = null
 
 function newSection(path: string, opened = false): Section {
-  return { path, dirs: [], files: [], index: new Map(), state: 'pending', message: '', loading: false, cached: null, top: 0, height: 0, opened, triedAt: 0, away: false }
+  return { path, dirs: [], files: [], index: new Map(), list: [], groups: null, grouped: false, looked: false, toLook: true, state: 'pending', message: '', loading: false, cached: null, top: 0, height: 0, opened, triedAt: 0, away: false }
 }
 
 function sectionOf(folder: string | null): Section | undefined {
@@ -159,8 +176,10 @@ function fileOf(path: string | null): FileInfo | undefined {
   return at && at.sec.files[at.i]
 }
 
-const geo = (): Geo => ({ cols, rowH, hdr: HDR, pad: PAD, emptyH: EMPTY_H })
-const partOf = (s: Section): Part => ({ path: s.path, dirs: s.dirs.length, files: s.files.length, ready: s.state === 'ready' })
+const geo = (): Geo => ({ cols, rowH, hdr: HDR, pad: SEC_GAP, emptyH: EMPTY_H })
+const partOf = (s: Section): Part => ({ path: s.path, dirs: s.dirs.length, files: s.files.length, ready: s.state === 'ready', groups: s.groups?.map((g) => g.n) })
+/** Top of a tile in the list. */
+const tileY = (s: Section, cell: number) => cellY(partOf(s), s.top, cell, geo())
 const tops = () => sections.map((s) => s.top)
 const tileKey = (s: Section, cell: number) => `${s.path}\n${cell}`
 
@@ -187,6 +206,15 @@ function remember(out: PeekOut) {
 let progTop = 0
 function setScroll(y: number) {
   scroller.scrollTop = y
+  progTop = scroller.scrollTop
+  switchAt = null
+}
+/** Scrolled by the user (not to a position set here)? Then the current folder
+ * follows the screen again. */
+function noticeScroll() {
+  if (Math.abs(scroller.scrollTop - progTop) <= 1) return
+  pinned = false
+  switchAt = null
   progTop = scroller.scrollTop
 }
 /** The current folder was chosen (opened, clicked in the folder list, a photo of
@@ -234,17 +262,121 @@ function layout() {
 }
 let contentH = 0
 
+/** Where the screen is, and the photo there: if that photo gets another place (its
+ * date was read, a photo above it went), the screen goes with it. */
+type Kept = Anchor & { photo?: string; dy?: number }
+/** dy: what is that far below the top of the screen. */
+function keepAt(dy = 0): Kept | null {
+  const a: Kept | null = anchorAt(sections.map(partOf), tops(), geo(), scroller.scrollTop + dy)
+  if (a) a.dy = dy
+  const s = a && a.cell !== null ? sectionOf(a.path) : undefined
+  if (a && s) a.photo = s.files[a.cell! - s.dirs.length]?.path
+  return a
+}
+function followPhoto(a: Kept) {
+  const at = a.photo === undefined ? undefined : findFile(a.photo)
+  if (!at || at.sec.path !== a.path) return
+  const cell = at.i + at.sec.dirs.length
+  if (a.head) {
+    // It was the first under a heading. Not any more: it stays where it was on screen.
+    const blocks = blocksOf(partOf(at.sec))
+    if (blocks[blockOfCell(blocks, cell)].from !== cell) {
+      a.head = false
+      a.frac = (a.off - HDR) / rowH
+    }
+  }
+  a.cell = cell
+}
+
+/** Puts a folder's photos under the headings chosen. By month or day, a folder is
+ * shown in its own order, under one heading, until the dates of all its photos are
+ * known, and then changes once: photos do not wander off one by one while someone
+ * looks at them. Photos that come later wait under a heading of their own. */
+function arrange(s: Section) {
+  const wait = !s.grouped && !s.list.every((f) => settled(f, s.looked))
+  if (groupMode === 'folder' || s.state !== 'ready' || wait) {
+    s.files = s.list
+    s.groups = null
+  } else {
+    const r = groupByDate(s.list, groupMode, s.looked)
+    s.files = r.files
+    s.groups = r.groups
+    s.grouped = true
+  }
+  s.index = new Map(s.files.map((f, i) => [f.path, i]))
+  if (s === curSec) {
+    files = s.files
+    index = s.index
+  }
+}
+
+/** Dates of a folder's photos came in: under their headings now, if that was all. */
+function datesCame(s: Section) {
+  if (groupMode === 'folder' || s.state !== 'ready' || !s.list.every((f) => settled(f, s.looked))) return
+  if (s.groups) {
+    const r = groupByDate(s.list, groupMode, s.looked)
+    if (r.files.every((f, i) => f === s.files[i]) && r.groups.map((g) => g.key + g.n).join() === s.groups.map((g) => g.key + g.n).join()) return
+  }
+  rearrange([s])
+}
+
+/** Where the screen was when the headings changed. Kept until the screen goes
+ * elsewhere: taken anew at each change, the photo at the start of the top row would be
+ * another one each time, and the screen would wander off a row at a time. */
+let switchAt: Kept | null = null
+
+/** The headings of these folders change; the photo selected, if on screen, else the
+ * one at the top, stays where it is. */
+function rearrange(list: Section[]) {
+  noticeScroll()
+  const at = sel === null ? undefined : findFile(sel)
+  let fixed: { path: string; dy: number } | null = null
+  if (at && at.sec.state === 'ready') {
+    const dy = tileY(at.sec, at.i + at.sec.dirs.length) - scroller.scrollTop
+    if (dy + rowH > HDR && dy < scroller.clientHeight) fixed = { path: sel!, dy }
+  }
+  if (fixed || (switchAt && !sectionOf(switchAt.path))) switchAt = null
+  if (!fixed && !switchAt) {
+    // At the start of a folder: that is what stays. Else the first row at least half in
+    // view (the one above it is behind the heading).
+    const a = keepAt()
+    switchAt = a?.cell === null ? a : keepAt(HDR + GAP + (rowH - GAP) / 2)
+  }
+  relayout(() => {
+    for (const s of list) {
+      dropRendered(s)
+      arrange(s)
+    }
+  }, switchAt)
+  const now = fixed && findFile(fixed.path)
+  if (!fixed || !now) return
+  const y = Math.max(0, tileY(now.sec, now.i + now.sec.dirs.length) - fixed.dy)
+  if (Math.abs(y - scroller.scrollTop) > 0.5) {
+    if (pinned) {
+      tail = tailFor(y)
+      spacer.style.height = `${contentH + tail}px`
+    }
+    setScroll(y)
+    render()
+  }
+}
+
 /** Lays the list out again (sizes or contents changed, folders added) keeping what
  * is on screen where it is: a folder added or read above does not move the view,
- * nor does a change in the number of columns. */
-function relayout(change?: () => void) {
-  const a = (colDragging && dragAnchor) || anchorAt(sections.map(partOf), tops(), geo(), scroller.scrollTop)
+ * nor does a change in the number of columns. `at`: what to keep, if not what is at
+ * the top now. */
+function relayout(change?: () => void, at: Kept | null = null) {
+  noticeScroll()
+  const kept = switchAt // (what is on screen stays: still good after this)
+  const a = (colDragging && dragAnchor) || (at ? { ...at } : keepAt())
   if (colDragging && a) dragAnchor = a
   change?.()
   layout()
   if (a) {
-    const y = scrollForAnchor(a, sections.map(partOf), tops(), geo())
-    if (y !== null) {
+    followPhoto(a)
+    const at = scrollForAnchor(a, sections.map(partOf), tops(), geo())
+    if (at !== null) {
+      const y = Math.max(0, at - (a.dy ?? 0))
       // Room below for the screen to stay where it is (it shrinks as it can; once
       // the user has scrolled, it does not grow).
       const t = pinned ? tailFor(y) : Math.min(tail, tailFor(y))
@@ -255,6 +387,8 @@ function relayout(change?: () => void) {
       if (Math.abs(y - scroller.scrollTop) > 0.5) setScroll(y)
     }
   }
+  progTop = scroller.scrollTop // (also where a shorter list put the screen)
+  switchAt = kept
   for (const r of rendered.values()) place(r)
   render()
 }
@@ -283,16 +417,12 @@ function fillSection(s: Section, dirNames: string[], list: FileInfo[]) {
     known.set(s.path, { kids: all, photos: list.length })
     peeked.set(s.path, { path: s.path, dirs: dirNames, files: list, read: false })
     s.dirs = s.opened ? all : [] // (the others' subfolders follow them in the list)
-    s.files = list
-    s.index = new Map(list.map((f, i) => [f.path, i]))
+    s.list = list
     s.state = 'ready'
     s.message = ''
     s.cached = true
-    if (s === curSec) {
-      dirs = s.dirs
-      files = s.files
-      index = s.index
-    }
+    if (s === curSec) dirs = s.dirs
+    arrange(s)
   })
 }
 
@@ -507,7 +637,7 @@ function followTarget(): Section | undefined {
   const top = scroller.scrollTop
   const at = sel === null ? undefined : findFile(sel)
   if (at && at.sec.state === 'ready') {
-    const y = cellY(at.sec.top, at.i + at.sec.dirs.length, geo())
+    const y = tileY(at.sec, at.i + at.sec.dirs.length)
     if (y + rowH > top + HDR && y < top + scroller.clientHeight) return at.sec
   }
   return sections[partAt(tops(), top + HDR)]
@@ -531,39 +661,64 @@ function queueRender() {
   if (!renderQueued) renderQueued = window.setTimeout(() => ((renderQueued = 0), render()), 0)
 }
 
-/** The heading of the folder at the top stays on top. */
+/** The heading of what is at the top stays on top. */
 const sticky = $<HTMLDivElement>('sticky')
-let stickyFor: Section | null = null
+let stickyKey = ''
 function updateSticky() {
   if (!sections.length) {
     sticky.hidden = true
-    stickyFor = null
+    stickyKey = ''
     return
   }
   sticky.hidden = false
   const top = scroller.scrollTop
   const k = partAt(tops(), top)
   const s = sections[k]
-  if (s !== stickyFor || sticky.dataset.n !== String(s.files.length) + s.state) {
-    stickyFor = s
-    sticky.dataset.n = String(s.files.length) + s.state
-    sticky.replaceChildren(...headingParts(s))
+  const bt = blockTops(partOf(s), geo())
+  const j = partAt(bt, top - s.top)
+  const key = `${s.path}\n${j}\n${s.files.length}${s.state}\n${s.groups?.[j]?.key}\n${groupMode}${s.groups?.length}`
+  if (key !== stickyKey) {
+    stickyKey = key
+    sticky.replaceChildren(...headingParts(s, j))
     sticky.title = s.path
   }
   // The next heading pushes it up.
-  const next = sections[k + 1]
-  const push = next ? Math.min(0, next.top - top - HDR) : 0
+  const next = j + 1 < bt.length ? s.top + bt[j + 1] : sections[k + 1]?.top
+  const push = next === undefined ? 0 : Math.min(0, next - top - HDR)
   sticky.style.transform = push ? `translateY(${push}px)` : ''
 }
 
-function headingParts(s: Section): Node[] {
-  const name = document.createElement('span')
-  name.className = 'nm'
-  name.textContent = baseName(s.path)
-  const n = document.createElement('span')
-  n.className = 'n'
-  n.textContent = s.state === 'ready' && s.files.length ? `${s.files.length}枚` : ''
-  return [csMark(s.path), name, n]
+/** A heading: the folder and how many photos, or the month / day, how many, and
+ * the folder they are in. */
+function headingParts(s: Section, block: number): Node[] {
+  const span = (cls: string, text: string) => {
+    const e = document.createElement('span')
+    e.className = cls
+    e.textContent = text
+    return e
+  }
+  // (By month or day the subfolder tiles, if any, come first, under the folder's name.)
+  const g = s.groups?.[block - (s.dirs.length ? 1 : 0)]
+  if (g) return [span('nm', g.title), span('n', `${g.n}枚`), span('in', baseName(s.path))]
+  const out: Node[] = [csMark(s.path), span('nm', baseName(s.path))]
+  if (s.state === 'ready' && s.files.length) {
+    out.push(span('n', `${s.files.length}枚`))
+    if (groupMode !== 'folder' && !s.groups) out.push(span('in', '日付を読んでいます…（終わると日付で分けます）'))
+  }
+  return out
+}
+
+/** A video without a picture (not made yet, or none to be had): plainly a video. */
+function videoPlaceholder(f: FileInfo): HTMLDivElement {
+  const el = document.createElement('div')
+  el.className = 'ph vph'
+  const play = document.createElement('span')
+  play.className = 'play'
+  play.textContent = '▶'
+  const text = document.createElement('span')
+  text.textContent = f.state === 0 ? '動画（絵を準備中）' : f.size === 0 ? '動画（中身が空）' : '動画（絵なし）'
+  el.append(play, text)
+  return el
 }
 
 function fillBox(el: HTMLDivElement, box: HTMLDivElement, f: FileInfo) {
@@ -577,12 +732,7 @@ function fillBox(el: HTMLDivElement, box: HTMLDivElement, f: FileInfo) {
       img.draggable = false
       img.src = thumbUrl(f)
       box.append(img)
-    } else {
-      const ph = document.createElement('div')
-      ph.className = 'ph vph'
-      ph.textContent = '▶'
-      box.append(ph)
-    }
+    } else box.append(videoPlaceholder(f))
     const badge = document.createElement('div')
     badge.className = 'vbadge'
     badge.textContent = f.dur !== null ? `▶ ${formatDuration(f.dur)}` : '▶'
@@ -611,9 +761,10 @@ function fillBox(el: HTMLDivElement, box: HTMLDivElement, f: FileInfo) {
 const takenReading = new Set<string>()
 
 function dateOf(f: FileInfo): DateLabel {
-  // Capture time not known yet: read for the current folder (datesPending), the
-  // other folders' only once they are the current one (so "…", not "unknown").
-  const notYet = f.taken === null && (datesPending || parentOf(f.path) !== cur)
+  // Capture time not known yet: being read (datesPending), or in another folder,
+  // whose turn comes (so "…", not "unknown").
+  const dir = parentOf(f.path)
+  const notYet = f.taken === null && (dir === cur ? datesPending : !sectionOf(dir)?.looked)
   return dateLabel(f.taken, f.mtime, f.state === 0 || notYet || takenReading.has(f.path))
 }
 
@@ -641,6 +792,8 @@ function readTaken(f: FileInfo) {
       takenWanted = null
       takenReading.delete(f.path)
     }
+    const s = sectionOf(parentOf(f.path))
+    if (taken !== null && s) datesCame(s)
     refreshLabels()
     preview.refreshMeta()
     viewer.refreshMeta()
@@ -700,13 +853,13 @@ function makeTile(s: Section, cell: number): HTMLDivElement {
   return el
 }
 
-function makeHeading(s: Section): HTMLDivElement {
+function makeHeading(s: Section, block: number): HTMLDivElement {
   const el = document.createElement('div')
   el.className = 'sec-head'
-  el.dataset.k = `${s.path}\n#h`
+  el.dataset.k = `${s.path}\n#h${block}`
   el.dataset.folder = s.path
   el.title = s.path
-  el.append(...headingParts(s))
+  el.append(...headingParts(s, block))
   return el
 }
 
@@ -725,13 +878,14 @@ function place(r: Shown) {
   if (cell < 0) {
     el.style.width = `${scroller.clientWidth - PAD * 2}px`
     el.style.height = `${cell === -1 ? HDR : sec.state === 'ready' ? EMPTY_H : rowH}px`
-    el.style.transform = `translate(${PAD}px, ${cell === -1 ? sec.top : sec.top + HDR}px)`
+    const y = cell === -1 ? sec.top + (blockTops(partOf(sec), geo())[r.block] ?? 0) : sec.top + HDR
+    el.style.transform = `translate(${PAD}px, ${y}px)`
     return
   }
-  const c = cell % cols
+  const c = colOf(partOf(sec), cell, geo())
   el.style.width = `${cellW}px`
   ;(el.firstChild as HTMLDivElement).style.height = `${cellW - 8}px`
-  el.style.transform = `translate(${PAD + c * (cellW + GAP)}px, ${cellY(sec.top, cell, geo())}px)`
+  el.style.transform = `translate(${PAD + c * (cellW + GAP)}px, ${tileY(sec, cell)}px)`
 }
 
 let lastVisible = ''
@@ -743,25 +897,28 @@ function render() {
   const hi = top + h + 3 * rowH
   const want = new Set<string>()
   const frag = document.createDocumentFragment()
-  const add = (key: string, sec: Section, cell: number, make: () => HTMLDivElement) => {
+  const add = (key: string, sec: Section, cell: number, make: () => HTMLDivElement, block = 0) => {
     want.add(key)
     if (rendered.has(key)) return
-    const r = { el: make(), sec, cell }
+    const r = { el: make(), sec, cell, block }
     place(r)
     rendered.set(key, r)
     frag.append(r.el)
   }
   for (const s of sections) {
     if (s.top + s.height < lo || s.top > hi) continue
-    add(`${s.path}\n#h`, s, -1, () => makeHeading(s))
+    const part = partOf(s)
+    blockTops(part, geo()).forEach((y, b) => {
+      if (!b || (s.top + y + HDR >= lo && s.top + y <= hi)) add(`${s.path}\n#h${b}`, s, -1, () => makeHeading(s, b), b)
+    })
     const n = s.dirs.length + s.files.length
     if (s.state !== 'ready' || !n) {
       add(`${s.path}\n#n`, s, -2, () => makeNote(s))
       continue
     }
-    const r0 = Math.max(0, Math.floor((lo - s.top - HDR) / rowH))
-    const r1 = Math.floor((hi - s.top - HDR) / rowH)
-    for (let c = r0 * cols; c <= Math.min(n - 1, (r1 + 1) * cols - 1); c++) add(tileKey(s, c), s, c, () => makeTile(s, c))
+    for (const [from, to] of cellsBetween(part, geo(), lo - s.top, hi - s.top)) {
+      for (let c = from; c <= to; c++) add(tileKey(s, c), s, c, () => makeTile(s, c))
+    }
   }
   for (const [k, r] of rendered) {
     if (!want.has(k)) {
@@ -776,8 +933,15 @@ function render() {
     growSections()
     loadVisible()
     followScroll()
+    fillNext()
   }
   updateEmpty()
+}
+
+/** The photos of a folder between two heights of the list. */
+function filesBetween(s: Section, y0: number, y1: number): FileInfo[] {
+  const d = s.dirs.length
+  return cellsBetween(partOf(s), geo(), y0 - s.top, y1 - s.top).flatMap(([a, b]) => s.files.slice(Math.max(0, a - d), Math.max(0, b + 1 - d)))
 }
 
 /** Photos of the other folders on screen without a thumbnail: the backend makes
@@ -794,13 +958,7 @@ function tellShown() {
   const parts: { dir: string; names: string[] }[] = []
   for (const s of sections) {
     if (s === curSec || s.state !== 'ready' || !s.files.length || s.top > bottom || s.top + s.height < top) continue
-    const r0 = Math.max(0, Math.floor((top - s.top - HDR) / rowH))
-    const r1 = Math.floor((bottom - s.top - HDR) / rowH)
-    const names: string[] = []
-    for (let c = Math.max(s.dirs.length, r0 * cols); c <= Math.min(s.dirs.length + s.files.length - 1, (r1 + 1) * cols - 1); c++) {
-      const f = s.files[c - s.dirs.length]
-      if (f.state === 0) names.push(f.name) // (videos too: their frame)
-    }
+    const names = filesBetween(s, top, bottom).flatMap((f) => (f.state === 0 ? [f.name] : [])) // (videos too: their frame)
     if (names.length) parts.push({ dir: s.path, names })
   }
   const key = `${gen}|${JSON.stringify(parts)}`
@@ -839,17 +997,25 @@ function tellVisible() {
   const s = curSec
   if (!s || s.state !== 'ready' || !files.length || colDragging) return
   const top = scroller.scrollTop
-  const firstRow = Math.floor((top - s.top - HDR) / rowH)
-  const lastRow = Math.floor((top + scroller.clientHeight - s.top - HDR) / rowH)
-  const vFirst = Math.max(0, firstRow * cols - dirs.length)
-  const vLast = Math.min(files.length - 1, (lastRow + 1) * cols - 1 - dirs.length)
-  if (vLast < 0 || vFirst > files.length - 1) return // not on screen
+  let shown = filesBetween(s, top, top + scroller.clientHeight)
+  if (!shown.length) return // not on screen
+  // The backend counts in the order of the folder. By month or day the photos on
+  // screen may be far apart there: those still to be made are what matters.
+  if (s.groups && shown.some((f) => f.state === 0)) shown = shown.filter((f) => f.state === 0)
+  const want = new Set(shown)
+  let vFirst = -1
+  let vLast = -1
+  s.list.forEach((f, i) => {
+    if (!want.has(f)) return
+    if (vFirst < 0) vFirst = i
+    vLast = i
+  })
   const key = `${gen}:${vFirst}:${vLast}`
   if (key === lastVisible) return
   lastVisible = key
   clearTimeout(visTimer)
   const g = gen
-  visTimer = window.setTimeout(() => invoke('set_visible', { gen: g, first: vFirst, last: Math.max(vFirst, vLast) }), 30)
+  visTimer = window.setTimeout(() => invoke('set_visible', { gen: g, first: vFirst, last: vLast }), 30)
 }
 
 function resetGrid() {
@@ -857,6 +1023,7 @@ function resetGrid() {
   rendered.clear()
   lastVisible = ''
   lastShown = ''
+  switchAt = null
   tail = 0
   ends.clear()
   for (const el of seekMarks.values()) el.hidden = true
@@ -865,17 +1032,13 @@ function resetGrid() {
 
 let raf = 0
 scroller.addEventListener('scroll', () => {
-  // Scrolled by the user (not to a position set here): the current folder follows the screen again.
-  if (Math.abs(scroller.scrollTop - progTop) > 1) {
-    pinned = false
-    progTop = scroller.scrollTop
-  }
+  noticeScroll()
   if (!raf) raf = requestAnimationFrame(() => ((raf = 0), render()))
 })
 /** the left column's width is being dragged (the backend hears where we are once, at the end) */
 let colDragging = false
 /** where the screen was when that drag started */
-let dragAnchor: Anchor | null = null
+let dragAnchor: Kept | null = null
 let resizeRaf = 0
 new ResizeObserver(() => {
   cancelAnimationFrame(resizeRaf)
@@ -959,7 +1122,7 @@ function select(path: string | null, scroll = false) {
 function ensureVisible(path: string) {
   const at = findFile(path)
   if (!at) return
-  const y = cellY(at.sec.top, at.i + at.sec.dirs.length, geo())
+  const y = tileY(at.sec, at.i + at.sec.dirs.length)
   if (y - HDR < scroller.scrollTop) setScroll(y - HDR)
   else if (y + rowH > scroller.scrollTop + scroller.clientHeight) setScroll(y + rowH - scroller.clientHeight + PAD)
 }
@@ -974,8 +1137,9 @@ function moveSelection(key: string) {
     for (let k = partAt(tops(), top + HDR); k < sections.length; k++) {
       const s = sections[k]
       if (s.state !== 'ready' || !s.files.length) continue
-      const row = Math.max(0, Math.floor((top + HDR - s.top - HDR) / rowH))
-      select(s.files[Math.min(s.files.length - 1, Math.max(0, row * cols - s.dirs.length))].path, true)
+      const first = filesBetween(s, top + HDR, s.top + s.height)[0]
+      if (!first) continue
+      select(first.path, true)
       return
     }
     return
@@ -1005,24 +1169,73 @@ function refreshLabels() {
 }
 
 /** Old thumbnails (from before capture times were kept) get theirs looked up, once
- * the folder's thumbnails are done. Only when the times are shown. */
+ * the current folder's thumbnails are done. Only when the times are shown. The other
+ * folders on screen follow, one after another (a short last folder never becomes the
+ * current one). */
 function maybeFillDates() {
-  if (labelMode !== 'date' || !cur || !gen) return
-  if (!files.some((f) => f.taken === null && f.state !== 0)) return
-  datesPending = true
-  refreshLabels()
-  invoke('fill_dates', { gen, path: cur }).catch(() => {})
+  if (curSec && !(filling?.gen === gen && filling.path === cur)) curSec.toLook = true
+  fillNext()
+}
+/** the folder whose capture times are being looked up */
+let filling: { gen: number; path: string } | null = null
+function fillNext() {
+  if ((labelMode !== 'date' && groupMode === 'folder') || !curSec || !gen) return
+  if (filling) {
+    if (filling.gen === gen) return
+    // (Stopped when the current folder changed: its turn comes again.)
+    const s = sectionOf(filling.path)
+    if (s && s !== curSec) s.toLook = true
+    filling = null
+  }
+  const top = scroller.scrollTop
+  const bottom = top + scroller.clientHeight
+  const wants = (s: Section) => s.toLook && s.state === 'ready' && s.list.some((f) => f.taken === null && f.state !== 0)
+  const s = wants(curSec) ? curSec : sections.find((s) => s !== curSec && s.top <= bottom && s.top + s.height >= top && wants(s))
+  if (!s) return
+  s.toLook = false
+  const mine = (filling = { gen, path: s.path })
+  if (s === curSec) {
+    datesPending = true
+    refreshLabels()
+  }
+  invoke('fill_dates', mine).catch(() => {
+    if (filling === mine) filling = null
+  })
 }
 
-function handleDates(d: { gen: number; items: [string, string][]; done?: boolean }) {
+function handleDates(d: { gen: number; path: string; items: [string, string][]; done?: boolean }) {
+  const s = sectionOf(d.path)
   for (const [path, taken] of d.items) {
-    const i = index.get(path)
-    if (i !== undefined) files[i].taken = taken
+    const i = s?.index.get(path)
+    const f = i === undefined ? null : s!.files[i]
+    if (f && f.taken === null && f.state !== 0) f.taken = taken // (state 0: its thumbnail brings it)
   }
-  if (d.done) datesPending = false
+  if (d.done) {
+    filling = null
+    if (d.path === cur) datesPending = false
+    if (s) s.looked = true
+  }
+  if (s) datesCame(s)
+  if (d.done) fillNext()
   refreshLabels()
   preview.refreshMeta()
 }
+
+// What the headings stand for. Remembered.
+const groupEl = $<HTMLDivElement>('group')
+function updateGroupButtons() {
+  for (const b of groupEl.querySelectorAll('button')) b.setAttribute('aria-pressed', String(b.dataset.g === groupMode))
+}
+updateGroupButtons()
+groupEl.addEventListener('click', (e) => {
+  const m = (e.target as HTMLElement).closest('button')?.dataset.g as GroupMode | undefined
+  if (!m || m === groupMode) return
+  groupMode = m
+  save('group', m)
+  updateGroupButtons()
+  rearrange(sections)
+  maybeFillDates()
+})
 
 const zoom = $<HTMLInputElement>('zoom')
 zoom.value = String(tileW)
@@ -1102,10 +1315,11 @@ let heicSupport: Promise<HeicSupport> | null = null
 
 async function maybeShowHeicNotice(list: FileInfo[]) {
   if (heicNoticeDone) return
+  const path = cur
   heicSupport ??= invoke<HeicSupport>('heic_support').catch(() => ({ status: 'unsupported' as const, detail: '', code: '' }))
   const support = await heicSupport
   // The user may have moved to another folder while the check was running.
-  if (list !== files || heicNoticeDone) return
+  if (path !== cur || heicNoticeDone) return
   const n = heicNotice(support, list.map((f) => f.name))
   if (!n) return
   heicNoticeDone = true
@@ -1144,6 +1358,7 @@ function applyResult(f: FileInfo, t: ThumbItem) {
 
 function handleThumbs(t: ThumbsOut) {
   if (t.gen !== gen) return
+  const touched = new Set<Section>()
   for (const item of t.items) {
     lateStates.set(item[0], item)
     // (also photos of other folders on screen, see tellShown)
@@ -1151,6 +1366,7 @@ function handleThumbs(t: ThumbsOut) {
     if (!at) continue
     const f = at.sec.files[at.i]
     applyResult(f, item)
+    touched.add(at.sec)
     const el = rendered.get(tileKey(at.sec, at.i + at.sec.dirs.length))?.el
     if (el) {
       fillBox(el, el.firstChild as HTMLDivElement, f)
@@ -1163,6 +1379,7 @@ function handleThumbs(t: ThumbsOut) {
     if (item[0] === sel) preview.update(f)
     viewer.update(item[0])
   }
+  touched.forEach(datesCame)
   updateStatus()
   csRefreshCurrent()
   if (t.done === t.total) maybeFillDates()
@@ -1327,7 +1544,7 @@ listen<ListingOut>('listing', (e) => dispatch('listing', e.payload))
 listen<ThumbsOut>('thumbs', (e) => dispatch('thumbs', e.payload))
 listen<{ gen: number; list_ms: number }>('listing-confirmed', (e) => dispatch('confirmed', e.payload))
 listen<{ gen: number; message: string }>('listing-error', (e) => dispatch('error', e.payload))
-listen<{ gen: number; items: [string, string][]; done?: boolean }>('dates', (e) => dispatch('dates', e.payload))
+listen<{ gen: number; path: string; items: [string, string][]; done?: boolean }>('dates', (e) => dispatch('dates', e.payload))
 listen<{ path: string; dirs: string[] }>('subdirs', (e) => tree.setChildren(e.payload.path, e.payload.dirs))
 
 // ------------------------------------------------------------------ folder cache status
@@ -1567,9 +1784,10 @@ function placeholderFor(f: FileInfo): HTMLElement {
     s.className = 'spin'
     return s
   }
+  if (f.video) return videoPlaceholder(f)
   const ph = document.createElement('div')
   ph.className = 'ph'
-  ph.textContent = f.video ? '▶' : (f.name.split('.').pop() || '?').toUpperCase()
+  ph.textContent = (f.name.split('.').pop() || '?').toUpperCase()
   return ph
 }
 
@@ -2183,7 +2401,7 @@ async function selftest() {
     const top = scroller.scrollTop, bottom = top + scroller.clientHeight
     return [...rendered.values()].filter((r) => {
       if (r.cell < 0) return false
-      const y = cellY(r.sec.top, r.cell, geo())
+      const y = tileY(r.sec, r.cell)
       return y + rowH > top && y < bottom && r.el.querySelector('.spin')
     }).length
   }
@@ -2323,6 +2541,15 @@ async function selectionTest(log: (m: string) => Promise<unknown>, wait: (ms: nu
   await wait(100)
   log(`labels name: button="${labelBtn.textContent}" ${labels()}`)
   if (before !== labelMode) labelBtn.click()
-  // 5. Side panel: the tree keeps room.
+  // 5. Headings by month and day, then back (not remembered during a self test).
+  const mode = groupMode
+  for (const g of ['month', 'day', mode] as GroupMode[]) {
+    ;(groupEl.querySelector(`button[data-g="${g}"]`) as HTMLElement).click()
+    await until(() => !datesPending, 20000)
+    await wait(200)
+    const heads = [...scroller.querySelectorAll('.sec-head')].map((e) => `"${e.querySelector('.nm')?.textContent}"`)
+    log(`headings ${g}: groups=${curSec?.groups?.length ?? '-'} shown=${heads.join(',')} scroll=${Math.round(scroller.scrollTop)}`)
+  }
+  // 6. Side panel: the tree keeps room.
   log(`side: tree=${$('tree').clientHeight}px preview=${$('preview').clientHeight}px window=${window.innerHeight}px`)
 }

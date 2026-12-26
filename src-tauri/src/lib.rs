@@ -14,6 +14,8 @@ pub mod taken;
 pub mod thumb;
 pub mod video;
 pub mod views;
+#[cfg(target_os = "macos")]
+pub mod vt;
 #[cfg(windows)]
 pub mod wic;
 #[cfg(windows)]
@@ -36,8 +38,8 @@ struct AppState {
     views: views::Views,
     /// Capture times read one by one (the selected photo), see `views::TakenReads`.
     taken: Arc<views::TakenReads>,
-    /// Session whose missing capture times are being filled in (0 = none).
-    filling: std::sync::atomic::AtomicU64,
+    /// Folders whose missing capture times are being filled in, with their session.
+    filling: std::sync::Mutex<std::collections::HashSet<(u64, String)>>,
 }
 
 #[derive(Serialize, Clone)]
@@ -539,65 +541,80 @@ async fn read_taken(app: AppHandle, path: String) -> Result<String, String> {
 }
 
 /// Looks up the capture times of files whose thumbnails were made before they were
-/// kept, once the folder's thumbnails are done. Reads only the bytes holding the
-/// time; stops when the user opens another folder. Results go out as `dates`.
+/// kept, once the current folder's thumbnails are done. `path`: the current folder or
+/// another one on screen. Reads only the bytes holding the time; stops when the user
+/// opens another folder. Results go out as `dates`.
 #[tauri::command]
 fn fill_dates(app: AppHandle, gen: u64, path: String) {
-    use std::sync::atomic::Ordering;
     let st = app.state::<AppState>();
-    if st.filling.swap(gen, Ordering::SeqCst) == gen {
+    if !st.filling.lock().unwrap().insert((gen, path.clone())) {
         return; // already running for this folder
     }
     let app2 = app.clone();
     std::thread::spawn(move || {
         let st = app2.state::<AppState>();
         let done = || {
-            let _ = st.filling.compare_exchange(gen, 0, Ordering::SeqCst, Ordering::SeqCst);
-        };
-        // Told to the UI also when there was nothing to do, so it stops waiting.
-        let finished = |items: Vec<(String, String)>| {
-            let _ = app2.emit("dates", serde_json::json!({ "gen": gen, "items": items, "done": true }));
+            st.filling.lock().unwrap().remove(&(gen, path.clone()));
         };
         if !st.sched.wait_idle(gen) {
             return done();
         }
         let Some(cancel) = st.sched.cancel_flag(gen) else { return done() };
-        let rows = st.cache.taken_missing(&path);
         let t = std::time::Instant::now();
-        let (mut bytes, mut found) = (0u64, Vec::new());
-        let mut last_emit = std::time::Instant::now();
-        let total = rows.len();
-        for (file, size, mtime) in rows {
-            if cancel.load(Ordering::Relaxed) {
-                break;
+        // (out of the way of a picture the user is waiting for)
+        let (total, bytes) = read_missing_dates(&st.cache, &path, &cancel, || st.sched.hold_wait(), |items, all| {
+            let mut out = serde_json::json!({ "gen": gen, "path": path, "items": items });
+            if all {
+                out["done"] = true.into();
             }
-            // Out of the way of a picture the user is waiting for.
-            st.sched.hold_wait();
-            let kind = listing::image_kind(&file).unwrap_or(listing::Kind::Other);
-            let Ok(mut src) = reader::Source::open(Path::new(&file), cancel.clone()) else { continue };
-            // Only for the version of the file the row was made from.
-            if src.size != size || src.mtime != mtime {
-                continue;
-            }
-            let taken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| thumb::taken_only(&mut src, kind)));
-            bytes += src.bytes_read;
-            match taken {
-                Ok(Ok(t)) => found.push((file, size, mtime, t)),
-                Ok(Err(_)) => continue, // I/O trouble: try again another time
-                Err(_) => found.push((file, size, mtime, String::new())),
-            }
-            if found.len() >= 64 || last_emit.elapsed().as_millis() > 300 {
-                st.cache.set_taken(&found);
-                let items: Vec<_> = found.drain(..).map(|(p, _, _, t)| (p, t)).collect();
-                let _ = app2.emit("dates", serde_json::json!({ "gen": gen, "items": items }));
-                last_emit = std::time::Instant::now();
-            }
-        }
-        st.cache.set_taken(&found);
-        finished(found.drain(..).map(|(p, _, _, t)| (p, t)).collect());
+            let _ = app2.emit("dates", out);
+        });
         eprintln!("[pv] filled {total} capture times in {} ms, {} KB read", t.elapsed().as_millis(), bytes / 1024);
         done();
     });
+}
+
+/// Reads and stores the capture times missing from the cache for the files of `dir`.
+/// `wait` comes before each file. `tell(times, all)`: a few at a time; `all` once the
+/// whole folder was gone through, with every time known of it (the UI may have missed
+/// some: read for the preview, or by a lookup stopped when the user moved on). Stopped
+/// by `cancel`, `all` is never told: what was not read yet is not "without a date".
+/// (files to read, bytes read)
+fn read_missing_dates(cache: &Cache, dir: &str, cancel: &Arc<AtomicBool>, wait: impl Fn(), tell: impl Fn(Vec<(String, String)>, bool)) -> (usize, u64) {
+    let stopped = || cancel.load(std::sync::atomic::Ordering::Relaxed);
+    let rows = cache.taken_missing(dir);
+    let (total, mut bytes, mut found) = (rows.len(), 0u64, Vec::new());
+    let mut last = std::time::Instant::now();
+    for (file, size, mtime) in rows {
+        if stopped() {
+            break;
+        }
+        wait();
+        let kind = listing::image_kind(&file).unwrap_or(listing::Kind::Other);
+        let Ok(mut src) = reader::Source::open(Path::new(&file), cancel.clone()) else { continue };
+        // Only for the version of the file the row was made from.
+        if src.size != size || src.mtime != mtime {
+            continue;
+        }
+        let taken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| thumb::taken_only(&mut src, kind)));
+        bytes += src.bytes_read;
+        match taken {
+            Ok(Ok(t)) => found.push((file, size, mtime, t)),
+            Ok(Err(_)) => continue, // I/O trouble: try again another time
+            Err(_) => found.push((file, size, mtime, String::new())),
+        }
+        if found.len() >= 64 || last.elapsed().as_millis() > 300 {
+            cache.set_taken(&found);
+            tell(found.drain(..).map(|(p, _, _, t)| (p, t)).collect(), false);
+            last = std::time::Instant::now();
+        }
+    }
+    cache.set_taken(&found);
+    // (Also stopped in the middle of the last file.)
+    if !stopped() {
+        tell(cache.taken_known(dir), true);
+    }
+    (total, bytes)
 }
 
 fn thumb_response(state: &AppState, uri: &str) -> tauri::http::Response<Vec<u8>> {
@@ -713,10 +730,49 @@ mod tests {
         assert_eq!(cache.taken_missing(&d.to_string_lossy()).len(), 1);
         assert_eq!(views::taken_of_file(&cache, &ps, no()).unwrap(), "2024-08-01 12:34:56");
         assert!(cache.taken_missing(&d.to_string_lossy()).is_empty(), "kept");
+        assert_eq!(cache.taken_known(&d.to_string_lossy()), [(ps.to_string(), "2024-08-01 12:34:56".to_string())]);
         let plain = d.join("b.jpg");
         img.save(&plain).unwrap();
         assert_eq!(views::taken_of_file(&cache, &plain.to_string_lossy(), no()).unwrap(), "");
         assert!(views::taken_of_file(&cache, &d.join("gone.jpg").to_string_lossy(), no()).is_err());
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    /// Dates of a folder being read when the user moves on: never told to be all
+    /// (the photos not read yet would be shown as having no date). Later the rest is
+    /// read, and all are told, also those read before.
+    #[test]
+    fn a_lookup_of_dates_that_is_stopped_is_not_complete() {
+        let d = std::env::temp_dir().join(format!("pv-lib-dates-{}", std::process::id()));
+        std::fs::remove_dir_all(&d).ok();
+        std::fs::create_dir_all(&d).unwrap();
+        let cache = Cache::open(&d.join("cache")).unwrap();
+        let dir = d.to_string_lossy().to_string();
+        let img = image::RgbImage::from_pixel(64, 48, image::Rgb([9, 9, 9]));
+        for k in 1..=5 {
+            let p = d.join(format!("{k}.jpg"));
+            std::fs::write(&p, crate::thumb::tests::exif_jpeg(&img, 1, Some(&format!("2024:08:0{k} 12:00:00")), None)).unwrap();
+            let src = reader::Source::open(&p, Arc::new(AtomicBool::new(false))).unwrap();
+            cache.put_thumbs(&[cache::NewThumb { path: &p.to_string_lossy(), dir: &dir, size: src.size, mtime: src.mtime, jpeg: Some(b"x"), dur: None, fver: None, taken: None }]);
+        }
+        let told = std::cell::RefCell::new(Vec::new());
+        // Stopped at each of the files: before it, or (the last) while it is read.
+        let mut left = 5;
+        for at in [2, 1, 3] {
+            let (cancel, n) = (Arc::new(AtomicBool::new(false)), std::cell::Cell::new(0));
+            let wait = || {
+                n.set(n.get() + 1);
+                cancel.store(n.get() == at, std::sync::atomic::Ordering::Relaxed);
+            };
+            let r = read_missing_dates(&cache, &dir, &cancel, wait, |i, all| told.borrow_mut().push((i.len(), all)));
+            assert_eq!(r.0, left);
+            assert!(told.borrow().iter().all(|t| !t.1), "stopped at file {at}: {told:?}");
+            left = cache.taken_missing(&dir).len();
+        }
+        assert!((1..5).contains(&left), "some read, not all: {left}");
+        let r = read_missing_dates(&cache, &dir, &Arc::new(AtomicBool::new(false)), || (), |i, all| told.borrow_mut().push((i.len(), all)));
+        assert_eq!((r.0, told.borrow().last()), (left, Some(&(5, true))));
+        assert!(cache.taken_missing(&dir).is_empty());
         std::fs::remove_dir_all(d).ok();
     }
     use listing::FileEntry;
