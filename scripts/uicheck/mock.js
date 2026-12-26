@@ -23,6 +23,8 @@
       dirs: [],
       files: [
         file(SUB, 's1.jpg'),
+        file(SUB, 'tall.jpg'),
+        file(SUB, 'slow.jpg'),
         file(SUB, 's2.mov'),
         // New folder, not opened yet: no size, no thumbnail.
         file(SUB, 'w.jpg', { size: null, mtime: null, state: 0, taken: null }),
@@ -36,6 +38,25 @@
     },
   }
   const calls = []
+  // "slow" pictures for the preview/large view take 1.5 s, like a slow drive:
+  // the address reaches the image only then. (A delay in the test server does
+  // not work here: this browser runs on a virtual clock.)
+  const srcDesc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'src')
+  Object.defineProperty(HTMLImageElement.prototype, 'src', {
+    get() {
+      return this.__wanted ? new URL(this.__wanted, location.href).href : srcDesc.get.call(this)
+    },
+    set(v) {
+      const s = String(v)
+      if (s.includes('slow') && /ch=[pv]/.test(s)) {
+        this.__wanted = s
+        setTimeout(() => this.__wanted === s && srcDesc.set.call(this, s), 1500)
+      } else {
+        this.__wanted = undefined
+        srcDesc.set.call(this, v)
+      }
+    },
+  })
   const cbs = {}
   const handlers = {}
   let nextId = 1
@@ -60,7 +81,9 @@
       calls.push([cmd, args])
       switch (cmd) {
         case 'selftest_enabled':
-          return true // no settings saved
+          // Off: the app's own self-test would press keys in the middle of these
+          // checks. Settings are saved, but only in this throwaway browser profile.
+          return false
         case 'initial_folder':
           return null
         case 'open_folder': {
@@ -263,17 +286,84 @@
     handle.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
     await wait(100)
     check('double click: first width again', sideW() === 260, `${sideW()}px`)
-    // With the preview height changed as well.
+
+    // Must fix (4th review): a wider column makes the preview's picture bigger,
+    // landscape and portrait alike (the preview grows in height with the width).
+    const shown = () => {
+      const img = [...$('pv-box').querySelectorAll('img')].find((i) => i.src.includes('ch=p') && i.complete && i.naturalWidth)
+      if (!img) return [0, 0]
+      const b = $('pv-box').getBoundingClientRect()
+      const k = Math.min(b.width / img.naturalWidth, b.height / img.naturalHeight)
+      return [Math.round(img.naturalWidth * k), Math.round(img.naturalHeight * k)]
+    }
+    const sizes = {}
+    for (const name of ['s1.jpg', 'tall.jpg']) {
+      click(tileByName(name))
+      await wait(800)
+      const small = shown()
+      await drag(300)
+      await wait(800)
+      const big = shown()
+      sizes[name] = { small, big, w: sideW() }
+      handle.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
+      await wait(300)
+      sizes[name].back = shown()
+    }
+    const grew = (s) => s.big[0] >= s.small[0] * 1.6 && s.big[1] >= s.small[1] * 1.6
+    check('wider column: landscape picture bigger', grew(sizes['s1.jpg']), JSON.stringify(sizes['s1.jpg']))
+    check('wider column: portrait picture bigger', grew(sizes['tall.jpg']), JSON.stringify(sizes['tall.jpg']))
+    const pvH = () => Math.round($('preview').getBoundingClientRect().height)
+    check('double click: preview height back too', sizes['tall.jpg'].back[1] === sizes['tall.jpg'].small[1], JSON.stringify(sizes['tall.jpg']))
+    // With the preview height changed as well: the chosen height-to-width ratio
+    // is kept when the column is then widened.
     const pvh = $('pv-handle')
     const py = pvh.getBoundingClientRect().top + 3
     pvh.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 1, clientY: py }))
-    pvh.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerId: 1, clientY: py - 150 }))
-    pvh.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 1, clientY: py - 150 }))
+    pvh.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerId: 1, clientY: py + 100 }))
+    pvh.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 1, clientY: py + 100 }))
+    const r1 = pvH() / sideW()
     await drag(200)
     await wait(300)
+    const r2 = pvH() / sideW()
+    check('height line, then wider: same ratio', r1 < 0.8 && Math.abs(r2 - r1) < 0.02, `${r1.toFixed(3)} -> ${r2.toFixed(3)} (${sideW()}x${pvH()})`)
+    check('height ratio remembered', Math.abs(Number(localStorage.getItem('previewR')) - r1) < 0.02, localStorage.getItem('previewR'))
     const box = $('pv-box').getBoundingClientRect()
     const tree = $('tree').getBoundingClientRect()
-    check('with preview height: both apply, nothing overlaps', box.width > 400 && box.height > 300 && tree.height >= 89 && tree.bottom <= $('pv-handle').getBoundingClientRect().top + 1, `box=${Math.round(box.width)}x${Math.round(box.height)} tree=${Math.round(tree.height)}`)
+    check('with preview height: both apply, nothing overlaps', box.width > 400 && tree.height >= 89 && tree.bottom <= $('pv-handle').getBoundingClientRect().top + 1, `box=${Math.round(box.width)}x${Math.round(box.height)} tree=${Math.round(tree.height)}`)
+
+    // Smaller fixes (4th review): a click on the line (no move) remembers nothing;
+    // Esc while dragging puts the width back.
+    localStorage.setItem('sideW', '777')
+    const xc = handle.getBoundingClientRect().left + 4
+    pointer('pointerdown', xc)
+    pointer('pointerup', xc)
+    await wait(50) // (settings are written a moment later)
+    check('click on the line: width not remembered', localStorage.getItem('sideW') === '777', localStorage.getItem('sideW'))
+    const wEsc = sideW()
+    pointer('pointerdown', xc)
+    pointer('pointermove', xc + 150)
+    const wMid = sideW()
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    pointer('pointermove', xc + 250)
+    pointer('pointerup', xc + 250)
+    await wait(50)
+    check('Esc while dragging: width back', wMid === wEsc + 150 && sideW() === wEsc && localStorage.getItem('sideW') === '777', `${wEsc} -> ${wMid} -> ${sideW()}`)
+    await wait(300)
+
+    // A picture still coming when the column is widened: a sharper one follows.
+    handle.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
+    await wait(300)
+    click(tileByName('slow.jpg'))
+    await wait(400) // (its read has started: it takes 1.5 s)
+    await drag(300)
+    await wait(3500)
+    const slowImg = [...$('pv-box').querySelectorAll('img')].find((i) => i.src.includes('ch=p'))
+    const b = $('pv-box').getBoundingClientRect()
+    const need = Math.max(b.width, b.height) * (devicePixelRatio || 1)
+    const got = slowImg ? Number(new URL(slowImg.src).searchParams.get('max')) : 0
+    check('widened while loading: sharp enough after', got >= need, `max=${got} needed ${Math.round(need)}`)
+    handle.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
+    await wait(300)
 
     // The photo at the top stays near the top when the columns change.
     $('up').click()
@@ -294,7 +384,7 @@
     await drag(0, 1)
     await wait(200)
     const { i: t0, cols: cols0 } = top()
-    await drag(-250)
+    await drag(300)
     await wait(300)
     const { i: t1, cols: cols1 } = top()
     const lastVis = calls.filter((c) => c[0] === 'set_visible').pop()?.[1]

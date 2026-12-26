@@ -52,6 +52,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
 #side-handle { flex: none; width: 8px; margin: 0 -4px; position: relative; z-index: 5; cursor: col-resize; }
 #side-handle:hover, #side-handle.drag { background: rgba(255, 255, 255, .08); }
 body.col-drag, body.col-drag * { cursor: col-resize !important; user-select: none; }
+body.row-drag, body.row-drag * { cursor: row-resize !important; user-select: none; }
 
 #scroller { flex: 1; overflow-y: auto; position: relative; }
 #spacer { width: 1px; }

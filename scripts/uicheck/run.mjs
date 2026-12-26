@@ -32,12 +32,14 @@ const png = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAIAAAA7ljmRAAAAFklEQVR4nGP8z8Dwn4EIwESMIlI0AQAm3gMDQq3sGwAAAABJRU5ErkJggg==',
   'base64',
 )
+// ...and a portrait one (3:4) for files named "tall".
+const tallPng = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAMAAAAECAIAAADETxJQAAAAEElEQVR4nGMISCiAIAa8LAAMtw2B2S3uTQAAAABJRU5ErkJggg==', 'base64')
 const types = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html', '.png': 'image/png' }
 const server = createServer((req, res) => {
   const url = new URL(req.url, 'http://x')
   if (url.pathname.startsWith('/img/')) {
     res.writeHead(200, { 'Content-Type': 'image/png' })
-    return res.end(png)
+    return res.end(decodeURIComponent(url.pathname).includes('tall') ? tallPng : png)
   }
   if (url.pathname === '/uicheck-mock.js') {
     res.writeHead(200, { 'Content-Type': 'text/javascript' })
@@ -62,7 +64,7 @@ server.listen(0, '127.0.0.1', () => {
     '--disable-gpu',
     `--user-data-dir=${join(tmpdir(), 'ppt-uicheck-' + process.pid)}`,
     '--window-size=1200,800',
-    '--virtual-time-budget=30000',
+    '--virtual-time-budget=90000',
     '--dump-dom',
     `http://127.0.0.1:${port}/`,
   ]

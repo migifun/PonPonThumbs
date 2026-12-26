@@ -7,7 +7,7 @@ import { open as openDialog, ask } from '@tauri-apps/plugin-dialog'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { dateLabel, formatDuration, type DateLabel } from './format.ts'
 import { ClickPairs } from './clicks.ts'
-import { clampSide, scrollForAnchor } from './layout.ts'
+import { clampSide, previewHeight, PV_MIN, PV_RATIO, PV_ROOM, scrollForAnchor, storedNumber } from './layout.ts'
 import { CacheStatusStore, type CacheStatus } from './cachestatus.ts'
 import { baseName, isUnder, join, looksLikeMediaFile, parentOf } from './paths.ts'
 import { heicNotice, storeFailedText, storeLabel, type HeicSupport } from './heicnotice.ts'
@@ -298,6 +298,7 @@ function resetGrid() {
   for (const el of rendered.values()) el.remove()
   rendered.clear()
   lastVisible = ''
+  dragAnchor = null // (a folder opened while the column is dragged starts at its top)
 }
 
 let raf = 0
@@ -941,6 +942,8 @@ const preview = new (class {
   loading: HTMLImageElement | null = null
   /** size of the whole-file picture shown (0 = none yet) */
   shownMax = 0
+  /** size of the one being read */
+  loadingMax = 0
 
   show(f: FileInfo | null) {
     const key = f ? `${f.path}|${f.size}|${f.mtime}|${f.state}` : ''
@@ -1035,6 +1038,7 @@ const preview = new (class {
     img.draggable = false
     img.decoding = 'async'
     this.loading = img
+    this.loadingMax = max
     img.onload = () => {
       if (t !== this.token) return
       this.loading = null
@@ -1062,7 +1066,9 @@ const preview = new (class {
 
   /** Bigger box after resizing: fetch a sharper picture if needed. */
   resized() {
-    if (this.f && this.shownMax && neededPx(this.box.clientWidth, this.box.clientHeight, 2048) > this.shownMax) {
+    // Also while a picture is still coming: one made for the smaller box is not enough.
+    const have = this.loading ? this.loadingMax : this.shownMax
+    if (this.f && have && neededPx(this.box.clientWidth, this.box.clientHeight, 2048) > have) {
       this.cancel()
       this.timer = window.setTimeout(() => this.load(), 150)
     }
@@ -1084,105 +1090,151 @@ const preview = new (class {
   }
 })()
 
-// Preview height: drag the line above it. Remembered; the tree keeps a minimum
-// (CSS), and the preview gives way first when the window is small.
+// The left column: its width (the line between it and the photos) and the
+// preview's height (the line above the preview). Both remembered.
+// - The preview's height follows the column's width (a ratio), so widening the
+//   column makes landscape and portrait pictures bigger. The height line sets
+//   the ratio. The tree keeps a minimum height; when the window is small the
+//   preview gives way, and comes back when it grows (from the ratio).
+// - Width: double click goes back to the first width (and the preview to its
+//   height for it). CSS keeps the tree readable and the photo list usable.
+// - While dragging only tiles move: the preview's sharper picture and the
+//   backend's "on screen" list wait until the line is let go. Esc cancels.
 {
+  const side = $<HTMLElement>('side')
   const pv = $<HTMLDivElement>('preview')
-  const handle = $<HTMLDivElement>('pv-handle')
-  const side = $<HTMLElement>('side')
-  const clampH = (h: number) => Math.round(Math.max(90, Math.min(h, side.clientHeight - 220)))
-  const setH = (h: number) => pv.style.setProperty('--pvh', `${h}px`)
-  setH(Number(localStorage.getItem('previewH')) || 260)
-  let startY = 0
-  let startH = 0
-  let dragId: number | null = null
-  handle.addEventListener('pointerdown', (e) => {
-    startY = e.clientY
-    startH = pv.getBoundingClientRect().height
-    dragId = e.pointerId
-    try {
-      handle.setPointerCapture(e.pointerId)
-    } catch {
-      // (not a real pointer, e.g. the UI check)
-    }
-    handle.classList.add('drag')
-  })
-  handle.addEventListener('pointermove', (e) => {
-    if (e.pointerId !== dragId) return
-    setH(clampH(startH + (startY - e.clientY)))
-  })
-  const end = (e: PointerEvent) => {
-    if (e.pointerId !== dragId) return
-    dragId = null
-    if (handle.hasPointerCapture(e.pointerId)) handle.releasePointerCapture(e.pointerId)
-    handle.classList.remove('drag')
-    save('previewH', String(Math.round(pv.getBoundingClientRect().height)))
-    preview.resized()
-  }
-  handle.addEventListener('pointerup', end)
-  handle.addEventListener('pointercancel', end)
-}
-// Left column width: drag the line between it and the photos; double click goes
-// back to the first width. Remembered. CSS keeps the tree readable and the photo
-// list usable (also when the window is made smaller); while dragging only tiles
-// move: the preview's sharper picture and the backend's "on screen" list wait
-// until the line is let go.
-{
-  const side = $<HTMLElement>('side')
-  const handle = $<HTMLDivElement>('side-handle')
+  const sideW = () => side.getBoundingClientRect().width
   const setW = (w: number | null) => (w ? side.style.setProperty('--sidew', `${w}px`) : side.style.removeProperty('--sidew'))
-  const stored = Number(localStorage.getItem('sideW'))
+  const setH = (h: number) => pv.style.setProperty('--pvh', `${h}px`)
   // As wanted: CSS fits it to the window (so it comes back when the window grows).
-  if (stored) setW(stored)
-  let startX = 0
+  const storedW = storedNumber(localStorage.getItem('sideW'))
+  if (storedW) setW(storedW)
+  // (Before the ratio, the height itself was kept.)
+  const oldH = storedNumber(localStorage.getItem('previewH'))
+  let ratio = storedNumber(localStorage.getItem('previewR')) ?? (oldH ? oldH / sideW() : PV_RATIO)
+  const fit = () => setH(previewHeight(ratio, sideW(), side.clientHeight))
+  fit()
+
+  // A line dragged with the pointer (also synthetic ones, as in the UI check).
+  function dragLine(handle: HTMLElement, opts: { start(): void; move(dx: number, dy: number): void; end(moved: boolean): void; cancel(): void; cursor: string }) {
+    let x0 = 0
+    let y0 = 0
+    let id: number | null = null
+    let moved = false
+    const stop = (e: { pointerId: number } | null) => {
+      id = null
+      if (e && handle.hasPointerCapture(e.pointerId)) handle.releasePointerCapture(e.pointerId)
+      handle.classList.remove('drag')
+      document.body.classList.remove(opts.cursor)
+      window.removeEventListener('keydown', onKey, true)
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || id === null) return
+      e.preventDefault()
+      e.stopPropagation()
+      const p = id
+      stop({ pointerId: p })
+      opts.cancel()
+    }
+    handle.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return
+      e.preventDefault()
+      x0 = e.clientX
+      y0 = e.clientY
+      id = e.pointerId
+      moved = false
+      try {
+        handle.setPointerCapture(e.pointerId)
+      } catch {
+        // (not a real pointer, e.g. the UI check: moves still reach the handle)
+      }
+      handle.classList.add('drag')
+      document.body.classList.add(opts.cursor)
+      window.addEventListener('keydown', onKey, true)
+      opts.start()
+    })
+    handle.addEventListener('pointermove', (e) => {
+      if (e.pointerId !== id) return
+      if (e.clientX !== x0 || e.clientY !== y0) moved = true
+      opts.move(e.clientX - x0, e.clientY - y0)
+    })
+    const end = (e: PointerEvent) => {
+      if (e.pointerId !== id) return
+      stop(e)
+      opts.end(moved)
+    }
+    handle.addEventListener('pointerup', end)
+    handle.addEventListener('pointercancel', end)
+  }
+
+  // Width.
   let startW = 0
-  let dragId: number | null = null
-  const done = () => {
+  const settled = () => {
     render(true)
     colDragging = false
     dragAnchor = null
     render() // now tells the backend what is on screen
     preview.resized()
   }
-  handle.addEventListener('pointerdown', (e) => {
-    if (e.button !== 0) return
-    e.preventDefault()
-    startX = e.clientX
-    startW = side.getBoundingClientRect().width
-    dragId = e.pointerId
-    try {
-      handle.setPointerCapture(e.pointerId)
-    } catch {
-      // (not a real pointer, e.g. the UI check: moves still reach the handle)
-    }
-    handle.classList.add('drag')
-    document.body.classList.add('col-drag')
-    colDragging = true
-    dragAnchor = null
+  const sideHandle = $<HTMLDivElement>('side-handle')
+  dragLine(sideHandle, {
+    cursor: 'col-drag',
+    start() {
+      startW = sideW()
+      colDragging = true
+      dragAnchor = null
+    },
+    move(dx) {
+      setW(clampSide(startW + dx, window.innerWidth))
+      fit()
+    },
+    // Only a real change is remembered (a click on the line in a small window
+    // must not make the column narrow for good).
+    end(moved) {
+      if (moved) save('sideW', String(Math.round(sideW())))
+      settled()
+    },
+    cancel() {
+      setW(startW)
+      fit()
+      settled()
+    },
   })
-  handle.addEventListener('pointermove', (e) => {
-    if (e.pointerId !== dragId) return
-    setW(clampSide(startW + (e.clientX - startX), window.innerWidth))
-  })
-  const end = (e: PointerEvent) => {
-    if (e.pointerId !== dragId) return
-    dragId = null
-    if (handle.hasPointerCapture(e.pointerId)) handle.releasePointerCapture(e.pointerId)
-    handle.classList.remove('drag')
-    document.body.classList.remove('col-drag')
-    save('sideW', String(Math.round(side.getBoundingClientRect().width)))
-    done()
-  }
-  handle.addEventListener('pointerup', end)
-  handle.addEventListener('pointercancel', end)
-  handle.addEventListener('dblclick', () => {
+  sideHandle.addEventListener('dblclick', () => {
     setW(null)
     save('sideW', '')
-    done()
+    fit()
+    settled()
   })
-  // Window resized: the preview may have grown (the column is limited by the window).
+
+  // Height (sets the ratio).
+  let startH = 0
+  let startRatio = ratio
+  dragLine($<HTMLDivElement>('pv-handle'), {
+    cursor: 'row-drag',
+    start() {
+      startH = pv.getBoundingClientRect().height
+      startRatio = ratio
+    },
+    move(_dx, dy) {
+      setH(Math.round(Math.max(PV_MIN, Math.min(startH - dy, side.clientHeight - PV_ROOM))))
+    },
+    end(moved) {
+      if (!moved) return
+      ratio = pv.getBoundingClientRect().height / sideW()
+      save('previewR', String(ratio))
+      preview.resized()
+    },
+    cancel() {
+      ratio = startRatio
+      fit()
+    },
+  })
+
+  // Window resized: the column and the room for the preview may have changed.
   let t = 0
   window.addEventListener('resize', () => {
+    fit()
     clearTimeout(t)
     t = window.setTimeout(() => preview.resized(), 300)
   })
