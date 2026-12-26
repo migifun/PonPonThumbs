@@ -1,0 +1,272 @@
+//! Only with files made here, in the system's temporary folder.
+
+use super::*;
+use crate::live::tests::{jpeg, mov};
+use std::cell::Cell;
+
+const ID: &str = "6F1E8F2C-0000-4000-8000-0123456789AB";
+
+struct D {
+    base: PathBuf,
+    root: PathBuf,
+    ops: Ops,
+}
+impl Drop for D {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.base).ok();
+    }
+}
+impl D {
+    fn p(&self, s: &str) -> PathBuf {
+        s.split('/').fold(self.root.clone(), |p, x| p.join(x))
+    }
+    fn has(&self, s: &str) -> bool {
+        self.p(s).exists()
+    }
+    fn plan_move(&self, a: &str, b: &str) -> Result<PlanOut, Trouble> {
+        self.ops.plan_move(&self.p(a), (None, None), &self.p(b))
+    }
+    fn do_move(&self, a: &str, b: &str) -> Outcome {
+        self.ops.run(self.plan_move(a, b).unwrap().id, &|_, _| {}).unwrap()
+    }
+}
+/// root/{a,b}: a/L.JPG + L.MOV + L.AAE (a Live Photo), a/one.jpg. Next to root: "out".
+fn setup() -> D {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let base = std::env::temp_dir().join(format!("ppt-ops-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let root = base.join("photos");
+    for d in ["photos/a", "photos/b", "out"] {
+        std::fs::create_dir_all(base.join(d)).unwrap();
+    }
+    std::fs::write(root.join("a").join("L.JPG"), jpeg(Some(ID))).unwrap();
+    std::fs::write(root.join("a").join("L.MOV"), mov(Some(ID))).unwrap();
+    std::fs::write(root.join("a").join("L.AAE"), b"<x/>").unwrap();
+    std::fs::write(root.join("a").join("one.jpg"), jpeg(None)).unwrap();
+    std::fs::write(base.join("out").join("o.jpg"), jpeg(None)).unwrap();
+    let ops = Ops::new(&base.join("app"));
+    ops.set_root(&root);
+    D { base, root, ops }
+}
+fn code<T: std::fmt::Debug>(r: Result<T, Trouble>) -> &'static str {
+    r.unwrap_err().code
+}
+
+#[test]
+fn a_live_photo_moves_and_comes_back_whole() {
+    let d = setup();
+    // Asked for by its video: the same three files.
+    let plan = d.plan_move("a/L.MOV", "b").unwrap();
+    assert_eq!(plan.files.iter().map(|f| (f.name.as_str(), f.role)).collect::<Vec<_>>(), [("L.JPG", Role::Photo), ("L.MOV", Role::Video), ("L.AAE", Role::Edits)]);
+    assert!(d.has("a/L.JPG"), "only planned");
+    let o = d.ops.run(plan.id, &|_, _| {}).unwrap();
+    assert_eq!((o.trouble, o.moved.len(), o.undo), (None, 3, true));
+    assert!(["b/L.JPG", "b/L.MOV", "b/L.AAE"].iter().all(|f| d.has(f)) && !d.has("a/L.JPG") && d.has("a/one.jpg"));
+    // A plan works once.
+    assert_eq!(code(d.ops.run(plan.id, &|_, _| {})), "expired");
+
+    let o = d.ops.undo(&|_, _| {}).unwrap();
+    assert_eq!((o.trouble, o.moved.len(), o.undo), (None, 3, false));
+    assert!(["a/L.JPG", "a/L.MOV", "a/L.AAE"].iter().all(|f| d.has(f)) && !d.has("b/L.JPG"));
+    assert_eq!(code(d.ops.undo(&|_, _| {})), "nothing");
+}
+
+#[test]
+fn undo_does_not_replace_and_can_be_tried_again() {
+    let d = setup();
+    d.do_move("a/L.JPG", "b");
+    std::fs::write(d.p("a/L.MOV"), b"new").unwrap();
+    let o = d.ops.undo(&|_, _| {}).unwrap();
+    assert_eq!((o.trouble.unwrap().code, o.undo), ("exists", true));
+    assert_eq!(std::fs::read(d.p("a/L.MOV")).unwrap(), b"new");
+    assert!(d.has("b/L.JPG") && d.has("b/L.MOV") && !d.has("a/L.JPG"));
+    std::fs::remove_file(d.p("a/L.MOV")).unwrap();
+    assert_eq!(d.ops.undo(&|_, _| {}).unwrap().trouble, None);
+    assert!(d.has("a/L.JPG") && d.has("a/L.MOV"));
+    // The photo was edited at its new place: not taken back.
+    d.do_move("a/one.jpg", "b");
+    std::fs::write(d.p("b/one.jpg"), b"edited").unwrap();
+    assert_eq!(d.ops.undo(&|_, _| {}).unwrap().trouble.unwrap().code, "changed");
+    assert!(d.has("b/one.jpg"));
+}
+
+#[test]
+fn a_taken_name_stops_all_of_it() {
+    let d = setup();
+    std::fs::write(d.p("b/L.MOV"), b"other").unwrap();
+    let t = d.plan_move("a/L.JPG", "b").unwrap_err();
+    assert_eq!((t.code, t.names), ("exists", vec!["L.MOV".to_string()]));
+    // Taken after the question was shown.
+    std::fs::remove_file(d.p("b/L.MOV")).unwrap();
+    let plan = d.plan_move("a/L.JPG", "b").unwrap();
+    std::fs::write(d.p("b/L.MOV"), b"other").unwrap();
+    let o = d.ops.run(plan.id, &|_, _| {}).unwrap();
+    assert_eq!((o.trouble.unwrap().code, o.moved.len(), o.kept.len()), ("exists", 0, 3));
+    assert!(d.has("a/L.JPG") && d.has("a/L.MOV") && !d.has("b/L.JPG"));
+    assert_eq!(std::fs::read(d.p("b/L.MOV")).unwrap(), b"other");
+}
+
+#[test]
+fn only_photos_inside_the_folder_opened() {
+    let d = setup();
+    let out = d.base.join("out");
+    let any = (None, None);
+    assert_eq!(code(d.ops.plan_delete(&out.join("o.jpg"), any)), "outside");
+    assert_eq!(code(d.ops.plan_move(&out.join("o.jpg"), any, &d.p("b"))), "outside");
+    assert_eq!(code(d.ops.plan_move(&d.p("a/one.jpg"), any, &out)), "outside");
+    assert_eq!(code(d.ops.plan_delete(&d.p("a/../../out/o.jpg"), any)), "outside");
+    assert_eq!(code(d.ops.plan_delete(Path::new("a/one.jpg"), any)), "outside");
+    assert_eq!(code(d.plan_move("a/one.jpg", "a")), "same");
+    std::fs::write(d.p("a/notes.txt"), b"x").unwrap();
+    assert_eq!(code(d.ops.plan_delete(&d.p("a/notes.txt"), any)), "kind");
+    assert_eq!(code(d.ops.plan_delete(&d.p("a"), any)), "kind");
+    std::fs::create_dir(d.p("a/dir.jpg")).unwrap();
+    assert_eq!(code(d.ops.plan_delete(&d.p("a/dir.jpg"), any)), "changed");
+    assert_eq!(code(Ops::new(&d.base).plan_delete(&d.p("a/one.jpg"), any)), "outside", "no folder opened");
+    // Links that lead out of it.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&out, d.p("link")).unwrap();
+        assert_eq!(code(d.ops.plan_delete(&d.p("link/o.jpg"), any)), "outside");
+        assert_eq!(code(d.plan_move("a/one.jpg", "link")), "outside");
+        std::os::unix::fs::symlink(out.join("o.jpg"), d.p("a/ln.jpg")).unwrap();
+        assert_eq!(code(d.ops.plan_delete(&d.p("a/ln.jpg"), any)), "changed");
+        // The folder becomes a link after the question.
+        let plan = d.plan_move("a/one.jpg", "b").unwrap();
+        std::fs::remove_dir(d.p("b")).unwrap();
+        std::os::unix::fs::symlink(&out, d.p("b")).unwrap();
+        assert_eq!(code(d.ops.run(plan.id, &|_, _| {})), "outside");
+    }
+    assert!(d.has("a/one.jpg") && out.join("o.jpg").exists());
+}
+
+#[test]
+fn an_old_list_is_noticed() {
+    let d = setup();
+    let p = d.p("a/one.jpg");
+    let s = fsmove::stamp(&p).unwrap();
+    assert!(d.ops.plan_delete(&p, (Some(s.size), Some(s.mtime))).is_ok());
+    assert_eq!(code(d.ops.plan_delete(&p, (Some(s.size + 1), None))), "changed");
+    assert_eq!(code(d.ops.plan_delete(&p, (None, Some(s.mtime - 1)))), "changed");
+    assert_eq!(code(d.ops.plan_delete(&d.p("a/no.jpg"), (None, None))), "gone");
+    assert_eq!(code(d.ops.plan_delete(&d.p("no/no.jpg"), (None, None))), "away");
+    // Changed between the question and the answer: not deleted, not moved.
+    let plan = d.ops.plan_delete_with(&p, (None, None), |_| Bin::No).unwrap();
+    std::fs::write(&p, b"edited meanwhile").unwrap();
+    let o = d.ops.run(plan.id, &|_, _| {}).unwrap();
+    assert_eq!((o.trouble.unwrap().code, o.removed.len()), ("changed", 0));
+    let plan = d.plan_move("a/L.JPG", "b").unwrap();
+    std::fs::remove_file(d.p("a/L.AAE")).unwrap();
+    let o = d.ops.run(plan.id, &|_, _| {}).unwrap();
+    assert_eq!((o.trouble.unwrap().code, o.moved.len()), ("gone", 0));
+    assert!(p.exists() && d.has("a/L.JPG") && d.has("a/L.MOV"));
+}
+
+/// The trash refuses: nothing is deleted. Deleting for good is a new plan, which says so.
+#[test]
+fn never_from_the_trash_to_deleting_for_good_by_itself() {
+    let d = setup();
+    let p = d.p("a/L.JPG");
+    let any = (None, None);
+    let maybe = |_: &Path| Bin::Maybe;
+    let plan = d.ops.plan_delete_with(&p, any, maybe).unwrap();
+    assert!(!plan.forever);
+    let o = d.ops.run_with(plan.id, None, &|_| Err(Refused::NoBin), &|_, _| {}).unwrap();
+    assert_eq!((o.trouble.unwrap().code, o.removed.len(), o.kept.len()), ("no-bin", 0, 3));
+    assert!(d.has("a/L.JPG") && d.has("a/L.MOV") && d.has("a/L.AAE"));
+    // Another photo is still offered the trash; this one now for good, if asked.
+    assert!(!d.ops.plan_delete_with(&d.p("a/one.jpg"), any, maybe).unwrap().forever);
+    let plan = d.ops.plan_delete_with(&p, any, maybe).unwrap();
+    assert!(plan.forever && d.has("a/L.JPG"));
+    let o = d.ops.run_with(plan.id, None, &|_| panic!("not the trash"), &|_, _| {}).unwrap();
+    assert_eq!((o.trouble, o.removed.len()), (None, 3));
+    assert!(!d.has("a/L.JPG") && !d.has("a/L.MOV") && !d.has("a/L.AAE") && d.has("a/one.jpg"));
+
+    // Any other failure of the trash: the trash again next time.
+    let p = d.p("a/one.jpg");
+    let plan = d.ops.plan_delete_with(&p, any, maybe).unwrap();
+    let o = d.ops.run_with(plan.id, None, &|_| Err(Refused::Failed("no".into())), &|_, _| {}).unwrap();
+    assert_eq!(o.trouble.unwrap().code, "io");
+    assert!(p.exists() && !d.ops.plan_delete_with(&p, any, maybe).unwrap().forever);
+    // Says it did, but the file is there.
+    let plan = d.ops.plan_delete_with(&p, any, maybe).unwrap();
+    let o = d.ops.run_with(plan.id, None, &|_| Ok(()), &|_, _| {}).unwrap();
+    assert_eq!((o.trouble.unwrap().code, o.kept.len()), ("io", 1));
+    // Where there is no trash it is for good from the start.
+    assert!(d.ops.plan_delete_with(&p, any, |_| Bin::No).unwrap().forever);
+}
+
+/// One of the pair fails: the photo is the last to go, so it is the one that stays.
+#[test]
+fn if_one_of_a_live_photo_cannot_be_deleted() {
+    for fail_at in 0..3 {
+        let d = setup();
+        let plan = d.ops.plan_delete_with(&d.p("a/L.JPG"), (None, None), |_| Bin::Maybe).unwrap();
+        let n = Cell::new(0);
+        let bin = |p: &Path| {
+            n.set(n.get() + 1);
+            if n.get() == fail_at + 1 {
+                return Err(Refused::Failed("no".into()));
+            }
+            std::fs::remove_file(p).map_err(|e| Refused::Failed(e.to_string()))
+        };
+        let o = d.ops.run_with(plan.id, None, &bin, &|_, _| {}).unwrap();
+        assert_eq!(n.get(), fail_at + 1, "stops there");
+        assert_eq!((o.removed.len(), o.kept.len()), (fail_at, 3 - fail_at));
+        assert!(d.has("a/L.JPG"));
+        assert_eq!((d.has("a/L.MOV"), d.has("a/L.AAE")), (fail_at < 1, fail_at < 2));
+    }
+}
+
+#[test]
+fn one_at_a_time() {
+    let d = setup();
+    let plan = d.plan_move("a/one.jpg", "b").unwrap();
+    let b = d.ops.start().unwrap();
+    assert_eq!(code(d.ops.run(plan.id, &|_, _| {})), "busy");
+    assert_eq!(code(d.ops.undo(&|_, _| {})), "busy");
+    drop(b);
+    assert_eq!(d.ops.run(plan.id, &|_, _| {}).unwrap().trouble, None, "the plan is still good");
+}
+
+/// Another drive, cancelled half way, then for real: progress runs up to the end.
+#[test]
+fn a_copy_can_be_cancelled() {
+    struct Other<'a>(Real<'a>);
+    impl Watch for Other<'_> {
+        fn at(&self, s: Step) -> io::Result<()> {
+            self.0.at(s)
+        }
+        fn other_drive(&self) -> bool {
+            true
+        }
+    }
+    let d = setup();
+    let sizes: Vec<u64> = ["a/L.JPG", "a/L.MOV", "a/L.AAE"].iter().map(|f| d.p(f).metadata().unwrap().len()).collect();
+    let stop = AtomicBool::new(false);
+    let cancelling = |n: u64, _: u64| stop.store(n > 0, Ordering::SeqCst);
+    let w = Other(Real { cancel: &stop, sizes: sizes.clone(), progress: &cancelling });
+    let plan = d.plan_move("a/L.JPG", "b").unwrap();
+    let o = d.ops.run_with(plan.id, Some(&w), &trash::put, &|_, _| {}).unwrap();
+    assert_eq!((o.trouble.unwrap().code, o.kept.len()), ("cancelled", 3));
+    assert_eq!(std::fs::read_dir(d.p("b")).unwrap().count(), 0);
+    let last = Cell::new((0, 0));
+    let go = AtomicBool::new(false);
+    let show = |n, t| {
+        assert!(n >= last.get().0 && n <= t);
+        last.set((n, t));
+    };
+    let w = Other(Real { cancel: &go, sizes, progress: &show });
+    let plan = d.plan_move("a/L.JPG", "b").unwrap();
+    assert_eq!(d.ops.run_with(plan.id, Some(&w), &trash::put, &|_, _| {}).unwrap().trouble, None);
+    assert_eq!(last.get().0, last.get().1);
+    assert!(d.has("b/L.JPG") && !d.has("a/L.JPG"));
+}
+
+#[test]
+fn a_listing_follows() {
+    let f = |n: &str| FileEntry { name: n.into(), size: Some(1), mtime: Some(1) };
+    let mut l = Listing { dirs: vec!["d".into()], files: vec![f("IMG_1.jpg"), f("IMG_2.jpg"), f("IMG_10.jpg")] };
+    let s = Stamp { size: 5, mtime: 6 };
+    edit_listing(&mut l, &["IMG_2.jpg".into()], &[("IMG_3.jpg".into(), s), ("IMG_3.AAE".into(), s), ("IMG_1.jpg".into(), s)]);
+    assert_eq!(l.files.iter().map(|f| (f.name.as_str(), f.size)).collect::<Vec<_>>(), [("IMG_1.jpg", Some(5)), ("IMG_3.jpg", Some(5)), ("IMG_10.jpg", Some(1))]);
+}

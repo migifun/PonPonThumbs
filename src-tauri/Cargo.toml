@@ -29,9 +29,15 @@ percent-encoding = "2"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# WIC (HEIC with Microsoft's extensions). Same version Tauri already uses.
+# The trash. Same versions Tauri already uses.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSError", "NSFileManager", "NSPathUtilities", "NSString", "NSURL"] }
+
+# WIC (HEIC with Microsoft's extensions), the recycle bin. Same version Tauri already uses.
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Imaging", "Win32_System_Com", "Win32_Media_MediaFoundation"] }
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Imaging", "Win32_System_Com", "Win32_Media_MediaFoundation", "Win32_Storage_FileSystem", "Win32_UI_Shell"] }
+windows-core = "0.61" # (`implement` needs it by name)
 
 [profile.release]
 opt-level = 3

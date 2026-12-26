@@ -68,6 +68,8 @@ dependencies = [
  "jpeg-decoder",
  "libc",
  "log",
+ "objc2",
+ "objc2-foundation",
  "open",
  "percent-encoding",
  "rusqlite",
@@ -77,6 +79,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-dialog",
  "windows",
+ "windows-core 0.61.2",
 ]
 
 [[package]]

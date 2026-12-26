@@ -17,6 +17,8 @@
     end: { folders: { '2023/day-g': 30, '2023/day-h': 20, '2023/day-i': 3, '2023/day-j': 3 }, start: '2023/day-g', made: ['2023/day-g', '2023/day-h'] },
     // 3, 4: the next folder below on screen, without thumbnails yet
     edge: { folders: { '2023/day-a': 12, '2023/day-b': 30 }, start: '2023/day-a', made: ['2023/day-a'] },
+    // on into the next folder quickly: pictures only with the new folder's session
+    quick: { folders: { a: 12, b: 12, c: 12 }, start: 'a', made: 'all', openMs: 400 },
     // 5: going up into folders the cache does not know (listed slowly)
     up: { folders: { '2023/a': 100, '2023/b': 100, '2023/c': 100, '2023/d': 30 }, start: '2023/d', made: 'all', uncached: ['2023/a', '2023/b', '2023/c'], readMs: 400 },
     // 6: the end of a year goes on into the next year (and back)
@@ -94,6 +96,15 @@
     // videos: waiting, without a picture, empty
     vids: { folders: { v: 4 }, start: 'v', made: 'all', videos: ['v'], states: [0, 2, 2, 1], sizes: [1000, 1000, 0, 1000] },
   })
+  // Moving and deleting (files.mjs). pairs: every 5th photo of the folder is a Live
+  // Photo (p000.jpg and p000.mov). bin: is there a trash: 'yes', 'no', or 'refuses' (known only by trying).
+  Object.assign(cases, {
+    files: { folders: { a: 12, 'b-empty': 0, c: 60, d: 30, e: 30 }, start: 'c', made: 'all', pairs: ['c'], bin: 'yes' },
+    filesday: { folders: { a: 40, c: 60, d: 30 }, start: 'c', made: 'all', bin: 'yes', group: 'day', dates: (f, i) => day(8, 1 + ((i * 5) % 6)) },
+    filesbin: { folders: { c: 40, d: 30 }, start: 'c', made: 'all', pairs: ['c'], bin: 'refuses' },
+    filesnobin: { folders: { c: 40, d: 30 }, start: 'c', made: 'all', bin: 'no' },
+    filesslow: { folders: { c: 40, d: 30 }, start: 'c', made: 'all', bin: 'yes', copyMs: 1500 },
+  })
   const c = cases[which]
   const file = (dir, name, made) => ({ path: `${dir}/${name}`, name, size: 1000, mtime: Date.UTC(2025, 0, 15), state: made ? 1 : 0, video: name.endsWith('.mov'), dur: null, taken: made ? taken : null })
   /** capture time of a photo by its path */
@@ -117,6 +128,7 @@
     const short = parts[parts.length - 1]
     const ext = (c.videos || []).includes(rel) ? 'mov' : 'jpg'
     listings[dir] = { dirs: listings[dir]?.dirs || [], files: Array.from({ length: n }, (_, i) => file(dir, `${short}-p${String(i).padStart(3, '0')}.${ext}`, made)) }
+    if ((c.pairs || []).includes(rel)) listings[dir].files = listings[dir].files.flatMap((f, i) => (i % 5 ? [f] : [f, file(dir, f.name.replace('.jpg', '.mov'), made)]))
     if (made) for (const f of listings[dir].files) madeSet.add(f.path)
     if (c.dates) listings[dir].files.forEach((f, i) => takenBy.set(f.path, c.dates(rel, i)))
   }
@@ -134,6 +146,52 @@
   const copy = (dir) => {
     const l = listings[dir] || { dirs: [], files: [] }
     return { dirs: [...l.dirs], files: l.files.map((f, i) => ({ ...f, state: isBroken(f.path) ? 2 : c.states ? c.states[i] : madeSet.has(f.path) ? 1 : 0, size: c.sizes ? c.sizes[i] : f.size, taken: madeSet.has(f.path) && !c.noTaken && !(c.oldIn && !filled.has(f.path) && f.path.startsWith(`${LIB}/${c.oldIn}/`)) && !isBroken(f.path) ? takenOf(f.path) : null })) }
+  }
+
+  // The drive as the backend sees it when files are moved or deleted (ops.rs): it
+  // plans, then does what was planned if that is still so.
+  const parent = (p) => p.slice(0, p.lastIndexOf('/'))
+  const name = (p) => p.slice(p.lastIndexOf('/') + 1)
+  const fail = (code, ...names) => ({ code, names, detail: '' })
+  const has = (p) => !!listings[parent(p)]?.files.some((f) => f.path === p)
+  /** files gone from the drive that the lists still show */
+  const lost = new Set()
+  /** names taken on the drive that the lists do not show */
+  const taken2 = new Set()
+  let plan = null
+  let last = null
+  let planId = 0
+  let refusedOnce = false
+  let cancelled = false
+  const ran = []
+  const unitOf = (p) => {
+    const stem = p.replace(/\.\w+$/, '')
+    return [`${stem}.jpg`, `${stem}.mov`].filter(has)
+  }
+  const makePlan = (path, what, dest) => {
+    if (lost.has(path) || !has(path)) throw fail('gone', name(path))
+    const files = unitOf(path)
+    const hit = dest ? files.map((p) => `${dest}/${name(p)}`).filter((p) => has(p) || taken2.has(p)) : []
+    if (hit.length) throw fail('exists', ...hit.map(name))
+    plan = { id: ++planId, files, what, dest }
+    return { id: planId, files: files.map((p) => ({ name: name(p), role: p.endsWith('.mov') ? 'video' : 'photo' })), left: [], forever: what === 'forever' }
+  }
+  const shift = (pairs) => {
+    for (const [from, to] of pairs) {
+      const l = listings[parent(from)].files
+      const f = l.splice(l.findIndex((x) => x.path === from), 1)[0]
+      listings[parent(to)].files.push({ ...f, path: to, name: name(to) })
+      listings[parent(to)].files.sort((x, y) => (x.name < y.name ? -1 : 1))
+      takenBy.set(to, takenOf(from))
+      if (madeSet.has(from)) madeSet.add(to)
+    }
+  }
+  const folderOut = (dir) => ({ gen: session?.dir === dir ? session.gen : 0, path: dir, ...copy(dir), cached: false, list_ms: 0, seq: ++seq })
+  const outcome = (o) => {
+    const touched = [...new Set([...(o.moved || []).flat(), ...(o.removed || [])].map(parent))]
+    // (a folder without photos was never stored in the cache)
+    const knows = touched.filter((d) => d !== `${LIB}/b-empty`)
+    return { trouble: null, moved: [], both: [], removed: [], kept: [], undo: false, ...o, touched, folders: knows.map(folderOut) }
   }
 
   const calls = []
@@ -184,7 +242,7 @@
       return id
     },
     convertFileSrc(path, proto) {
-      return `/img/${proto}/${encodeURIComponent(path)}`
+      return `/img/${proto}/${proto === 'view' ? `s${gen}/` : ''}${encodeURIComponent(path)}`
     },
     async invoke(cmd, args) {
       calls.push([cmd, args, performance.now()])
@@ -210,7 +268,9 @@
             }, c.readMs || 50)
             return { gen, cached: null }
           }
-          return { gen, cached: { gen, path: args.path, ...copy(args.path), cached: true, list_ms: 0, seq } }
+          const res = { gen, cached: { gen, path: args.path, ...copy(args.path), cached: true, list_ms: 0, seq } }
+          if (c.openMs && gen > 1) await wait(c.openMs) // (the answer takes a moment: the page still has the old number)
+          return res
         }
         case 'set_visible':
           if (session && args.gen === session.gen) session.vis = [args.first, args.last]
@@ -255,6 +315,56 @@
           setTimeout(() => emit('dates', { gen: g, path: args.path, items: items.slice(20), done: true }), 600)
           return null
         }
+        case 'plan_move':
+          return makePlan(args.photo.path, 'move', args.dest)
+        case 'plan_delete':
+          return makePlan(args.photo.path, c.bin === 'no' || refusedOnce ? 'forever' : 'trash')
+        case 'run_plan': {
+          const pl = plan
+          plan = null
+          if (!pl || pl.id !== args.id) throw fail('expired')
+          ran.push(pl)
+          if (pl.what === 'move') {
+            const pairs = pl.files.map((p) => [p, `${pl.dest}/${name(p)}`])
+            if (c.copyMs) {
+              cancelled = false
+              for (let k = 1; k <= 10; k++) {
+                await wait(c.copyMs / 10)
+                if (cancelled) return outcome({ trouble: fail('cancelled'), kept: pl.files })
+                emit('op-progress', { done: k, total: 10 })
+              }
+            }
+            const hit = pairs.map((x) => x[1]).filter((p) => taken2.has(p))
+            if (hit.length) return outcome({ trouble: fail('exists', name(hit[0])), kept: pl.files })
+            shift(pairs)
+            last = pairs.map(([x, y]) => [y, x])
+            return outcome({ moved: pairs, undo: true })
+          }
+          if (pl.what === 'trash' && c.bin === 'refuses') {
+            refusedOnce = true
+            return outcome({ trouble: fail('no-bin', name(pl.files[0])), kept: pl.files })
+          }
+          for (const p of pl.files) {
+            const l = listings[parent(p)].files
+            l.splice(l.findIndex((x) => x.path === p), 1)
+          }
+          return outcome({ removed: pl.files })
+        }
+        case 'undo_move': {
+          if (!last) throw fail('nothing')
+          const pairs = last
+          last = null
+          shift(pairs)
+          return outcome({ moved: pairs })
+        }
+        case 'cancel_op':
+          cancelled = true
+          return null
+        case 'refresh_folder': {
+          const l = listings[args.path]
+          l.files = l.files.filter((f) => !lost.has(f.path))
+          return folderOut(args.path)
+        }
         case 'plugin:event|listen':
           ;(handlers[args.event] ||= []).push(args.handler)
           return nextId++
@@ -273,6 +383,27 @@
     failedReads,
     extra: () => extra,
     start: () => (held = false),
+    /** what was really done: [what, names] */
+    ran: () => ran.map((x) => [x.what, x.files.map(name), x.dest ? name(x.dest) : null]),
+    lose: (rel) => lost.add(`${LIB}/${rel}`),
+    take: (rel) => taken2.add(`${LIB}/${rel}`),
+    inFolder: (rel) => listings[`${LIB}/${rel}`].files.length,
+    ask() {
+      const el = document.getElementById('ask')
+      if (el.hidden) return null
+      const t = (id) => document.getElementById(id).textContent
+      return { title: t('ask-title'), lines: t('ask-lines'), files: [...document.querySelectorAll('#ask-files li')].map((e) => e.textContent), ok: t('ask-ok'), focus: document.activeElement?.id, forever: el.classList.contains('forever') }
+    },
+    toast: () => (document.getElementById('toast').hidden ? null : document.getElementById('toast-text').textContent),
+    lit: () => [...document.querySelectorAll('.node.drop')].map((e) => e.title.slice(LIB.length + 1)),
+    ghost: () => document.querySelector('#ghost span')?.textContent ?? null,
+    menuAt(text) {
+      const b = [...document.querySelectorAll('#menu:not([hidden]) button')].find((e) => e.textContent.includes(text))
+      if (!b) return null
+      const r = b.getBoundingClientRect()
+      return { x: Math.round(r.left + 20), y: Math.round(r.top + r.height / 2) }
+    },
+    count: (rel) => [...document.querySelectorAll('.sec-head')].find((e) => e.dataset.folder === `${LIB}/${rel}`)?.querySelector('.n')?.textContent ?? null,
     /** the drive back (null) or gone */
     setOffline(v) {
       offline = v === 'all' ? 'all' : (v || []).map((r) => `${LIB}/${r}`)

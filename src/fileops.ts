@@ -1,0 +1,131 @@
+// What is asked and said when photos are moved or deleted (the work itself is in
+// the backend, ops.rs). Only texts here.
+
+export type Role = 'photo' | 'video' | 'edits'
+export type Plan = {
+  id: number
+  files: { name: string; role: Role }[]
+  /** same name, not taken along */
+  left: string[]
+  /** deleting: for good, there is no trash here */
+  forever: boolean
+}
+export type Trouble = { code: string; names: string[]; detail: string }
+export type Outcome = {
+  trouble: Trouble | null
+  moved: [string, string][]
+  both: [string, string][]
+  removed: string[]
+  kept: string[]
+  undo: boolean
+}
+export type Question = {
+  title: string
+  lines: string[]
+  files: string[]
+  /** the button that does it */
+  ok: string
+  /** red, and not the button Enter presses */
+  danger: boolean
+}
+
+const ROLE: Record<Role, string> = { photo: '写真', video: '動画', edits: '編集の記録' }
+const base = (p: string) => p.slice(Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\')) + 1)
+const listed = (names: string[]) => names.map((n) => `「${n}」`).join('、')
+
+/** "写真1枚", "動画1本", "Live Photos 1枚（写真と動画の2ファイル）" */
+export function countText(files: Plan['files']): string {
+  const has = (r: Role) => files.some((f) => f.role === r)
+  if (has('photo') && has('video')) return `Live Photos 1枚（${files.map((f) => ROLE[f.role]).join('と')}の${files.length}ファイル）`
+  const what = has('photo') ? '写真1枚' : '動画1本'
+  return has('edits') ? `${what}（編集の記録も合わせて${files.length}ファイル）` : what
+}
+
+function common(p: Plan): Pick<Question, 'files'> & { extra: string[] } {
+  const one = p.files.length === 1
+  return {
+    files: p.files.map((f) => (one ? f.name : `${f.name}（${ROLE[f.role]}）`)),
+    extra: p.left.length ? [`同じ名前の${listed(p.left)}は、別のファイルとしてそのまま残します。`] : [],
+  }
+}
+
+export function moveQuestion(p: Plan, dest: string): Question {
+  const { files, extra } = common(p)
+  return { title: `「${dest}」へ移動しますか？`, lines: [`${countText(p.files)}を移動します。実際のファイルが動きます。`, ...extra], files, ok: '移動する', danger: false }
+}
+
+export function deleteQuestion(p: Plan, refused = false): Question {
+  const { files, extra } = common(p)
+  if (!p.forever) return { title: 'ゴミ箱に入れますか？', lines: [`${countText(p.files)}をゴミ箱に入れます。`, ...extra], files, ok: 'ゴミ箱に入れる', danger: true }
+  return {
+    title: '完全に消えて、元に戻せません',
+    lines: [
+      refused ? 'ゴミ箱に入れられませんでした。' : 'この場所（ルーターにつないだHDDなど）ではゴミ箱が使えません。',
+      `「完全に消す」を押すと、${countText(p.files)}のファイルそのものが消えます。元に戻す方法はありません。`,
+      ...extra,
+    ],
+    files,
+    ok: '完全に消す',
+    danger: true,
+  }
+}
+
+/** Why it was not done. */
+export function troubleText(t: Trouble): string {
+  const n = listed(t.names)
+  switch (t.code) {
+    case 'gone':
+      return `${n}はもうありません（ほかで移動か削除されたようです）。`
+    case 'changed':
+      return `${n}は、一覧に出した後で変わっています。`
+    case 'exists':
+      return `移動先に同じ名前の${n}があります。`
+    case 'differs':
+      return `${n}のコピーが元と同じになりませんでした。`
+    case 'cancelled':
+      return '途中でやめました。'
+    case 'away':
+      return `フォルダ${n}につながりません。`.replace('フォルダ「', '「')
+    case 'outside':
+      return '開いているフォルダの外なので、操作できません。'
+    case 'same':
+      return 'もうそのフォルダにあります。'
+    case 'kind':
+      return '写真と動画だけを操作できます。'
+    case 'busy':
+      return 'ほかの移動か削除が終わるまでお待ちください。'
+    case 'expired':
+      return '確認した内容が古くなりました。もう一度やり直してください。'
+    case 'no-bin':
+      return 'ここではゴミ箱が使えません。'
+    case 'nothing':
+      return '元に戻せる移動はありません。'
+    default:
+      return `${n}でエラーが起きました${t.detail ? `（${t.detail}）` : ''}。`
+  }
+}
+
+/** Nothing was done at all. */
+export const notDone = (what: 'move' | 'undo' | 'delete', t: Trouble) =>
+  `${{ move: '移動しませんでした', undo: '元に戻しませんでした', delete: '削除しませんでした' }[what]}：${troubleText(t)}`
+
+/** The result, said once it is over. */
+export function outcomeText(what: 'move' | 'undo' | 'delete', o: Outcome, plan: Plan | null, dest: string): string {
+  const files = plan ? countText(plan.files) : `${o.moved.length}ファイル`
+  const t = o.trouble
+  if (what === 'delete') {
+    const gone = listed(o.removed.map(base))
+    if (!t) return plan?.forever ? `${files}を完全に消しました。` : `${files}をゴミ箱に入れました。`
+    if (!o.removed.length) return notDone(what, t)
+    return `一部だけ${plan?.forever ? '消しました' : 'ゴミ箱に入れました'}：${gone}。${listed(o.kept.map(base))}は残っています。${troubleText(t)}`
+  }
+  if (!t) return what === 'undo' ? '移動を元に戻しました。' : `${files}を「${dest}」へ移動しました。`
+  if (o.both.length) {
+    const from = listed(o.both.map((x) => base(x[0])))
+    return `移動先には全部そろっていますが、元のフォルダの${from}を消せず、両方にあります。${troubleText(t)}`
+  }
+  if (o.moved.length) {
+    return `途中で止まり、別々のフォルダに分かれました。移動先：${listed(o.moved.map((x) => base(x[1])))}、元のまま：${listed(o.kept.map(base))}。${troubleText(t)}`
+  }
+  return notDone(what, t)
+}

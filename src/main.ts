@@ -12,6 +12,7 @@ import { anchorAt, blockOfCell, blocksOf, blockTops, cellsBetween, cellY, colOf,
 import { groupByDate, settled, type Group, type GroupMode } from './dategroups.ts'
 import { CacheStatusStore, type CacheStatus } from './cachestatus.ts'
 import { baseName, isUnder, join, looksLikeMediaFile, parentOf } from './paths.ts'
+import { deleteQuestion, moveQuestion, notDone, outcomeText, troubleText, type Outcome, type Plan, type Question, type Trouble } from './fileops.ts'
 import { heicNotice, storeFailedText, storeLabel, type HeicSupport } from './heicnotice.ts'
 
 /** size/mtime are null while not known yet (the folder was read by names only) */
@@ -1588,6 +1589,9 @@ function csRefreshCurrent() {
 
 // ------------------------------------------------------------------ tree
 
+/** The backend knows the folder at the top of the tree. */
+let rootSet: Promise<void> = Promise.resolve()
+
 type TNode = { path: string; children: string[] | null; open: boolean }
 
 const tree = new (class {
@@ -1599,6 +1603,8 @@ const tree = new (class {
   setRoot(path: string) {
     this.root = path
     save('root', path)
+    // (photos can be moved and deleted only inside it)
+    rootSet = invoke('set_root', { path }).then(() => {}, () => {})
     if (!this.nodes.has(path)) this.nodes.set(path, { path, children: null, open: true })
     this.nodes.get(path)!.open = true
     this.render()
@@ -1650,7 +1656,7 @@ const tree = new (class {
       const n = this.nodes.get(p)
       if (!n) return
       const row = document.createElement('div')
-      row.className = 'node' + (p === this.selected ? ' sel' : '')
+      row.className = 'node' + (p === this.selected ? ' sel' : '') + (p === dropOn ? ' drop' : '')
       row.style.paddingLeft = `${4 + depth * 14}px`
       row.dataset.path = p
       const tw = document.createElement('span')
@@ -1691,6 +1697,17 @@ $('up').addEventListener('click', () => {
 $('reload').addEventListener('click', () => cur && openFolder(cur, { reload: true }))
 
 document.addEventListener('keydown', (e) => {
+  if (question) return question.key(e)
+  if (drag?.on) {
+    if (e.key === 'Escape') endDrag(false)
+    e.preventDefault()
+    return
+  }
+  if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key === 'z') {
+    e.preventDefault()
+    if (canUndo) undoMove()
+    return
+  }
   if (!$('menu').hidden && e.key === 'Escape') {
     hideMenu()
     return
@@ -1896,6 +1913,12 @@ const preview = new (class {
   load() {
     const f = this.f
     if (!f || f.size === null) return // names only: wait for the size (comes with the thumbnail)
+    if (switching) {
+      // (the backend is on its way to another folder: asked for now, it would be refused)
+      const now = this.token
+      switching.p.then(() => now === this.token && this.f?.path === f.path && this.load())
+      return
+    }
     const t = ++this.token
     const max = neededPx(this.box.clientWidth, this.box.clientHeight, 2048)
     const img = new Image()
@@ -2184,9 +2207,10 @@ const viewer = new (class {
     if (!at) return
     const f = at.sec.files[at.i]
     this.path = path
-    if (at.sec !== curSec) {
-      // On into the next folder: the backend moves there first (pictures are
-      // only read from the current folder).
+    if (at.sec !== curSec || switching) {
+      // On into the next folder: the backend moves there first (pictures are only
+      // read from the current folder). Also for the next photo while it is moving:
+      // asked for now, its picture would be refused.
       this.cancel()
       this.msg.textContent = ''
       switchCurrent(at.sec, { pin: true }).then(() => this.isOpen() && this.path === path && curSec === at.sec && this.go(path))
@@ -2324,6 +2348,366 @@ window.addEventListener('resize', () => {
   }
 })
 
+// ------------------------------------------------------------------ moving and deleting
+//
+// Always: ask the backend what it would do (plan), show that to the user with every
+// file name, and only on their press do exactly that plan. The lists are then
+// corrected from what really happened; what is on screen stays where it is.
+
+/** A question on top of everything. Resolves true only by its button. */
+let question: { key(e: KeyboardEvent): void } | null = null
+function askUser(q: Question, forever = false): Promise<boolean> {
+  hideMenu()
+  const el = $<HTMLDivElement>('ask')
+  const ok = $<HTMLButtonElement>('ask-ok')
+  const no = $<HTMLButtonElement>('ask-no')
+  $('ask-title').textContent = q.title
+  $('ask-lines').replaceChildren(
+    ...q.lines.map((t) => {
+      const p = document.createElement('p')
+      p.textContent = t
+      return p
+    }),
+  )
+  $('ask-files').replaceChildren(
+    ...q.files.map((t) => {
+      const li = document.createElement('li')
+      li.textContent = t
+      return li
+    }),
+  )
+  ok.textContent = q.ok
+  el.classList.toggle('danger', q.danger)
+  el.classList.toggle('forever', forever)
+  el.hidden = false
+  // Enter does what the focused button says: for deleting that is "no".
+  ;(q.danger ? no : ok).focus()
+  return new Promise((resolve) => {
+    const end = (yes: boolean) => {
+      question = null
+      el.hidden = true
+      ok.onclick = no.onclick = null
+      if (!viewer.isOpen()) scroller.focus({ preventScroll: true })
+      resolve(yes)
+    }
+    ok.onclick = () => end(true)
+    no.onclick = () => end(false)
+    question = {
+      key(e) {
+        if (e.key === 'Escape') {
+          e.preventDefault()
+          end(false)
+        } else if (e.key === 'Tab' || e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+          e.preventDefault()
+          ;(document.activeElement === no ? ok : no).focus()
+        } else if ((e.key !== 'Enter' && e.key !== ' ') || e.repeat || (document.activeElement !== ok && document.activeElement !== no)) {
+          e.preventDefault() // (a held Enter does not press the next question's button)
+        }
+      },
+    }
+  })
+}
+
+let toastTimer = 0
+function toast(text: string, opts: { bad?: boolean; button?: string; run?: () => void; stay?: boolean } = {}) {
+  clearTimeout(toastTimer)
+  const el = $('toast')
+  const b = $<HTMLButtonElement>('toast-do')
+  $('toast-text').textContent = text
+  el.classList.toggle('bad', !!opts.bad)
+  b.hidden = !opts.button
+  b.textContent = opts.button ?? ''
+  b.onclick = opts.run ?? null
+  $('toast-close').hidden = !!opts.stay
+  el.hidden = false
+  // Trouble stays until it is closed.
+  if (!opts.bad && !opts.stay) toastTimer = window.setTimeout(hideToast, 20000)
+}
+function hideToast() {
+  clearTimeout(toastTimer)
+  $('toast').hidden = true
+}
+$('toast-close').addEventListener('click', hideToast)
+
+type OpDone = Outcome & { folders: ListingOut[]; touched: string[] }
+/** the last move can be undone (the backend remembers it) */
+let canUndo = false
+/** from the question to the end: one at a time */
+let opBusy = false
+
+const asTrouble = (e: unknown): Trouble =>
+  e && typeof e === 'object' && 'code' in e ? (e as Trouble) : { code: 'io', names: [], detail: String(e) }
+const seen = (f: FileInfo) => ({ path: f.path, size: f.size, mtime: f.mtime })
+
+async function oneOp(run: () => Promise<void>) {
+  if (opBusy) return toast(troubleText({ code: 'busy', names: [], detail: '' }), { bad: true })
+  opBusy = true
+  hideToast() // (what was said about the last one)
+  try {
+    await rootSet
+    await run()
+  } finally {
+    opBusy = false
+  }
+}
+
+/** Shows that it is running, should it take a moment (a copy to another drive). */
+async function running(text: string, cmd: string, args: Record<string, unknown>): Promise<OpDone> {
+  hideToast()
+  const show = (t: string) => toast(t, { stay: true, button: cmd === 'undo_move' || text.includes('移動') ? 'やめる' : undefined, run: () => invoke('cancel_op') })
+  const timer = window.setTimeout(() => show(`${text}…`), 400)
+  progress = (p) => {
+    clearTimeout(timer)
+    show(`${text}…（コピーして中身を確かめています ${Math.floor((p.done / Math.max(1, p.total)) * 100)}%）`)
+  }
+  try {
+    return await invoke<OpDone>(cmd, args)
+  } finally {
+    clearTimeout(timer)
+    progress = null
+    hideToast()
+  }
+}
+let progress: ((p: { done: number; total: number }) => void) | null = null
+listen<{ done: number; total: number }>('op-progress', (e) => progress?.(e.payload))
+listen('op-closing', () => toast('写真の移動か削除が終わっていません。もう一度閉じると、途中でも終わります（元の写真は残ります）。', { bad: true }))
+
+function movePhoto(f: FileInfo, dest: string) {
+  return oneOp(async () => {
+    let plan: Plan
+    try {
+      plan = await invoke<Plan>('plan_move', { photo: seen(f), dest })
+    } catch (e) {
+      return refused('move', asTrouble(e), f, dest)
+    }
+    if (!(await askUser(moveQuestion(plan, baseName(dest))))) return
+    try {
+      const done = await running('移動しています', 'run_plan', { id: plan.id })
+      canUndo = done.undo || (canUndo && !done.moved.length && !done.both.length)
+      finished(done)
+      const text = outcomeText('move', done, plan, baseName(dest))
+      if (done.trouble) {
+        toast(text, { bad: true })
+        await stale(done.trouble, f, dest)
+      } else toast(text, { button: '元に戻す', run: undoMove })
+    } catch (e) {
+      refused('move', asTrouble(e), f, dest)
+    }
+  })
+}
+
+function deletePhoto(f: FileInfo) {
+  return oneOp(async () => {
+    // (Twice at most: where the trash turns out not to work, the other question.)
+    for (let again = false; ; again = true) {
+      let plan: Plan
+      try {
+        plan = await invoke<Plan>('plan_delete', { photo: seen(f) })
+      } catch (e) {
+        return refused('delete', asTrouble(e), f)
+      }
+      if (!(await askUser(deleteQuestion(plan, again), plan.forever))) return
+      try {
+        const done = await running('削除しています', 'run_plan', { id: plan.id })
+        finished(done)
+        if (done.trouble?.code === 'no-bin' && !again) continue
+        toast(outcomeText('delete', done, plan, ''), { bad: !!done.trouble })
+        if (done.trouble) await stale(done.trouble, f)
+      } catch (e) {
+        refused('delete', asTrouble(e), f)
+      }
+      return
+    }
+  })
+}
+
+function undoMove() {
+  return oneOp(async () => {
+    try {
+      const done = await running('移動を元に戻しています', 'undo_move', {})
+      canUndo = done.undo
+      finished(done)
+      toast(outcomeText('undo', done, null, ''), { bad: !!done.trouble, ...(done.trouble && canUndo ? { button: 'もう一度', run: undoMove } : {}) })
+      const back = done.moved.map((m) => m[1]).find((p) => findFile(p))
+      if (back && !done.trouble && !viewer.isOpen()) select(back)
+    } catch (e) {
+      canUndo = asTrouble(e).code === 'busy'
+      toast(notDone('undo', asTrouble(e)), { bad: true })
+    }
+  })
+}
+
+function refused(what: 'move' | 'delete', t: Trouble, f: FileInfo, dest?: string) {
+  toast(notDone(what, t), { bad: true })
+  return stale(t, f, dest)
+}
+
+/** The list was out of date: the folder is read again (the view stays). */
+async function stale(t: Trouble, f: FileInfo, dest?: string) {
+  const from = parentOf(f.path)
+  if ((t.code === 'gone' || t.code === 'changed') && from) await refreshFolder(from, f.path)
+  else if (t.code === 'exists' && dest) await refreshFolder(dest)
+}
+async function refreshFolder(path: string, photo?: string) {
+  try {
+    folderNow(await invoke<ListingOut>('refresh_folder', { path, photo }))
+  } catch {
+    // (not reachable: the list stays as it is)
+  }
+}
+
+/** The lists after something was moved or deleted. */
+function finished(done: OpDone) {
+  const gone = new Set([...done.moved.map((m) => m[0]), ...done.removed])
+  // What is shown next, if the photo shown went: the one after it, else before.
+  const next = (list: FileInfo[], path: string | null) => {
+    const i = list.findIndex((f) => f.path === path)
+    if (i < 0 || !gone.has(path!)) return undefined
+    return (list.slice(i + 1).find((f) => !gone.has(f.path)) ?? list.slice(0, i).reverse().find((f) => !gone.has(f.path)))?.path ?? null
+  }
+  const inView = viewer.isOpen() ? next(viewer.photos(), viewer.path) : undefined
+  const selected = next(sectionOf(sel === null ? null : parentOf(sel))?.files ?? [], sel)
+  for (const l of done.folders) folderNow(l)
+  // Folders the cache does not know: read now.
+  for (const p of done.touched) if (!done.folders.some((l) => l.path === p)) refreshFolder(p)
+  if (selected !== undefined && inView === undefined) select(selected)
+  if (inView) viewer.go(inView)
+  else if (inView === null) viewer.close(false)
+}
+
+/** A folder's contents changed: wherever it is shown, without moving the view. */
+function folderNow(l: ListingOut) {
+  const s = sectionOf(l.path)
+  if (s && s === curSec && l.gen === gen) applyListing(l)
+  else if (s && s.state === 'ready') {
+    fillSection(s, l.dirs, l.files)
+    if (sel !== null && parentOf(sel) === l.path && !s.index.has(sel)) select(null)
+  } else if (!s) {
+    remember({ path: l.path, dirs: l.dirs, files: l.files, read: false })
+    ends.clear()
+    // It had no photos and was passed over, between two folders shown: there now.
+    const k = l.files.length ? sections.findIndex((x, i) => {
+      const r = i + 1 < sections.length ? nextPhotoFolder(x.path, 1, tree.root, knownK) : null
+      return !!r && 'path' in r && r.path === l.path
+    }) : -1
+    if (k >= 0) {
+      const added = newSection(l.path)
+      relayout(() => sections.splice(k + 1, 0, added))
+      fillSection(added, l.dirs, l.files)
+    }
+  }
+  cs.refresh(l.path)
+  queueRender()
+}
+
+// Dragging a photo to a folder of the tree. (Pointer events, not the browser's own
+// drag: that one is taken by the window, for folders dropped on it from outside.)
+let drag: { f: FileInfo; el: HTMLElement; x: number; y: number; id: number; on: boolean } | null = null
+/** the folder it would go to now */
+let dropOn: string | null = null
+let ghost: HTMLDivElement | null = null
+let openTimer = 0
+let edgeTimer = 0
+const DRAG_FROM = 6
+
+scroller.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0 || e.ctrlKey || question || drag) return
+  const r = shownAt(e)
+  const f = r && fileOfShown(r)
+  if (f) drag = { f, el: r.el, x: e.clientX, y: e.clientY, id: e.pointerId, on: false }
+})
+window.addEventListener('pointermove', (e) => {
+  if (!drag || e.pointerId !== drag.id) return
+  if (!(e.buttons & 1)) return endDrag(false) // (let go outside the window)
+  if (!drag.on) {
+    if (Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < DRAG_FROM) return
+    startDrag()
+  }
+  drag.x = e.clientX
+  drag.y = e.clientY
+  aim()
+})
+window.addEventListener('pointerup', (e) => drag && e.pointerId === drag.id && endDrag(true))
+window.addEventListener('pointercancel', (e) => drag && e.pointerId === drag.id && endDrag(false))
+window.addEventListener('blur', () => endDrag(false))
+/** The click that ends a drag is not a click. */
+let dragged = false
+window.addEventListener(
+  'click',
+  (e) => {
+    if (!dragged) return
+    dragged = false
+    e.stopPropagation()
+    e.preventDefault()
+  },
+  true,
+)
+
+function startDrag() {
+  const d = drag!
+  d.on = true
+  hideMenu()
+  ghost = document.createElement('div')
+  ghost.id = 'ghost'
+  if (d.f.state === 1) {
+    const img = new Image()
+    img.src = thumbUrl(d.f)
+    ghost.append(img)
+  }
+  ghost.append(document.createElement('span'))
+  document.body.append(ghost)
+  document.body.classList.add('dragging')
+  d.el.classList.add('lifted')
+  // The tree scrolls while the photo is held at its upper or lower edge.
+  edgeTimer = window.setInterval(() => {
+    const r = tree.el.getBoundingClientRect()
+    if (!drag || drag.x > r.right || drag.x < r.left) return
+    const by = drag.y < r.top + 24 && drag.y > r.top - 40 ? -10 : drag.y > r.bottom - 24 && drag.y < r.bottom + 40 ? 10 : 0
+    if (by) {
+      tree.el.scrollTop += by
+      aim()
+    }
+  }, 30)
+}
+
+/** The folder under the pointer lights up; held over a closed one, it opens. */
+function aim() {
+  const d = drag!
+  ghost!.style.left = `${d.x + 14}px`
+  ghost!.style.top = `${d.y + 10}px`
+  const row = (document.elementFromPoint(d.x, d.y) as HTMLElement | null)?.closest<HTMLElement>('#tree .node')
+  const over = row?.dataset.path ?? null
+  const own = over !== null && over === parentOf(d.f.path)
+  const to = own ? null : over
+  if (to !== dropOn) {
+    dropOn = to
+    clearTimeout(openTimer)
+    const n = over === null ? undefined : tree.nodes.get(over)
+    if (to !== null && n && !n.open) openTimer = window.setTimeout(() => dropOn === to && !n.open && tree.toggle(to), 700)
+    for (const el of tree.el.querySelectorAll<HTMLElement>('.node')) el.classList.toggle('drop', el.dataset.path === to)
+  }
+  ghost!.classList.toggle('on', to !== null)
+  ghost!.querySelector('span')!.textContent = to !== null ? `「${baseName(to)}」へ移動` : own ? 'いまのフォルダです' : d.f.name
+}
+
+function endDrag(drop: boolean) {
+  const d = drag
+  const to = dropOn
+  drag = null
+  dropOn = null
+  clearTimeout(openTimer)
+  clearInterval(edgeTimer)
+  if (!d?.on) return
+  ghost?.remove()
+  ghost = null
+  document.body.classList.remove('dragging')
+  for (const el of document.querySelectorAll('.lifted, .node.drop')) el.classList.remove('lifted', 'drop')
+  clicks.reset()
+  dragged = drop
+  setTimeout(() => (dragged = false), 0)
+  if (drop && to !== null) movePhoto(d.f, to)
+}
+
 // ------------------------------------------------------------------ right-click menu
 
 function showMenu(x: number, y: number, f: FileInfo, inViewer = false) {
@@ -2340,6 +2724,9 @@ function showMenu(x: number, y: number, f: FileInfo, inViewer = false) {
   }
   if (!f.video && !inViewer) item('大きく表示', () => viewer.open(f.path))
   item(f.video ? 'OSのアプリで再生' : 'OSのアプリで開く', () => openInOs(f))
+  if (canUndo) item('直前の移動を元に戻す', () => undoMove())
+  item('削除…', () => deletePhoto(f))
+  m.lastElementChild!.classList.add('danger')
   m.hidden = false
   const r = m.getBoundingClientRect()
   m.style.left = `${Math.min(x, window.innerWidth - r.width - 4)}px`
@@ -2376,6 +2763,7 @@ async function selftest() {
   window.addEventListener('error', (e) => log(`JS error: ${e.message}`))
   window.addEventListener('unhandledrejection', (e) => log(`JS rejection: ${e.reason}`))
   log('selftest started')
+  if (tree.root && baseName(tree.root).startsWith('ponponthumbs-selftest')) return filesTest(tree.root, log)
   const report = (label: string) => {
     const imgs = [...scroller.querySelectorAll('img')] as HTMLImageElement[]
     const ok = imgs.filter((i) => i.complete && i.naturalWidth > 0).length
@@ -2459,6 +2847,52 @@ selftest()
 
 /** Selection, preview, large view and labels, driven like a user would (never
  * opens anything in another app). Logged as "[ui] ..." lines. */
+/** Moves and deletes for real, through the real questions. Only in a folder made for
+ * it (named "ponponthumbs-selftest..."), with the subfolders a (photos) and b. */
+async function filesTest(root: string, log: (m: string) => Promise<unknown>) {
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
+  const until = async (ok: () => boolean, ms = 15000) => {
+    for (const t = performance.now(); !ok() && performance.now() - t < ms; ) await wait(20)
+    return ok()
+  }
+  const [a, b] = [join(root, 'a'), join(root, 'b')]
+  const names = async (p: string) => ((await invoke<PeekOut>('refresh_folder', { path: p })).files.map((f) => f.name).join(','))
+  await openFolder(a, { reroot: false })
+  await until(() => files.length > 0 && files.every((f) => f.state !== 0))
+  await wait(500)
+  log(`before: a=${await names(a)} b=${await names(b)}`)
+  /** Runs it and presses the button (or not) of every question. */
+  const answer = async (what: string, run: Promise<unknown>, yes: boolean) => {
+    let done = false
+    run.finally(() => (done = true))
+    while (!done) {
+      if (question) {
+        log(`${what}: asked "${$('ask-title').textContent}" / ${$('ask-lines').textContent} / ${[...document.querySelectorAll('#ask-files li')].map((e) => e.textContent).join(', ')} / [${$('ask-ok').textContent}] focus=${document.activeElement?.id}`)
+        $(yes ? 'ask-ok' : 'ask-no').click()
+      }
+      await wait(30)
+    }
+    await wait(300)
+    log(`${what}: said "${$('toast').hidden ? '' : $('toast-text').textContent}" a=${await names(a)} b=${await names(b)} shown=${sections.map((s) => `${baseName(s.path)}:${s.files.length}(${s.files.filter((f) => f.state === 0).length} waiting)`).join(' ')} sel=${sel ? baseName(sel) : '-'}`)
+  }
+  const pick = (n: string) => files.find((f) => f.name === n)!
+  await answer('move, no', movePhoto(files[0], b), false)
+  await answer('move', movePhoto(files[0], b), true)
+  await answer('undo', undoMove(), true)
+  const live = files.find((f) => f.video)
+  if (live) await answer('move live', movePhoto(live, b), true)
+  if (live) await answer('undo live', undoMove(), true)
+  const taken = files.find((f) => f.name.startsWith('taken'))
+  if (taken) await answer('name taken', movePhoto(pick(taken.name), b), true)
+  const f = files.find((x) => x.name.startsWith('delete'))
+  if (f) {
+    select(f.path)
+    await answer('delete, no', deletePhoto(f), false)
+    await answer('delete', deletePhoto(pick(f.name)), true)
+  }
+  log('files done')
+}
+
 async function selectionTest(log: (m: string) => Promise<unknown>, wait: (ms: number) => Promise<unknown>) {
   if (!curSec?.files.length) return
   scroller.scrollTop = 0

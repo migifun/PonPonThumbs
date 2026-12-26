@@ -1,17 +1,22 @@
 //! PonPonThumbs backend.
 //!
-//! The photo folders are only ever read. Thumbnails and folder listings are cached in
-//! the app's own data folder on the local disk.
+//! The photo folders are only read, except when the user moves or deletes a photo
+//! (`ops`, `fsmove`, `trash`: the only code that changes them). Thumbnails and folder
+//! listings are cached in the app's own data folder on the local disk.
 
 pub mod cache;
+pub mod fsmove;
 pub mod heif;
 #[cfg(target_os = "macos")]
 pub mod imageio;
 pub mod listing;
+pub mod live;
+pub mod ops;
 pub mod reader;
 pub mod scheduler;
 pub mod taken;
 pub mod thumb;
+pub mod trash;
 pub mod video;
 pub mod views;
 #[cfg(target_os = "macos")]
@@ -23,6 +28,7 @@ pub mod mf;
 
 use cache::{Cache, ThumbState};
 use listing::Listing;
+use ops::{Ops, Outcome, PlanOut, Trouble};
 use scheduler::{Item, Scheduler};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -40,6 +46,8 @@ struct AppState {
     taken: Arc<views::TakenReads>,
     /// Folders whose missing capture times are being filled in, with their session.
     filling: std::sync::Mutex<std::collections::HashSet<(u64, String)>>,
+    /// Moving and deleting photos.
+    ops: Ops,
 }
 
 #[derive(Serialize, Clone)]
@@ -235,7 +243,14 @@ async fn open_folder(app: AppHandle, path: String) -> Result<OpenOut, String> {
         let Some(cancel) = st.sched.cancel_flag(gen) else { return }; // already moved on
         // 1. Names only: one quick round trip, so the tiles appear at once. Sizes and
         //    times are learned by the thumbnail workers when they open each file.
-        let names = match listing::list_names_cancellable(Path::new(&path2), &cancel) {
+        //    (Again if a photo was moved or deleted meanwhile: it may list it still.)
+        let mut then = st.ops.changes();
+        let mut read = listing::list_names_cancellable(Path::new(&path2), &cancel);
+        while read.is_ok() && st.ops.changes() != then {
+            then = st.ops.changes();
+            read = listing::list_names_cancellable(Path::new(&path2), &cancel);
+        }
+        let names = match read {
             Ok(l) => l.with_known_from(prev.as_ref()),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return, // user moved on
             Err(e) => {
@@ -250,9 +265,12 @@ async fn open_folder(app: AppHandle, path: String) -> Result<OpenOut, String> {
             // Same names as last time: just confirm.
             let _ = app2.emit("listing-confirmed", serde_json::json!({ "gen": gen, "list_ms": list_ms }));
         } else {
-            st.cache.put_listing(&path2, &current);
-            let out = prepare(&st, gen, &path2, &current, false, list_ms);
-            let _ = app2.emit("listing", out);
+            // (Changed just now: the UI has got the new list from that already.)
+            st.ops.still(then, || {
+                st.cache.put_listing(&path2, &current);
+                let out = prepare(&st, gen, &path2, &current, false, list_ms);
+                let _ = app2.emit("listing", out);
+            });
         }
 
         // 2. Files can change without their names changing. Checking sizes/times is
@@ -263,21 +281,24 @@ async fn open_folder(app: AppHandle, path: String) -> Result<OpenOut, String> {
             return;
         }
         let t = std::time::Instant::now();
+        let then = st.ops.changes();
         let Ok(full) = listing::list_sizes_cancellable(Path::new(&path2), &cancel) else { return };
         eprintln!("[pv] checked sizes in {} in {} ms", path2, t.elapsed().as_millis());
-        if !full.same_names(&current) {
-            // Changed again meanwhile; the next visit sorts it out.
-            st.cache.put_listing(&path2, &full);
-            return;
-        }
-        let changed = files_changed(&path2, &current, &full, &st.cache.states_for_dir(&path2));
-        if full != current {
-            st.cache.put_listing(&path2, &full);
-        }
-        if changed {
-            let out = prepare(&st, gen, &path2, &full, false, list_ms);
-            let _ = app2.emit("listing", out);
-        }
+        st.ops.still(then, || {
+            if !full.same_names(&current) {
+                // Changed again meanwhile; the next visit sorts it out.
+                st.cache.put_listing(&path2, &full);
+                return;
+            }
+            let changed = files_changed(&path2, &current, &full, &st.cache.states_for_dir(&path2));
+            if full != current {
+                st.cache.put_listing(&path2, &full);
+            }
+            if changed {
+                let out = prepare(&st, gen, &path2, &full, false, list_ms);
+                let _ = app2.emit("listing", out);
+            }
+        });
     });
     Ok(OpenOut { gen, cached })
 }
@@ -339,11 +360,12 @@ async fn list_subdirs(app: AppHandle, path: String) -> Result<Vec<String>, Strin
         let dirs = l.dirs.clone();
         std::thread::spawn(move || {
             // Names only (fast); sizes we already know are kept.
+            let st = app2.state::<AppState>();
+            let then = st.ops.changes();
             if let Ok(fresh) = listing::list_names_cancellable(Path::new(&p), &AtomicBool::new(false)) {
-                let st = app2.state::<AppState>();
                 if !fresh.same_names(&l) {
                     let fresh = fresh.with_known_from(Some(&l));
-                    st.cache.put_listing(&p, &fresh);
+                    st.ops.still(then, || st.cache.put_listing(&p, &fresh));
                     if fresh.dirs != l.dirs {
                         let _ = app2.emit("subdirs", SubdirsOut { path: p, dirs: fresh.dirs });
                     }
@@ -402,7 +424,7 @@ fn ui_log(msg: String) {
 
 #[tauri::command]
 async fn open_file(path: String) -> Result<(), String> {
-    // Hands the file to the OS default app (Preview / Photos). We never modify it.
+    // Hands the file to the OS default app (Preview / Photos).
     on_own_thread(move || open::that_detached(&path).map_err(|e| e.to_string())).await?
 }
 
@@ -606,6 +628,155 @@ fn fill_dates(app: AppHandle, gen: u64, path: String) {
     });
 }
 
+// ---------------------------------------------------------------- moving, deleting
+
+/// The folder at the top of the folder list: photos are moved and deleted only
+/// inside it.
+#[tauri::command]
+async fn set_root(app: AppHandle, path: String) -> Result<(), String> {
+    on_own_thread(move || app.state::<AppState>().ops.set_root(Path::new(&path))).await
+}
+
+/// A photo as the list shows it.
+#[derive(Deserialize)]
+struct Seen {
+    path: String,
+    size: Option<u64>,
+    mtime: Option<i64>,
+}
+
+fn crashed(e: String) -> Trouble {
+    Trouble { code: "io", names: vec![], detail: e }
+}
+
+/// What moving `photo` to the folder `dest` would do. Changes nothing.
+#[tauri::command]
+async fn plan_move(app: AppHandle, photo: Seen, dest: String) -> Result<PlanOut, Trouble> {
+    on_own_thread(move || app.state::<AppState>().ops.plan_move(Path::new(&photo.path), (photo.size, photo.mtime), Path::new(&dest))).await.map_err(crashed)?
+}
+
+/// What deleting `photo` would do. Changes nothing.
+#[tauri::command]
+async fn plan_delete(app: AppHandle, photo: Seen) -> Result<PlanOut, Trouble> {
+    on_own_thread(move || app.state::<AppState>().ops.plan_delete(Path::new(&photo.path), (photo.size, photo.mtime))).await.map_err(crashed)?
+}
+
+#[derive(Serialize)]
+struct Done {
+    #[serde(flatten)]
+    outcome: Outcome,
+    /// The folders it touched, as they are now (those the cache knows).
+    folders: Vec<ListingOut>,
+    /// All folders it touched.
+    touched: Vec<String>,
+}
+
+/// Does what was planned and shown to the user (see `ops`).
+#[tauri::command]
+async fn run_plan(app: AppHandle, id: u64) -> Result<Done, Trouble> {
+    on_own_thread(move || finish(&app, |p| app.state::<AppState>().ops.run(id, p))).await.map_err(crashed)?
+}
+
+#[tauri::command]
+async fn undo_move(app: AppHandle) -> Result<Done, Trouble> {
+    on_own_thread(move || finish(&app, |p| app.state::<AppState>().ops.undo(p))).await.map_err(crashed)?
+}
+
+/// Stops a copy to another drive (nothing is moved then).
+#[tauri::command]
+fn cancel_op(state: State<'_, AppState>) {
+    state.ops.cancel();
+}
+
+fn finish(app: &AppHandle, op: impl FnOnce(&dyn Fn(u64, u64)) -> Result<Outcome, Trouble>) -> Result<Done, Trouble> {
+    let last = std::cell::Cell::new(std::time::Instant::now());
+    let outcome = op(&|done, total| {
+        if last.get().elapsed().as_millis() >= 150 {
+            last.set(std::time::Instant::now());
+            let _ = app.emit("op-progress", serde_json::json!({ "done": done, "total": total }));
+        }
+    })?;
+    let st = app.state::<AppState>();
+    let (folders, touched) = after(&st, &outcome);
+    Ok(Done { outcome, folders, touched })
+}
+
+fn split(path: &str) -> (String, String) {
+    let p = Path::new(path);
+    (p.parent().unwrap_or(Path::new("")).to_string_lossy().into_owned(), p.file_name().unwrap_or_default().to_string_lossy().into_owned())
+}
+
+/// Cache and lists follow what was done, without reading the folders again.
+fn after(st: &AppState, o: &Outcome) -> (Vec<ListingOut>, Vec<String>) {
+    st.ops.changed(|| {
+        // folder -> (names gone, names new)
+        let mut dirs: std::collections::BTreeMap<String, (Vec<String>, Vec<(String, fsmove::Stamp)>)> = Default::default();
+        for ((from, to), (was, now)) in o.moved.iter().zip(&o.stamps) {
+            let ((a, n), (b, m)) = (split(from), split(to));
+            st.cache.move_file(from, to, &b, (was.size, was.mtime), (now.size, now.mtime));
+            dirs.entry(a).or_default().0.push(n);
+            dirs.entry(b).or_default().1.push((m, *now));
+        }
+        for (_, to) in &o.both {
+            let (b, m) = split(to);
+            if let Ok(s) = fsmove::stamp(Path::new(to)) {
+                dirs.entry(b).or_default().1.push((m, s));
+            }
+        }
+        for p in &o.removed {
+            let (a, n) = split(p);
+            st.cache.remove_file(p);
+            dirs.entry(a).or_default().0.push(n);
+        }
+        let mut out = Vec::new();
+        for (dir, (gone, new)) in &dirs {
+            let Some(mut l) = st.cache.get_listing(dir) else { continue };
+            ops::edit_listing(&mut l, gone, new);
+            st.cache.put_listing(dir, &l);
+            out.push(folder_now(st, dir, &l));
+        }
+        (out, dirs.into_keys().collect())
+    })
+}
+
+/// A folder's contents for the UI; the current one's also for the scheduler.
+fn folder_now(st: &AppState, dir: &str, l: &Listing) -> ListingOut {
+    let (gen, cur) = st.sched.current();
+    if cur == dir {
+        return prepare(st, gen, dir, l, false, 0);
+    }
+    let (files, _) = files_out(st, dir, l);
+    ListingOut { gen: 0, path: dir.to_string(), dirs: l.dirs.clone(), files, cached: false, list_ms: 0, seq: 0 }
+}
+
+/// The list was out of date (a photo gone or changed): the folder's names are read
+/// again, and size and time of `photo`.
+#[tauri::command]
+async fn refresh_folder(app: AppHandle, path: String, photo: Option<String>) -> Result<ListingOut, String> {
+    on_own_thread(move || {
+        let st = app.state::<AppState>();
+        for _ in 0..5 {
+            let then = st.ops.changes();
+            let prev = st.cache.get_listing(&path);
+            let mut l = listing::list_names_cancellable(Path::new(&path), &AtomicBool::new(false)).map_err(|e| e.to_string())?.with_known_from(prev.as_ref());
+            if let Some(p) = &photo {
+                let name = split(p).1;
+                if let (Some(f), Ok(s)) = (l.files.iter_mut().find(|f| f.name == name), fsmove::stamp(Path::new(p))) {
+                    (f.size, f.mtime) = (Some(s.size), Some(s.mtime));
+                }
+            }
+            if let Some(out) = st.ops.still(then, || {
+                st.cache.put_listing(&path, &l);
+                folder_now(&st, &path, &l)
+            }) {
+                return Ok(out);
+            }
+        }
+        Err("changing all the time".to_string())
+    })
+    .await?
+}
+
 fn thumb_response(state: &AppState, uri: &str) -> tauri::http::Response<Vec<u8>> {
     use tauri::http::Response;
     // thumb://localhost/<percent-encoded path>?v=...
@@ -669,8 +840,20 @@ pub fn run() {
                 let sched = sched.clone();
                 move || sched.wake()
             });
-            app.manage(AppState { cache, sched, views: Default::default(), taken: Default::default(), filling: Default::default() });
+            let own = app.path().app_data_dir().unwrap_or_else(|_| dir.clone());
+            app.manage(AppState { cache, sched, views: Default::default(), taken: Default::default(), filling: Default::default(), ops: Ops::new(&own) });
             Ok(())
+        })
+        // Closed while photos are being moved: once, the UI says so instead (what is
+        // half done is safe either way, see `fsmove::Journal`).
+        .on_window_event(|w, e| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = e {
+                static TOLD: AtomicBool = AtomicBool::new(false);
+                if w.state::<AppState>().ops.is_busy() && !TOLD.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    api.prevent_close();
+                    let _ = w.emit("op-closing", ());
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             open_folder,
@@ -689,7 +872,14 @@ pub fn run() {
             heic_support,
             open_store,
             cache_info,
-            clear_cache
+            clear_cache,
+            set_root,
+            plan_move,
+            plan_delete,
+            run_plan,
+            undo_move,
+            cancel_op,
+            refresh_folder
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -698,6 +888,47 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// After a move the lists and the cache are right without reading a folder again.
+    #[test]
+    fn lists_follow_a_move_and_a_deletion() {
+        let d = std::env::temp_dir().join(format!("pv-lib-after-{}", std::process::id()));
+        std::fs::remove_dir_all(&d).ok();
+        let (a, b) = (d.join("a"), d.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        for n in ["1.jpg", "2.jpg", "3.jpg"] {
+            image::RgbImage::from_pixel(8, 8, image::Rgb([1, 2, 3])).save(a.join(n)).unwrap();
+        }
+        let cache = Arc::new(Cache::open(&d.join("cache")).unwrap());
+        let sched = Scheduler::new(cache.clone(), |_| {});
+        let st = AppState { cache, sched, views: Default::default(), taken: Default::default(), filling: Default::default(), ops: Ops::new(&d.join("app")) };
+        st.ops.set_root(&d);
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        let (sa, sb) = (s(&a), s(&b));
+        for p in [&a, &b] {
+            st.cache.put_listing(&s(p), &listing::list_dir(p).unwrap());
+        }
+        let was = fsmove::stamp(&a.join("2.jpg")).unwrap();
+        st.cache.put_thumbs(&[cache::NewThumb { path: &s(&a.join("2.jpg")), dir: &sa, size: was.size, mtime: was.mtime, jpeg: Some(b"t"), dur: None, fver: None, taken: Some("2024-01-01 00:00:00") }]);
+        let gen = st.sched.begin(&sa);
+        let then = st.ops.changes();
+        let plan = st.ops.plan_move(&a.join("2.jpg"), (Some(was.size), Some(was.mtime)), &b).unwrap();
+        let o = st.ops.run(plan.id, &|_, _| {}).unwrap();
+        let (folders, touched) = after(&st, &o);
+        assert_eq!(touched, [sa.clone(), sb.clone()]);
+        let names = |l: &ListingOut| l.files.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+        assert_eq!((names(&folders[0]), folders[0].gen), (vec!["1.jpg".to_string(), "3.jpg".into()], gen), "the current folder, also for the scheduler");
+        assert_eq!((names(&folders[1]), folders[1].files[0].state, folders[1].files[0].taken.as_deref()), (vec!["2.jpg".to_string()], 1, Some("2024-01-01 00:00:00")), "with its thumbnail");
+        // A folder listed before the move does not bring the photo back.
+        assert!(st.ops.still(then, || ()).is_none());
+        assert!(st.cache.get_listing(&sa).unwrap().files.iter().all(|f| f.name != "2.jpg"));
+        assert_eq!(st.cache.get_listing(&sa).unwrap().files.len(), 2);
+        let o = Outcome { removed: vec![s(&b.join("2.jpg"))], ..Default::default() };
+        assert!(after(&st, &o).0[0].files.is_empty());
+        assert!(st.cache.get_thumb(&s(&b.join("2.jpg"))).is_none());
+        std::fs::remove_dir_all(&d).ok();
+    }
 
     /// The selected photo's capture time is read on its own (old cache rows have
     /// none yet), kept for the same file version, and an unreadable file is an

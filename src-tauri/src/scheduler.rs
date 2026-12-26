@@ -425,6 +425,12 @@ impl Scheduler {
     }
 
     /// Folder of session `gen`, if it is the current one.
+    /// The session now and its folder.
+    pub fn current(&self) -> (u64, String) {
+        let s = self.inner.state.lock().unwrap();
+        (s.gen, s.dir.clone())
+    }
+
     pub fn dir(&self, gen: u64) -> Option<String> {
         let s = self.inner.state.lock().unwrap();
         (s.gen == gen).then(|| s.dir.clone())

@@ -49,6 +49,18 @@ jobs:
         working-directory: src-tauri
         run: cargo test
 
+      # Moving between real drives (the runner's second disk, and this disk as a
+      # network path), and a place without a recycle bin.
+      - name: Move and delete on other drives
+        working-directory: src-tauri
+        shell: pwsh
+        run: |
+          $c = New-Item -ItemType Directory "C:\ppt-test"
+          $d = New-Item -ItemType Directory "D:\ppt-test"
+          $env:PPT_OTHER_DRIVES = "C:\ppt-test;D:\ppt-test;\\localhost\C$\ppt-test"
+          $env:PPT_NO_TRASH = "\\localhost\C$\ppt-test"
+          cargo test --lib -- --nocapture fsmove:: trash:: ops::
+
       # What this Windows reports for HEIC (extensions present or not, error codes).
       - name: WIC / HEIC report
         working-directory: src-tauri

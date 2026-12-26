@@ -7,6 +7,7 @@ import { spawn } from 'node:child_process'
 import { readFileSync, writeFileSync, existsSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { dateCases } from './dates.mjs'
+import { fileCases } from './files.mjs'
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
@@ -85,10 +86,25 @@ export async function openPage(chrome, profile, url, flags = []) {
       }
     },
     key: async (key, code = key) => {
-      await send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, windowsVirtualKeyCode: { ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Escape: 27, Enter: 13 }[key] })
+      await send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, windowsVirtualKeyCode: { ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Escape: 27, Enter: 13, Tab: 9 }[key], ...(key === 'Enter' ? { text: '\r' } : {}) })
       await send('Input.dispatchKeyEvent', { type: 'keyUp', key, code })
     },
     mouse,
+    async rightClick(pt) {
+      if (!pt) throw new Error('nothing to click there')
+      await mouse('mouseMoved', pt.x, pt.y)
+      await mouse('mousePressed', pt.x, pt.y, { button: 'right', clickCount: 1 })
+      await mouse('mouseReleased', pt.x, pt.y, { button: 'right', clickCount: 1 })
+    },
+    /** Holds a photo and carries it there (not let go yet). */
+    async drag(from, to) {
+      if (!from || !to) throw new Error('nothing to drag there')
+      await mouse('mouseMoved', from.x, from.y)
+      await mouse('mousePressed', from.x, from.y, { button: 'left', clickCount: 1 })
+      for (let k = 1; k <= 8; k++) await mouse('mouseMoved', Math.round(from.x + ((to.x - from.x) * k) / 8), Math.round(from.y + ((to.y - from.y) * k) / 8), { button: 'left', buttons: 1 })
+      await sleep(60)
+    },
+    drop: (at) => mouse('mouseReleased', at.x, at.y, { button: 'left', clickCount: 1 }),
     /** a picture of the page, if UICHECK_SHOTS names a folder for them */
     async shot(name) {
       if (!process.env.UICHECK_SHOTS) return
@@ -201,6 +217,37 @@ export const cases = {
     return out
   },
 
+  // → pressed quickly on into the next folder: the last photo gets its real picture.
+  async quick(p) {
+    await sleep(500)
+    const out = []
+    const view = () => p.ev(`(() => { const i = document.querySelector('#vw-stage img:not(.vw-thumb)'); return { name: document.getElementById('vw-name').textContent, sharp: !!i && i.complete && i.naturalWidth > 0, msg: document.getElementById('vw-msg').textContent } })()`)
+    /** what `get` gives once it is `good` (a picture may take a while on a busy machine; one refused never comes) */
+    const settle = async (get, good) => {
+      let v = await get()
+      for (let k = 0; k < 80 && !good(v); k++) {
+        await sleep(100)
+        v = await get()
+      }
+      return v
+    }
+    const small = () => p.ev(`(() => { const i = [...document.querySelectorAll('#pv-box img')].at(-1); return { src: decodeURIComponent(i?.src ?? ''), ok: !!i && i.complete && i.naturalWidth > 0 } })()`)
+    await p.click(await p.ev('__rv.at("a-p011.jpg")'), 2)
+    await sleep(400)
+    for (const [n, keys, want] of [[2, 'ArrowRight', 'b-p001.jpg'], [3, 'ArrowLeft', 'a-p010.jpg']]) {
+      for (let k = 0; k < n; k++) await p.key(keys)
+      const v = await settle(view, (v) => v.name === want && v.sharp)
+      out.push({ name: `mouse: large view, ${keys} x${n} quickly over the edge of a folder: the real picture`, ok: v.name === want && v.sharp && !v.msg, detail: JSON.stringify(v) })
+    }
+    await p.key('Escape')
+    await sleep(300)
+    for (let k = 0; k < 3; k++) await p.key('ArrowRight')
+    const real = (v) => v.ok && v.src.includes('/img/view/') && v.src.includes('b-p001.jpg')
+    const v = await settle(small, real)
+    const s = await p.state()
+    out.push({ name: 'mouse: arrow keys in the list quickly over the edge of a folder: the real picture in the preview', ok: s.sel === 'b/b-p001.jpg' && real(v), detail: JSON.stringify({ sel: s.sel, ...v }) })
+    return out
+  },
   // 5. Up into folders not in the cache: the screen goes through them, no jump.
   async up(p) {
     await sleep(800)
@@ -482,7 +529,7 @@ Object.assign(cases, {
     return [{ name: 'mouse u5: a listing that never comes back does not hold up another folder opened', ok: seen.includes('c/day-3') && seen.includes('c/day-4'), detail: seen.join(' > ') }]
   },
 })
-Object.assign(cases, dateCases)
+Object.assign(cases, dateCases, fileCases)
 const flagsFor = { lastnew: ['--hide-scrollbars'], wiggle: ['--disable-smooth-scrolling'] }
 
 /** Cases timed against the app's own short waits: run on their own, after the
