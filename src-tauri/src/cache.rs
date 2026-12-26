@@ -281,6 +281,14 @@ impl Cache {
         };
     }
 
+    /// The capture times known of a folder's files: (path, taken).
+    pub fn taken_known(&self, dir: &str) -> Vec<(String, String)> {
+        let c = self.read.lock().unwrap();
+        let Ok(mut q) = c.prepare_cached("SELECT path, taken FROM thumbs WHERE dir=?1 AND taken IS NOT NULL") else { return Vec::new() };
+        let rows = q.query_map([dir], |r| Ok((r.get(0)?, r.get(1)?)));
+        rows.map(|r| r.flatten().collect()).unwrap_or_default()
+    }
+
     /// How much of a folder's thumbnails are cached, judged only from the cache
     /// (the folder listing and thumbnails as they were when last seen). Never
     /// touches the folder itself.

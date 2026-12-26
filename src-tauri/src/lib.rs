@@ -557,8 +557,11 @@ fn fill_dates(app: AppHandle, gen: u64, path: String) {
         let done = || {
             st.filling.lock().unwrap().remove(&(gen, path.clone()));
         };
-        // Told to the UI also when there was nothing to do, so it stops waiting.
-        let finished = |items: Vec<(String, String)>| {
+        // Told to the UI also when there was nothing to do, so it stops waiting. All that
+        // is known, not only what was read now: the UI may have missed some (read for
+        // the preview, or by a lookup stopped when the user moved on).
+        let finished = || {
+            let items = st.cache.taken_known(&path);
             let _ = app2.emit("dates", serde_json::json!({ "gen": gen, "path": path, "items": items, "done": true }));
         };
         if !st.sched.wait_idle(gen) {
@@ -597,7 +600,7 @@ fn fill_dates(app: AppHandle, gen: u64, path: String) {
             }
         }
         st.cache.set_taken(&found);
-        finished(found.drain(..).map(|(p, _, _, t)| (p, t)).collect());
+        finished();
         eprintln!("[pv] filled {total} capture times in {} ms, {} KB read", t.elapsed().as_millis(), bytes / 1024);
         done();
     });
@@ -716,6 +719,7 @@ mod tests {
         assert_eq!(cache.taken_missing(&d.to_string_lossy()).len(), 1);
         assert_eq!(views::taken_of_file(&cache, &ps, no()).unwrap(), "2024-08-01 12:34:56");
         assert!(cache.taken_missing(&d.to_string_lossy()).is_empty(), "kept");
+        assert_eq!(cache.taken_known(&d.to_string_lossy()), [(ps.to_string(), "2024-08-01 12:34:56".to_string())]);
         let plain = d.join("b.jpg");
         img.save(&plain).unwrap();
         assert_eq!(views::taken_of_file(&cache, &plain.to_string_lossy(), no()).unwrap(), "");

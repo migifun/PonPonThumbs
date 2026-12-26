@@ -83,9 +83,10 @@
     dayold: { folders: { old: 50 }, start: 'old', made: 'all', group: 'month', noTaken: true, dates: (f, i) => day(1 + (i % 3), 5) },
     // scrolling through many folders, each of several days
     daychain: { folders: Object.fromEntries(Array.from({ length: 8 }, (_, k) => [`f${k}`, 70])), start: 'f0', made: 'all', group: 'day', dates: (f, i) => day(1 + Number(f[1]), 1 + ((i * 3) % 6)) },
+    // (its photos under one or two headings: under three it would be tall enough to become the current one)
     // a short last folder (never the current one), its dates not in the cache; or one photo that cannot be read
     dayshort: { folders: { a: 40, b: 4 }, start: 'a', made: 'all', group: 'day', oldIn: 'b', dates: (f, i) => day(1, f === 'b' ? 3 : 1 + (i % 3)) },
-    daybroken: { folders: { a: 40, b: 4 }, start: 'a', made: 'all', group: 'day', broken: 'b/b-p001.jpg', dates: (f, i) => day(1, 1 + (i % 3)) },
+    daybroken: { folders: { a: 40, b: 4 }, start: 'a', made: 'all', group: 'day', broken: 'b/b-p001.jpg', dates: (f, i) => day(1, f === 'b' ? 3 : 1 + (i % 3)) },
     // a long folder, nothing selected: headings to and fro
     dayback: { folders: { a: 60, b: 400 }, start: 'b', made: 'all', dates: (f, i) => (f === 'a' ? day(1, 1) : day(2 + Math.floor(i / 23 / 28), 1 + (Math.floor(i / 23) % 28))) },
     // the photos of each day far apart in the order of names

@@ -158,7 +158,7 @@ export const dateCases = {
     return [await shortLast(p, 'its dates are looked up', 1, false)]
   },
   async daybroken(p) {
-    return [await shortLast(p, 'a photo without a date to be had does not keep it waiting', 2, true)]
+    return [await shortLast(p, 'a photo without a date to be had does not keep it waiting', 1, true)]
   },
 
   // Nothing selected: the photo on top stays on screen, and back in the first order

@@ -1203,7 +1203,8 @@ function handleDates(d: { gen: number; path: string; items: [string, string][]; 
   const s = sectionOf(d.path)
   for (const [path, taken] of d.items) {
     const i = s?.index.get(path)
-    if (i !== undefined) s!.files[i].taken = taken
+    const f = i === undefined ? null : s!.files[i]
+    if (f && f.taken === null && f.state !== 0) f.taken = taken // (state 0: its thumbnail brings it)
   }
   if (d.done) {
     filling = null
