@@ -88,6 +88,33 @@ export async function openPage(chrome, profile, url, flags = []) {
   return p
 }
 
+/** Wheels down until the list stops growing at the end. */
+async function toBottom(p) {
+  let s = await p.state()
+  for (let k = 0, still = 0; k < 80 && still < 6; k++) {
+    await p.wheel(400, 1, 80)
+    const n = await p.state()
+    still = n.scrollTop === s.scrollTop && n.heads.length === s.heads.length ? still + 1 : 0
+    s = n
+  }
+  return s
+}
+/** The headings met going down from the top of the list. */
+async function headsDown(p) {
+  for (let k = 0; k < 40 && (await p.state()).scrollTop > 0; k++) await p.wheel(-800, 1, 60)
+  const seen = []
+  let s = await p.state()
+  for (let k = 0, still = 0; k < 120 && still < 8; k++) {
+    for (const h of s.heads) if (!seen.includes(h)) seen.push(h)
+    await p.wheel(300, 1, 80)
+    const n = await p.state()
+    still = n.scrollTop === s.scrollTop && n.heads.length === s.heads.length ? still + 1 : 0
+    s = n
+  }
+  for (const h of s.heads) if (!seen.includes(h)) seen.push(h)
+  return seen
+}
+
 // Each case: name -> async (page) => [{ name, ok, detail }]
 export const cases = {
   // 1. A folder with few photos opened (at start, and from the folder list): it
@@ -351,6 +378,97 @@ Object.assign(cases, {
     const vis = s.visibleNames.filter((n) => n.endsWith('.mov')).length
     return [{ name: 'mouse r5: videos of the folder below on screen get their frame', ok: vis > 0 && made >= vis, detail: `on screen ${vis}, made ${made}` }]
   },
+
+  // 3rd review: a folder that could not be read is shown as such (not passed over
+  // as "no photos"), is not read again and again, and once the drive is back, ↻
+  // (or scrolling back to it) brings it in, in the order.
+  async lost1(p) {
+    const out = []
+    await sleep(600)
+    let s = await toBottom(p)
+    await sleep(3000) // (staying at the end while it cannot be read)
+    s = await p.state()
+    const bad = await p.ev('__rv.unreadable()')
+    const tries = (await p.ev('__rv.failedReads')).filter((x) => x === '2023/day-b').length
+    out.push({ name: 'mouse u1: a folder that cannot be read: shown under its heading as such, not passed over, not read again and again', ok: s.heads[s.heads.length - 1] === '2023/day-b' && !s.heads.includes('2023/day-c') && bad.includes('2023/day-b') && tries === 1, detail: JSON.stringify({ heads: s.heads, bad, tries }) })
+    await p.ev('__rv.setOffline(null)')
+    await p.click(await p.ev('__rv.btnAt("reload")'))
+    await sleep(600)
+    const seen = await headsDown(p)
+    out.push({ name: 'mouse u1: drive back, ↻: the folder comes in the order with its photos', ok: JSON.stringify(seen) === JSON.stringify(['2023/day-a', '2023/day-b', '2023/day-c', '2024/day-d']) && !(await p.ev('__rv.unreadable()')).length, detail: seen.join(' > ') })
+    return out
+  },
+  async lostyear(p) {
+    const out = []
+    await sleep(600)
+    let s = await toBottom(p)
+    await sleep(1500)
+    s = await p.state()
+    const bad = await p.ev('__rv.unreadable()')
+    out.push({ name: 'mouse u2: a year folder that cannot be read: shown as such at the end of the list', ok: s.heads[s.heads.length - 1] === '2024' && bad.includes('2024'), detail: JSON.stringify({ heads: s.heads, bad }) })
+    // The drive back: scrolled away and back to it, it is read again.
+    await p.ev('__rv.setOffline(null)')
+    await p.wheel(-400, 8, 60)
+    await sleep(2200)
+    await headsDown(p)
+    // (its heading may show for a moment as it comes back on screen, before it is read)
+    s = await toBottom(p)
+    out.push({ name: 'mouse u2: drive back, scrolled back to it: its date folders follow in the order', ok: JSON.stringify(s.heads.slice(-3)) === JSON.stringify(['2023/day-c', '2024/day-d', '2024/day-e']) && !s.heads.includes('2024') && !(await p.ev('__rv.unreadable()')).length, detail: s.heads.join(' > ') })
+    return out
+  },
+  async lostup(p) {
+    const out = []
+    await sleep(600)
+    for (let k = 0; k < 20; k++) await p.wheel(-400, 1, 80)
+    await sleep(1500)
+    let s = await p.state()
+    const bad = await p.ev('__rv.unreadable()')
+    out.push({ name: 'mouse u6: a folder above that cannot be read: shown as such at the top', ok: bad.length === 1 && s.heads[0] === bad[0], detail: JSON.stringify({ heads: s.heads, bad }) })
+    // The drive back: down and up again to it.
+    await p.ev('__rv.setOffline(null)')
+    await p.wheel(800, 6, 60)
+    await sleep(2200)
+    for (let k = 0; k < 30; k++) await p.wheel(-400, 1, 100)
+    await sleep(1500)
+    for (let k = 0; k < 30; k++) await p.wheel(-400, 1, 100)
+    s = await p.state()
+    out.push({ name: 'mouse u6: drive back, scrolled back up to it: the folders above follow in the order', ok: JSON.stringify(s.heads.slice(0, 3)) === JSON.stringify(['2023/day-a', '2023/day-b', '2024/day-c']) && !(await p.ev('__rv.unreadable()')).length, detail: s.heads.join(' > ') })
+    return out
+  },
+  async lostall(p) {
+    const out = []
+    await sleep(1500)
+    let s = await toBottom(p)
+    await sleep(2000)
+    s = await p.state()
+    const bad = await p.ev('__rv.unreadable()')
+    const fails = await p.ev('__rv.failedReads')
+    out.push({ name: 'mouse u3: app opened with the drive gone: the folders around shown as not read, tried once', ok: bad.length >= 1 && fails.length <= 3, detail: JSON.stringify({ heads: s.heads, bad, fails }) })
+    await p.ev('__rv.setOffline(null)')
+    await p.click(await p.ev('__rv.btnAt("reload")'))
+    await sleep(800)
+    await p.wheel(-400, 10, 60)
+    await sleep(800)
+    await p.wheel(-400, 10, 60)
+    await sleep(500)
+    const seen = await headsDown(p)
+    out.push({ name: 'mouse u3: drive back, ↻: the list goes on above and below, in the order', ok: JSON.stringify(seen) === JSON.stringify(['2023/day-a', '2023/day-b', '2023/day-c', '2024/day-d']), detail: seen.join(' > ') })
+    return out
+  },
+  // Going up while the search below goes on (100 folders without photos below).
+  async lastup(p) {
+    await sleep(2500)
+    const s = await p.state()
+    return [{ name: 'mouse u4: the folder above comes while a long search below goes on', ok: s.heads.includes('2023/day-a'), detail: JSON.stringify({ heads: s.heads, disk: s.disk }) }]
+  },
+  // A folder whose listing never comes back: another folder opened still goes on.
+  async hang(p) {
+    await sleep(1000)
+    await p.click(await p.ev('__rv.treeAt("c")'))
+    await sleep(1000)
+    const seen = await headsDown(p)
+    return [{ name: 'mouse u5: a listing that never comes back does not hold up another folder opened', ok: seen.includes('c/day-3') && seen.includes('c/day-4'), detail: seen.join(' > ') }]
+  },
 })
 const flagsFor = { lastnew: ['--hide-scrollbars'], wiggle: ['--disable-smooth-scrolling'] }
 
@@ -371,7 +489,9 @@ export async function runMouse(chrome, port, profileBase, which = 'parallel') {
         p?.close()
       }
   }
-  const list = Object.entries(cases).filter(([k]) => alone.includes(k) === (which === 'alone'))
+  // MOUSE_ONLY=case,case: just those (while working on them)
+  const only = process.env.MOUSE_ONLY?.split(',')
+  const list = Object.entries(cases).filter(([k]) => alone.includes(k) === (which === 'alone') && (!only || only.includes(k)))
   if (which === 'parallel') return (await Promise.all(list.map(run))).flat()
   const out = []
   for (const c of list) out.push(...(await run(c)))

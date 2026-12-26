@@ -56,6 +56,21 @@
     tail: { folders: { '2023/day-g': 30, '2023/day-h': 20, '2023/day-i': 3, '2023/day-j': 3 }, start: '2023/day-g', made: 'all' },
     // re-review 5: videos of the folder below on screen
     video: { folders: { '2023/day-a': 12, '2023/day-b': 6 }, start: '2023/day-a', made: ['2023/day-a'], videos: ['2023/day-b'] },
+    // 3rd review: folders that could not be read (drive gone), then back
+    lost1: { folders: { '2023/day-a': 12, '2023/day-b': 10, '2023/day-c': 10, '2024/day-d': 10 }, start: '2023/day-a', made: 'all', uncached: 'all', offline: ['2023/day-b'], readMs: 30 },
+    lostyear: { folders: { '2023/day-a': 12, '2023/day-b': 10, '2023/day-c': 10, '2024/day-d': 10, '2024/day-e': 10 }, start: '2023/day-a', made: 'all', uncached: 'all', offline: ['2024'], readMs: 30 },
+    lostup: { folders: { '2023/day-a': 10, '2023/day-b': 10, '2024/day-c': 30, '2024/day-d': 30 }, start: '2024/day-d', made: 'all', uncached: 'all', offline: ['2023'], readMs: 30 },
+    lostall: { folders: { '2023/day-a': 10, '2023/day-b': 12, '2023/day-c': 10, '2024/day-d': 10 }, start: '2023/day-b', made: 'all', uncached: ['2023/day-a', '2023/day-c', '2024', '2024/day-d'], offline: 'all', readMs: 30 },
+    // ...going up while a long search below goes on
+    lastup: {
+      folders: { '2023/day-a': 30, '2023/day-b': 12, ...Object.fromEntries(Array.from({ length: 100 }, (_, i) => [`empty-${String(i).padStart(3, '0')}`, 0])) },
+      start: '2023/day-b',
+      made: 'all',
+      uncached: 'all',
+      readMs: 60,
+    },
+    // ...a folder whose listing never comes back, then another folder opened
+    hang: { folders: { 'a/day-1': 10, 'a/day-2': 10, b: 4, 'c/day-3': 10, 'c/day-4': 10 }, start: 'a/day-2', made: 'all', uncached: 'all', hang: ['b'], readMs: 30 },
   }
   const c = cases[which]
   const file = (dir, name, made) => ({ path: `${dir}/${name}`, name, size: 1000, mtime: Date.UTC(2025, 0, 15), state: made ? 1 : 0, video: name.endsWith('.mov'), dur: null, taken: made ? taken : null })
@@ -83,6 +98,10 @@
   const uncached = new Set(c.uncached === 'all' ? Object.keys(listings).filter((p) => p !== LIB) : (c.uncached || []).map((r) => `${LIB}/${r}`))
   /** folders listed from the drive (not in the cache) */
   const diskReads = []
+  /** the drive gone: 'all' or folders (with what is inside them); reads of them fail */
+  let offline = c.offline === 'all' ? 'all' : (c.offline || []).map((r) => `${LIB}/${r}`)
+  const isOff = (path) => offline === 'all' || offline.some((o) => path === o || path.startsWith(o + '/'))
+  const failedReads = []
   const copy = (dir) => {
     const l = listings[dir] || { dirs: [], files: [] }
     return { dirs: [...l.dirs], files: l.files.map((f) => ({ ...f, state: madeSet.has(f.path) ? 1 : 0, taken: madeSet.has(f.path) ? taken : null })) }
@@ -148,6 +167,10 @@
           extra = []
           const known = !uncached.has(args.path)
           const g = gen
+          if (!known && isOff(args.path)) {
+            setTimeout(() => emit('listing-error', { gen: g, path: args.path, message: 'disconnected' }), 10)
+            return { gen, cached: null }
+          }
           if (!known) {
             setTimeout(() => {
               uncached.delete(args.path)
@@ -167,10 +190,17 @@
           return asked.filter((x) => madeSet.has(x)).map((x) => [x, 1])
         }
         case 'list_subdirs':
+          if (isOff(args.path)) throw 'disconnected'
           return (listings[args.path] || { dirs: [] }).dirs
         case 'peek_folder': {
           if (!listings[args.path] || (uncached.has(args.path) && !args.read)) return null
           const read = uncached.has(args.path)
+          if ((c.hang || []).some((r) => args.path === `${LIB}/${r}`)) return new Promise(() => {})
+          if (read && isOff(args.path)) {
+            failedReads.push(args.path.slice(LIB.length + 1))
+            await wait(c.readMs || 50)
+            throw 'disconnected'
+          }
           if (read) {
             diskReads.push(args.path.slice(LIB.length + 1))
             await wait(c.readMs || 50)
@@ -200,7 +230,18 @@
     calls,
     made,
     diskReads,
+    failedReads,
     extra: () => extra,
+    /** the drive back (null) or gone */
+    setOffline(v) {
+      offline = v === 'all' ? 'all' : (v || []).map((r) => `${LIB}/${r}`)
+    },
+    btnAt(id) {
+      const r = document.getElementById(id).getBoundingClientRect()
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }
+    },
+    /** folders shown as "could not be read" */
+    unreadable: () => [...document.querySelectorAll('.sec-note')].filter((e) => e.textContent.includes('読めませんでした')).map((e) => e.dataset.folder.slice(LIB.length + 1)),
     ready: () => !!document.querySelector('.tile'),
     /** a tile's centre in the window, by file name */
     at(name) {

@@ -129,6 +129,9 @@ type Section = {
   height: number
   /** the folder opened (the others show their photos only: their subfolders follow them) */
   opened: boolean
+  /** could not be read: when it was last tried, and whether it has left the screen since */
+  triedAt: number
+  away: boolean
 }
 const HDR = 30
 const EMPTY_H = 34
@@ -137,7 +140,7 @@ let sections: Section[] = []
 let curSec: Section | null = null
 
 function newSection(path: string, opened = false): Section {
-  return { path, dirs: [], files: [], index: new Map(), state: 'pending', message: '', loading: false, cached: null, top: 0, height: 0, opened }
+  return { path, dirs: [], files: [], index: new Map(), state: 'pending', message: '', loading: false, cached: null, top: 0, height: 0, opened, triedAt: 0, away: false }
 }
 
 function sectionOf(folder: string | null): Section | undefined {
@@ -171,6 +174,10 @@ const knownK: Known = {
   kids: (p) => known.get(p)?.kids ?? tree.nodes.get(p)?.children ?? null,
   photos: (p) => known.get(p)?.photos ?? null,
 }
+/** Folders that could not be read (drive gone, ...): not taken as "no photos". The
+ * list shows them under their heading and does not go on past them; they are read
+ * again on ↻, on opening a folder, and when scrolled back to (see `loadVisible`). */
+const unreadable = new Set<string>()
 function remember(out: PeekOut) {
   known.set(out.path, { kids: out.dirs.map((d) => join(out.path, d)), photos: out.files.length })
   peeked.set(out.path, out)
@@ -254,9 +261,25 @@ function relayout(change?: () => void) {
 
 /** A folder's contents became known (or changed): its tiles are made again. */
 function fillSection(s: Section, dirNames: string[], list: FileInfo[]) {
+  const all = dirNames.map((d) => join(s.path, d))
+  if (unreadable.delete(s.path)) {
+    ends.clear() // (the list goes on past it now)
+    // At an end, without photos (passed over like any such folder), or at the top
+    // with subfolders (they come between it and the folder below): taken out, and
+    // the list goes on from the folder next to it, in the order.
+    const first = s === sections[0]
+    if (s !== curSec && sections.length > 1 && (first || s === sections[sections.length - 1]) && (!list.length || (first && all.length))) {
+      known.set(s.path, { kids: all, photos: list.length })
+      peeked.set(s.path, { path: s.path, dirs: dirNames, files: list, read: false })
+      relayout(() => {
+        dropRendered(s)
+        sections.splice(sections.indexOf(s), 1)
+      })
+      return
+    }
+  }
   relayout(() => {
     dropRendered(s)
-    const all = dirNames.map((d) => join(s.path, d))
     known.set(s.path, { kids: all, photos: list.length })
     peeked.set(s.path, { path: s.path, dirs: dirNames, files: list, read: false })
     s.dirs = s.opened ? all : [] // (the others' subfolders follow them in the list)
@@ -274,6 +297,8 @@ function fillSection(s: Section, dirNames: string[], list: FileInfo[]) {
 }
 
 function sectionError(s: Section, message: string) {
+  if (s !== curSec) unreadable.add(s.path)
+  s.triedAt = performance.now()
   relayout(() => {
     dropRendered(s)
     s.state = 'error'
@@ -339,11 +364,11 @@ function growSections() {
   if (!curSec || !sections.length || viewer.isOpen()) return
   const first = sections[0]
   const last = sections[sections.length - 1]
-  if (seeking.has(1)) return
-  if (nearEdge(1) && last.state !== 'pending' && ends.get(1) !== last.path) {
+  if (!seeking.has(1) && nearEdge(1) && last.state !== 'pending' && ends.get(1) !== last.path) {
     seek(1)
     return
   }
+  if (seeking.has(1) && !pausing.has(1)) return // (above: while the search below pauses)
   if (!seeking.has(-1) && nearEdge(-1) && first.state !== 'pending' && ends.get(-1) !== first.path) seek(-1)
 }
 
@@ -351,6 +376,8 @@ function growSections() {
  * pause, and on only while the screen is still at that end. */
 const SEEK_BATCH = 4
 const seeking = new Map<number, Promise<Section | null>>()
+/** searches pausing between their reads */
+const pausing = new Set<number>()
 /** The next folder with photos before / after the list (read as needed, see
  * `nextPhotoFolder`), added to the list. untilFound: the large view going on
  * into it (whatever the screen does). */
@@ -358,7 +385,7 @@ function seek(d: number, untilFound = false): Promise<Section | null> {
   const running = seeking.get(d)
   if (running) return running
   const p = doSeek(d, untilFound).finally(() => {
-    seeking.delete(d)
+    if (seeking.get(d) === p) seeking.delete(d) // (a folder opened since starts its own)
     queueRender() // (e.g. nothing below: the folders above are looked for now)
   })
   seeking.set(d, p)
@@ -375,6 +402,11 @@ async function doSeek(d: number, untilFound: boolean): Promise<Section | null> {
   try {
     for (;;) {
       if (moved()) return null
+      // A folder that could not be read: not gone past (what follows it is not known).
+      if (unreadable.has(edge.path)) {
+        ends.set(d, edge.path)
+        return null
+      }
       const r = nextPhotoFolder(edge.path, d, tree.root, knownK)
       if (!r) {
         ends.set(d, edge.path)
@@ -383,26 +415,34 @@ async function doSeek(d: number, untilFound: boolean): Promise<Section | null> {
       if ('path' in r) return addSection(r.path, d)
       if (reads >= SEEK_BATCH) {
         setSeekMark(d, true)
+        pausing.add(d)
+        queueRender() // (the other end's turn)
         await new Promise((res) => setTimeout(res, 250))
+        pausing.delete(d)
         if (moved() || (!untilFound && !nearEdge(d))) return null
         reads = 0
       }
+      if (unreadable.has(r.need)) return addUnreadable(r.need, d, '')
       let out: PeekOut | null = null
       try {
         out = await invoke<PeekOut | null>('peek_folder', { path: r.need, read: true })
-      } catch {
-        out = null
+      } catch (e) {
+        // Shown where it is, under its heading; the list stops there for now.
+        if (moved()) return null
+        unreadable.add(r.need)
+        return addUnreadable(r.need, d, String(e))
       }
       if (out) {
         remember(out)
         if (tree.root && isUnder(r.need, tree.root)) tree.setChildren(r.need, out.dirs)
         if (out.read) reads++
       } else {
-        known.set(r.need, { kids: [], photos: 0 }) // (could not be read: passed over)
+        known.set(r.need, { kids: [], photos: 0 }) // (gone: passed over)
         reads++
       }
     }
   } finally {
+    pausing.delete(d)
     clearTimeout(markTimer)
     setSeekMark(d, false)
   }
@@ -424,11 +464,32 @@ function addSection(path: string, d: number): Section {
   return s
 }
 
-/** Folders on screen that the cache does not know: listed now (names only). */
+/** A folder that could not be read, added at that end as such. */
+function addUnreadable(path: string, d: number, message: string): Section {
+  const there = sectionOf(path)
+  if (there) return there
+  const s = newSection(path)
+  relayout(() => (d > 0 ? sections.push(s) : sections.unshift(s)))
+  sectionError(s, message)
+  return s
+}
+
+/** Folders on screen that the cache does not know: listed now (names only). A
+ * folder that could not be read is tried again when scrolled back to (once each
+ * time, and not more often than every few seconds). */
+const RETRY_MS = 2000
 function loadVisible() {
   const top = scroller.scrollTop
   const bottom = top + scroller.clientHeight
   for (const s of sections) {
+    if (s.state === 'error' && s !== curSec) {
+      if (s.top > bottom || s.top + s.height < top) s.away = true
+      else if (s.away && !s.loading && performance.now() - s.triedAt > RETRY_MS) {
+        s.away = false
+        peek(s, true)
+      }
+      continue
+    }
     if (s === curSec || s.state !== 'pending' || s.loading || s.top > bottom || s.top + s.height < top) continue
     if (s.cached === null) peek(s)
     else if (s.cached === false) peek(s, true)
@@ -453,7 +514,8 @@ function followTarget(): Section | undefined {
 }
 function followScroll() {
   if (viewer.isOpen() || pinned) return
-  const t = followTarget() ?? null
+  let t = followTarget() ?? null
+  if (t?.state === 'error') t = curSec // (a folder that could not be read: see loadVisible)
   if (t === followFor) return // (still waiting for it: scrolling on within it does not restart the wait)
   clearTimeout(followTimer)
   followFor = t === curSec ? null : t
@@ -654,7 +716,7 @@ function makeNote(s: Section): HTMLDivElement {
   el.dataset.k = `${s.path}\n#n`
   el.dataset.folder = s.path
   el.textContent =
-    s.state === 'error' ? `フォルダを読めませんでした（${s.message}）` : s.state === 'pending' ? 'フォルダの中身を読んでいます…' : '写真がありません'
+    s.state === 'error' ? `フォルダを読めませんでした${s.message ? `（${s.message}）` : ''}` : s.state === 'pending' ? 'フォルダの中身を読んでいます…' : '写真がありません'
   return el
 }
 
@@ -1173,6 +1235,14 @@ async function openFolder(path: string, opts: { reroot?: boolean; reload?: boole
   sel = null
   preview.show(null)
   clicks.reset()
+  // Folders that could not be read are tried again; ↻ reads every folder again.
+  unreadable.clear()
+  ends.clear()
+  seeking.clear() // (a search still waiting for the drive does not hold up the new list)
+  if (opts.reload) {
+    known.clear()
+    peeked.clear()
+  }
   sections = [newSection(path, true)]
   curSec = sections[0] // (gets its contents from open_folder, not from peek)
   resetGrid()
