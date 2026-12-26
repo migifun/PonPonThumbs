@@ -91,7 +91,6 @@ body.row-drag, body.row-drag * { cursor: row-resize !important; user-select: non
 .tile.sel:hover { background: var(--sel); }
 .tile.sel .lbl { color: var(--text); }
 #scroller:focus { outline: none; }
-.tile .lbl.file-date { font-style: italic; color: #7d8088; }
 .tile .lbl.wait { color: #6b6d74; }
 #label { white-space: nowrap; font-size: 12px; padding: 3px 8px; }
 
@@ -107,7 +106,6 @@ body.row-drag, body.row-drag * { cursor: row-resize !important; user-select: non
 #pv-meta { flex: none; padding-top: 5px; font-size: 11px; line-height: 1.45; min-height: 38px; }
 #pv-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #pv-date { color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
-#pv-date.file-date, #vw-date.file-date { font-style: italic; }
 
 /* large view */
 #viewer { position: fixed; inset: 0; background: #0c0c0e; z-index: 10; display: flex; flex-direction: column; }

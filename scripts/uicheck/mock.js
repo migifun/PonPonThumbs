@@ -25,6 +25,8 @@
         file(SUB, 's1.jpg'),
         file(SUB, 'tall.jpg'),
         file(SUB, 'slow.jpg'),
+        // No capture time recorded: the file's date, shown like one.
+        file(SUB, 'nodate.jpg', { taken: '' }),
         file(SUB, 's2.mov'),
         // New folder, not opened yet: no size, no thumbnail.
         file(SUB, 'w.jpg', { size: null, mtime: null, state: 0, taken: null }),
@@ -205,7 +207,7 @@
     click(tileByName('old.jpg'))
     await wait(500)
     const oldText = $('pv-date').textContent
-    check('old cache photo: capture time read', oldText.includes('撮影 2024/08/01'), `"${oldText}"`)
+    check('old cache photo: capture time read', oldText.startsWith('2024/08/01') && $('pv-date').title.startsWith('撮影日'), `"${oldText}" / "${$('pv-date').title}"`)
     click(tileByName('unreadable.jpg'))
     await wait(500)
     const badText = $('pv-date').textContent
@@ -240,6 +242,28 @@
     const atOnce = $('pv-date').textContent
     check('unread time: "reading" at once, not "could not read"', !atOnce.includes('読めませんでした'), `"${atOnce}"`)
     await wait(400)
+
+    // Owner (after 9010b9e): capture date first, else the file's date, with no
+    // word "ファイル"; which one it is only under the mouse.
+    click(tileByName('nodate.jpg'))
+    await wait(300)
+    const nd = tileByName('nodate.jpg')
+    const labelWas = $('label').textContent
+    if (!labelWas.includes('撮影日')) $('label').click()
+    await wait(100)
+    const ndLbl = tileByName('nodate.jpg') || nd
+    const tileText = ndLbl.querySelector('.lbl').textContent
+    const pvText = $('pv-date').textContent
+    check(
+      'no capture time: just the date, no "ファイル"',
+      tileText === '2025/01/15' && pvText.startsWith('2025/01/15 (水)') && !pvText.includes('ファイル') && !pvText.includes('撮影'),
+      `tile="${tileText}" preview="${pvText}"`,
+    )
+    check('no capture time: said under the mouse', $('pv-date').title.includes('ファイルの日付') && ndLbl.title.includes('ファイルの日付'), `"${$('pv-date').title}" / "${ndLbl.title}"`)
+    const s1 = tileByName('s1.jpg').querySelector('.lbl').textContent
+    check('capture date on tiles: date only', s1 === '2025/04/01', `"${s1}"`)
+    if (!labelWas.includes('撮影日')) $('label').click()
+    await wait(100)
 
     await sideColumn()
     document.body.dataset.result = JSON.stringify(results)

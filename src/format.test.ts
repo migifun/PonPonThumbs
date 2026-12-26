@@ -16,7 +16,7 @@ const { parseTaken, dateLabel } = await import('./format.ts')
 
 test('capture times: wall clock is shown as recorded', () => {
   const l = dateLabel('2024-08-01 12:34:56', 0, false)
-  assert.deepEqual(l, { short: '2024/08/01 12:34', long: '2024/08/01 (木) 12:34:56', kind: 'taken' })
+  assert.deepEqual(l, { short: '2024/08/01', long: '2024/08/01 (木) 12:34:56', about: '撮影日 2024/08/01 (木) 12:34:56', kind: 'taken' })
   // The weekday does not depend on the time zone either.
   process.env.TZ = 'America/Los_Angeles'
   assert.equal(dateLabel('2024-08-01 00:10:00', 0, false).long, '2024/08/01 (木) 00:10:00')
@@ -27,15 +27,19 @@ test('capture times: instants are shown in local time', () => {
   // 2024-08-01 03:34:56 UTC = 12:34:56 in Tokyo
   assert.equal(dateLabel('@1722483296', null, false).long, '2024/08/01 (木) 12:34:56')
   process.env.TZ = 'UTC'
-  assert.equal(dateLabel('@1722483296', null, false).short, '2024/08/01 03:34')
+  assert.equal(dateLabel('@1722483296', null, false).long, '2024/08/01 (木) 03:34:56')
+  assert.equal(dateLabel('@1722400000', null, false).short, '2024/07/31')
   process.env.TZ = 'Asia/Tokyo'
 })
 
-test('no capture time: the file date, marked as such', () => {
+test('no capture time: the file date, shown like one, said only under the mouse', () => {
   const mtime = Date.UTC(2023, 11, 31, 15, 0, 0) // 2024-01-01 00:00 in Tokyo
   const l = dateLabel('', mtime, false)
   assert.equal(l.kind, 'file')
-  assert.equal(l.short, 'ファイル 2024/01/01')
+  assert.equal(l.short, '2024/01/01')
+  assert.equal(l.long, '2024/01/01 (月) 00:00:00')
+  assert.equal(l.about, '撮影日の記録なし（ファイルの日付 2024/01/01 (月) 00:00:00）')
+  assert.ok(!l.short.includes('ファイル') && !l.long.includes('ファイル'))
   // Not looked at yet: wait rather than show the file date and change later.
   assert.equal(dateLabel(null, mtime, true).kind, 'wait')
   // Not read (could not be): not "no record" either.

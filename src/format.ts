@@ -46,10 +46,12 @@ export function parseTaken(taken: string | null | undefined): Parts | null {
 
 /** What the label under a tile / in the preview says about when a photo is from. */
 export type DateLabel = {
-  /** short, for the tile: "2024/08/01 12:34" */
+  /** short, for the tile: "2024/08/01" (the capture date, or else the file's) */
   short: string
-  /** long, for the preview: "2024/08/01 (木) 12:34:56" */
+  /** long, for the preview and the large view: "2024/08/01 (木) 12:34:56" */
   long: string
+  /** what it is, for the text shown when the mouse is over it */
+  about: string
   /**
    * "taken": recorded in the file; "file": the file records none, so the file's own
    * date; "wait": being read; "unknown": not read (could not be), so nothing is said
@@ -58,7 +60,7 @@ export type DateLabel = {
   kind: 'taken' | 'file' | 'wait' | 'unknown'
 }
 
-const shortOf = (p: Parts) => `${p.y}/${p2(p.mo)}/${p2(p.d)} ${p2(p.h)}:${p2(p.mi)}`
+const shortOf = (p: Parts) => `${p.y}/${p2(p.mo)}/${p2(p.d)}`
 const longOf = (p: Parts) => `${p.y}/${p2(p.mo)}/${p2(p.d)} (${WEEK[p.wd]}) ${p2(p.h)}:${p2(p.mi)}:${p2(p.s)}`
 
 /**
@@ -68,12 +70,13 @@ const longOf = (p: Parts) => `${p.y}/${p2(p.mo)}/${p2(p.d)} (${WEEK[p.wd]}) ${p2
  */
 export function dateLabel(taken: string | null, mtime: number | null, pending: boolean): DateLabel {
   const t = parseTaken(taken)
-  if (t) return { short: shortOf(t), long: longOf(t), kind: 'taken' }
-  if (taken === null && pending) return { short: '…', long: '撮影日を読んでいます…', kind: 'wait' }
+  if (t) return { short: shortOf(t), long: longOf(t), about: `撮影日 ${longOf(t)}`, kind: 'taken' }
+  if (taken === null && pending) return { short: '…', long: '撮影日を読んでいます…', about: '撮影日を読んでいます…', kind: 'wait' }
   // Not read: never shown as "no record" (it may well have one).
-  if (taken === null) return { short: '撮影日不明', long: '撮影日を読めませんでした', kind: 'unknown' }
-  if (mtime === null) return { short: '日付なし', long: '日付なし', kind: 'file' }
+  if (taken === null) return { short: '撮影日不明', long: '撮影日を読めませんでした', about: '撮影日を読めませんでした', kind: 'unknown' }
+  if (mtime === null) return { short: '日付なし', long: '日付なし', about: '撮影日の記録なし（ファイルの日付もなし）', kind: 'file' }
+  // Shown like a capture date (the owner's choice: capture date first, else the
+  // file's, no word added); only the text under the mouse says which it is.
   const f = partsOf(new Date(mtime))
-  // Marked so it is never mistaken for a capture time.
-  return { short: `ファイル ${f.y}/${p2(f.mo)}/${p2(f.d)}`, long: longOf(f), kind: 'file' }
+  return { short: shortOf(f), long: longOf(f), about: `撮影日の記録なし（ファイルの日付 ${longOf(f)}）`, kind: 'file' }
 }

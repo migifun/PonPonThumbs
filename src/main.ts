@@ -195,7 +195,7 @@ function stopTaken() {
 }
 
 function fillLabel(el: HTMLDivElement, lbl: HTMLDivElement, f: FileInfo) {
-  lbl.classList.remove('file-date', 'wait')
+  lbl.classList.remove('wait')
   if (labelMode === 'name') {
     lbl.textContent = f.name
     el.title = f.name
@@ -203,9 +203,8 @@ function fillLabel(el: HTMLDivElement, lbl: HTMLDivElement, f: FileInfo) {
   }
   const d = dateOf(f)
   lbl.textContent = d.short
-  if (d.kind === 'file') lbl.classList.add('file-date')
   if (d.kind === 'wait' || d.kind === 'unknown') lbl.classList.add('wait')
-  el.title = `${f.name}\n${d.kind === 'taken' ? '撮影 ' + d.long : d.kind === 'file' ? '撮影日の記録なし（ファイルの日付 ' + d.long + '）' : d.long}`
+  el.title = `${f.name}\n${d.about}`
 }
 
 function makeTile(i: number): HTMLDivElement {
@@ -923,11 +922,11 @@ function placeholderFor(f: FileInfo): HTMLElement {
   return ph
 }
 
-function dateText(f: FileInfo): { text: string; file: boolean } {
+/** The date line of the preview and the large view: the date only (capture date,
+ * else the file's); which one it is is said under the mouse. */
+function dateText(f: FileInfo): { text: string; about: string } {
   const d = dateOf(f)
-  if (d.kind === 'taken') return { text: `撮影 ${d.long}`, file: false }
-  if (d.kind === 'wait' || d.kind === 'unknown') return { text: d.long, file: false }
-  return { text: d.long === '日付なし' ? '撮影日の記録なし' : `撮影日の記録なし（ファイルの日付 ${d.long}）`, file: true }
+  return { text: d.long, about: d.about }
 }
 
 const preview = new (class {
@@ -1085,8 +1084,7 @@ const preview = new (class {
     const d = dateText(f)
     const dur = f.video && f.dur !== null ? `  ·  ▶ ${formatDuration(f.dur)}` : ''
     this.dateEl.textContent = d.text + dur
-    this.dateEl.title = d.text
-    this.dateEl.classList.toggle('file-date', d.file)
+    this.dateEl.title = d.about
   }
 })()
 
@@ -1282,7 +1280,7 @@ const viewer = new (class {
     if (!this.isOpen() || i === undefined) return
     const d = dateText(files[i])
     $('vw-date').textContent = d.text
-    $('vw-date').classList.toggle('file-date', d.file)
+    $('vw-date').title = d.about
   }
 
   isOpen() {
@@ -1566,7 +1564,7 @@ async function selectionTest(log: (m: string) => Promise<unknown>, wait: (ms: nu
   log(
     `select: sel=${sel === files[first].path} tileSel=${!!tile(first)?.classList.contains('sel')} viewer=${viewer.isOpen()} ` +
       `preview=${img ? img.naturalWidth + 'x' + img.naturalHeight : '-'} sharp=${sharp()} in ${tSharp} ms ` +
-      `box=${preview.box.clientWidth}x${preview.box.clientHeight} date="${preview.dateEl.textContent}" fileDate=${preview.dateEl.classList.contains('file-date')}`,
+      `box=${preview.box.clientWidth}x${preview.box.clientHeight} date="${preview.dateEl.textContent}" about="${preview.dateEl.title}"`,
   )
   // 2. Arrow keys, fast: only the last one is loaded, no stale picture afterwards.
   const key = (k: string) => document.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true }))
@@ -1600,7 +1598,7 @@ async function selectionTest(log: (m: string) => Promise<unknown>, wait: (ms: nu
   const labels = () =>
     [...scroller.querySelectorAll('.tile:not(.dir) .lbl')]
       .slice(0, 8)
-      .map((e) => e.textContent + (e.classList.contains('file-date') ? '[file]' : e.classList.contains('wait') ? '[wait]' : ''))
+      .map((e) => e.textContent + (e.classList.contains('wait') ? '[wait]' : ''))
       .join(' | ')
   const before = labelMode
   if (labelMode === 'name') labelBtn.click()
