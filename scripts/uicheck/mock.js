@@ -105,7 +105,12 @@
           return { gen, cached: { gen, path: args.path, dirs: l.dirs, files, cached: false, list_ms: 1, seq: 0 } }
         }
         case 'list_subdirs':
-          return []
+          return (listings[args.path] || { dirs: [] }).dirs
+        case 'peek_folder': {
+          const l = listings[args.path]
+          if (!l) return null
+          return { path: args.path, dirs: l.dirs, files: l.files.map((f) => ({ ...f })) }
+        }
         case 'folder_status':
           return args.paths.map(() => 'full')
         case 'cache_info':

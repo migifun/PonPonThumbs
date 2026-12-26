@@ -113,6 +113,24 @@ fn join(dir: &str, name: &str) -> String {
 
 /// Combines a listing with what the cache already has, and hands the work to the scheduler.
 fn prepare(st: &AppState, gen: u64, dir: &str, l: &Listing, cached: bool, list_ms: u64) -> ListingOut {
+    let (mut files, items) = files_out(st, dir, l);
+    // What the scheduler already knows wins: e.g. a photo that could not be read this
+    // time has no cache row but is finished (shown as failed, not as loading).
+    let seq = match st.sched.set_items(gen, items) {
+        Some((seq, states)) => {
+            for (f, s) in files.iter_mut().zip(states) {
+                f.state = state_code(s);
+            }
+            seq
+        }
+        None => 0,
+    };
+    ListingOut { gen, path: dir.to_string(), dirs: l.dirs.clone(), files, cached, list_ms, seq }
+}
+
+/// The files of a listing with what the cache knows of them (thumbnail state, size
+/// and time stored with it, duration, capture time). Cache only.
+fn files_out(st: &AppState, dir: &str, l: &Listing) -> (Vec<FileOut>, Vec<Item>) {
     let known = st.cache.states_for_dir(dir);
     let mut extras = st.cache.extras_for_dir(dir);
     let mut files = Vec::with_capacity(l.files.len());
@@ -141,18 +159,38 @@ fn prepare(st: &AppState, gen: u64, dir: &str, l: &Listing, cached: bool, list_m
         };
         files.push(FileOut { path, name: f.name.clone(), size, mtime, state: state_code(state), video, dur, taken });
     }
-    // What the scheduler already knows wins: e.g. a photo that could not be read this
-    // time has no cache row but is finished (shown as failed, not as loading).
-    let seq = match st.sched.set_items(gen, items) {
-        Some((seq, states)) => {
-            for (f, s) in files.iter_mut().zip(states) {
-                f.state = state_code(s);
-            }
-            seq
+    (files, items)
+}
+
+#[derive(Serialize)]
+struct PeekOut {
+    path: String,
+    dirs: Vec<String>,
+    files: Vec<FileOut>,
+}
+
+/// A folder shown next to the current one in the photo list (the folders before
+/// and after it). Its contents as last seen, from the cache; no thumbnails are
+/// made for it. Not in the cache: `read` lists its names (one round trip on the
+/// drive, nothing else; stored like any listing), else None. The folder only
+/// gets a session (and its thumbnails) when it becomes the current one.
+#[tauri::command]
+async fn peek_folder(app: AppHandle, path: String, read: bool) -> Result<Option<PeekOut>, String> {
+    let st = app.state::<AppState>();
+    let l = match st.cache.get_listing(&path) {
+        Some(l) => l,
+        None if read => {
+            let p = PathBuf::from(&path);
+            let l = on_own_thread(move || listing::list_names_cancellable(&p, &AtomicBool::new(false)))
+                .await?
+                .map_err(|e| e.to_string())?;
+            st.cache.put_listing(&path, &l);
+            l
         }
-        None => 0,
+        None => return Ok(None),
     };
-    ListingOut { gen, path: dir.to_string(), dirs: l.dirs.clone(), files, cached, list_ms, seq }
+    let (files, _) = files_out(&st, &path, &l);
+    Ok(Some(PeekOut { path, dirs: l.dirs.clone(), files }))
 }
 
 /// After the background size check (`full`, same names as `shown`): did any file
@@ -585,6 +623,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             open_folder,
+            peek_folder,
             initial_folder,
             selftest_enabled,
             ui_log,

@@ -7,7 +7,8 @@ import { open as openDialog, ask } from '@tauri-apps/plugin-dialog'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { dateLabel, formatDuration, type DateLabel } from './format.ts'
 import { ClickPairs } from './clicks.ts'
-import { clampSide, previewHeight, PV_MIN, PV_RATIO, PV_ROOM, scrollForAnchor, storedNumber } from './layout.ts'
+import { clampSide, previewHeight, PV_MIN, PV_RATIO, PV_ROOM, storedNumber } from './layout.ts'
+import { anchorAt, cellY, layoutParts, moveAcross, neighbor, partAt, scrollForAnchor, type Anchor, type Geo, type Part } from './sections.ts'
 import { CacheStatusStore, type CacheStatus } from './cachestatus.ts'
 import { baseName, isUnder, join, looksLikeMediaFile, parentOf } from './paths.ts'
 import { heicNotice, storeFailedText, storeLabel, type HeicSupport } from './heicnotice.ts'
@@ -59,7 +60,6 @@ let files: FileInfo[] = []
 let index = new Map<string, number>()
 let listing: 'none' | 'loading' | 'cached' | 'fresh' | 'error' = 'none'
 let listMs = 0
-let errorMsg = ''
 let openedAt = 0
 let finishedMs = 0
 /** latest thumbnail result per path, to apply to listings made before it */
@@ -88,10 +88,80 @@ let tileW = Number(localStorage.getItem('zoom') || 160)
 let cols = 1
 let cellW = tileW
 let rowH = tileW + LABEL
-const rendered = new Map<number, HTMLDivElement>()
+/** Something on screen in the photo list: a tile (cell = its place in its folder's
+ * part: subfolders first, then photos), a folder heading (-1) or a line that
+ * stands for a folder's contents (-2: being read, could not be read, no photos). */
+type Shown = { el: HTMLDivElement; sec: Section; cell: number }
+const rendered = new Map<string, Shown>()
 
 function thumbUrl(f: FileInfo) {
   return convertFileSrc(f.path, 'thumb') + `?v=${f.size}-${f.mtime}`
+}
+
+// ------------------------------------------------------------------ folders after one another
+//
+// The list shows the current folder and, as the user scrolls on, the folders
+// before and after it in the folder list (its siblings), each under a heading.
+// Only the current folder has a session in the backend (thumbnails made, sizes
+// checked): it is the folder of the selected photo while that is on screen, else
+// the folder at the top of the screen. The others show what the cache has
+// (`peek_folder`); a folder the cache does not know is listed (names only) when
+// it comes on screen. Folders are added one at a time as the user nears either
+// end, so nothing far away is read.
+
+type Section = {
+  path: string
+  /** full paths of its subfolders */
+  dirs: string[]
+  files: FileInfo[]
+  index: Map<string, number>
+  /** pending: contents not known yet; error: could not be read */
+  state: 'pending' | 'ready' | 'error'
+  message: string
+  /** being looked up in the cache or listed */
+  loading: boolean
+  /** null: not looked up yet; false: the cache does not know it (listed when on screen) */
+  cached: boolean | null
+  top: number
+  height: number
+}
+const HDR = 30
+const EMPTY_H = 34
+let sections: Section[] = []
+/** the folder with the backend session (`cur`, `dirs`, `files`, `index` are its) */
+let curSec: Section | null = null
+
+function newSection(path: string): Section {
+  return { path, dirs: [], files: [], index: new Map(), state: 'pending', message: '', loading: false, cached: null, top: 0, height: 0 }
+}
+
+function sectionOf(folder: string | null): Section | undefined {
+  return folder === null ? undefined : sections.find((s) => s.path === folder)
+}
+
+/** A photo or video anywhere in the list: its folder's part and its place there. */
+function findFile(path: string): { sec: Section; i: number } | undefined {
+  const sec = sectionOf(parentOf(path))
+  const i = sec?.index.get(path)
+  return sec && i !== undefined ? { sec, i } : undefined
+}
+
+function fileOf(path: string | null): FileInfo | undefined {
+  const at = path === null ? undefined : findFile(path)
+  return at && at.sec.files[at.i]
+}
+
+const geo = (): Geo => ({ cols, rowH, hdr: HDR, pad: PAD, emptyH: EMPTY_H })
+const partOf = (s: Section): Part => ({ path: s.path, dirs: s.dirs.length, files: s.files.length, ready: s.state === 'ready' })
+const tops = () => sections.map((s) => s.top)
+const tileKey = (s: Section, cell: number) => `${s.path}\n${cell}`
+
+/** The folders shown around `path`: its siblings in the folder list (none for the
+ * folder at the top of the list, or one outside it). */
+function siblingsOf(path: string): string[] | null {
+  const parent = parentOf(path)
+  if (!parent || !tree.root || path === tree.root || !isUnder(path, tree.root)) return null
+  return tree.nodes.get(parent)?.children ?? null
 }
 
 function layout() {
@@ -99,8 +169,203 @@ function layout() {
   cols = Math.max(1, Math.floor((w + GAP) / (tileW + GAP)))
   cellW = Math.floor((w - GAP * (cols - 1)) / cols)
   rowH = cellW + LABEL + GAP
-  const n = dirs.length + files.length
-  spacer.style.height = `${Math.ceil(n / cols) * rowH + PAD * 2}px`
+  const l = layoutParts(sections.map(partOf), geo())
+  sections.forEach((s, k) => {
+    s.top = l.tops[k]
+    s.height = l.heights[k]
+  })
+  spacer.style.height = `${l.total}px`
+}
+
+/** Lays the list out again (sizes or contents changed, folders added) keeping what
+ * is on screen where it is: a folder added or read above does not move the view,
+ * nor does a change in the number of columns. */
+function relayout(change?: () => void) {
+  const a = (colDragging && dragAnchor) || anchorAt(sections.map(partOf), tops(), geo(), scroller.scrollTop)
+  if (colDragging && a) dragAnchor = a
+  change?.()
+  layout()
+  if (a) {
+    const y = scrollForAnchor(a, sections.map(partOf), tops(), geo())
+    if (y !== null && Math.abs(y - scroller.scrollTop) > 0.5) scroller.scrollTop = y
+  }
+  for (const r of rendered.values()) place(r)
+  render()
+}
+
+/** A folder's contents became known (or changed): its tiles are made again. */
+function fillSection(s: Section, dirNames: string[], list: FileInfo[]) {
+  relayout(() => {
+    dropRendered(s)
+    s.dirs = dirNames.map((d) => join(s.path, d))
+    s.files = list
+    s.index = new Map(list.map((f, i) => [f.path, i]))
+    s.state = 'ready'
+    s.message = ''
+    s.cached = true
+    if (s === curSec) {
+      dirs = s.dirs
+      files = s.files
+      index = s.index
+    }
+  })
+}
+
+function sectionError(s: Section, message: string) {
+  relayout(() => {
+    dropRendered(s)
+    s.state = 'error'
+    s.message = message
+  })
+}
+
+function dropRendered(s: Section) {
+  for (const [k, r] of rendered) {
+    if (r.sec === s) {
+      r.el.remove()
+      rendered.delete(k)
+    }
+  }
+}
+
+type PeekOut = { path: string; dirs: string[]; files: FileInfo[] }
+
+/** A folder next to the current one: from the cache, or (read) listed by names. */
+async function peek(s: Section, read = false) {
+  if (s.loading || s.state === 'ready') return
+  s.loading = true
+  let out: PeekOut | null
+  try {
+    out = await invoke<PeekOut | null>('peek_folder', { path: s.path, read })
+  } catch (e) {
+    s.loading = false
+    if (sections.includes(s) && s !== curSec) sectionError(s, String(e))
+    return
+  }
+  s.loading = false
+  // The current folder gets its contents from open_folder.
+  if (!sections.includes(s) || s === curSec || (s.state as string) === 'ready') return
+  if (!out) {
+    s.cached = false
+    queueRender()
+    return
+  }
+  fillSection(s, out.dirs, out.files)
+}
+
+/** Reads a folder of the list now, wherever it is (the large view going on into it). */
+async function peekNow(s: Section) {
+  if (s.state === 'ready') return
+  await peek(s)
+  if ((s.state as string) !== 'ready' && sections.includes(s)) await peek(s, true)
+}
+
+/** Nearing either end: the next folder (one at a time, and only once the last
+ * one added is known). */
+function growSections() {
+  if (!curSec || !sections.length || viewer.isOpen()) return
+  const top = scroller.scrollTop
+  const h = scroller.clientHeight
+  const first = sections[0]
+  const last = sections[sections.length - 1]
+  if (last.state !== 'pending' && last.top + last.height < top + 2 * h) {
+    const n = neighbor(siblingsOf(last.path), last.path, 1)
+    if (n && !sectionOf(n)) {
+      const s = newSection(n)
+      sections.push(s)
+      layout()
+      peek(s)
+      queueRender()
+    }
+  }
+  if (first.state !== 'pending' && first.top > top - h) {
+    const p = neighbor(siblingsOf(first.path), first.path, -1)
+    if (p && !sectionOf(p)) {
+      const s = newSection(p)
+      relayout(() => sections.unshift(s))
+      peek(s)
+    }
+  }
+}
+
+/** Folders on screen that the cache does not know: listed now (names only). */
+function loadVisible() {
+  const top = scroller.scrollTop
+  const bottom = top + scroller.clientHeight
+  for (const s of sections) {
+    if (s === curSec || s.state !== 'pending' || s.loading || s.top > bottom || s.top + s.height < top) continue
+    if (s.cached === null) peek(s)
+    else if (s.cached === false) peek(s, true)
+  }
+}
+
+/** The folder the backend works on follows the screen: the selected photo's
+ * folder while that photo is on screen, else the folder at the top. Switched
+ * once the screen has stayed there for a moment (passing quickly starts nothing). */
+let followTimer = 0
+/** the folder the timer waits for */
+let followFor: Section | null = null
+function followTarget(): Section | undefined {
+  if (!sections.length) return undefined
+  const top = scroller.scrollTop
+  const at = sel === null ? undefined : findFile(sel)
+  if (at && at.sec.state === 'ready') {
+    const y = cellY(at.sec.top, at.i + at.sec.dirs.length, geo())
+    if (y + rowH > top + HDR && y < top + scroller.clientHeight) return at.sec
+  }
+  return sections[partAt(tops(), top + HDR)]
+}
+function followScroll() {
+  if (viewer.isOpen()) return
+  const t = followTarget() ?? null
+  if (t === followFor) return // (still waiting for it: scrolling on within it does not restart the wait)
+  clearTimeout(followTimer)
+  followFor = t === curSec ? null : t
+  if (!t || t === curSec) return
+  followTimer = window.setTimeout(() => {
+    followFor = null
+    if (followTarget() === t && t !== curSec && !viewer.isOpen()) switchCurrent(t)
+  }, 250)
+}
+
+let renderQueued = 0
+function queueRender() {
+  if (!renderQueued) renderQueued = window.setTimeout(() => ((renderQueued = 0), render()), 0)
+}
+
+/** The heading of the folder at the top stays on top. */
+const sticky = $<HTMLDivElement>('sticky')
+let stickyFor: Section | null = null
+function updateSticky() {
+  if (!sections.length) {
+    sticky.hidden = true
+    stickyFor = null
+    return
+  }
+  sticky.hidden = false
+  const top = scroller.scrollTop
+  const k = partAt(tops(), top)
+  const s = sections[k]
+  if (s !== stickyFor || sticky.dataset.n !== String(s.files.length) + s.state) {
+    stickyFor = s
+    sticky.dataset.n = String(s.files.length) + s.state
+    sticky.replaceChildren(...headingParts(s))
+    sticky.title = s.path
+  }
+  // The next heading pushes it up.
+  const next = sections[k + 1]
+  const push = next ? Math.min(0, next.top - top - HDR) : 0
+  sticky.style.transform = push ? `translateY(${push}px)` : ''
+}
+
+function headingParts(s: Section): Node[] {
+  const name = document.createElement('span')
+  name.className = 'nm'
+  name.textContent = baseName(s.path)
+  const n = document.createElement('span')
+  n.className = 'n'
+  n.textContent = s.state === 'ready' && s.files.length ? `${s.files.length}枚` : ''
+  return [csMark(s.path), name, n]
 }
 
 function fillBox(el: HTMLDivElement, box: HTMLDivElement, f: FileInfo) {
@@ -148,7 +413,7 @@ function fillBox(el: HTMLDivElement, box: HTMLDivElement, f: FileInfo) {
 const takenReading = new Set<string>()
 
 function dateOf(f: FileInfo): DateLabel {
-  return dateLabel(f.taken, f.mtime, f.state === 0 || datesPending || takenReading.has(f.path))
+  return dateLabel(f.taken, f.mtime, f.state === 0 || (datesPending && parentOf(f.path) === cur) || takenReading.has(f.path))
 }
 
 /** the photo whose capture time is to be read or being read (only one: the latest) */
@@ -207,22 +472,26 @@ function fillLabel(el: HTMLDivElement, lbl: HTMLDivElement, f: FileInfo) {
   el.title = `${f.name}\n${d.about}`
 }
 
-function makeTile(i: number): HTMLDivElement {
+function makeTile(s: Section, cell: number): HTMLDivElement {
   const el = document.createElement('div')
   el.className = 'tile'
-  el.dataset.i = String(i)
+  el.dataset.k = tileKey(s, cell)
+  el.dataset.i = String(cell)
   const box = document.createElement('div')
   box.className = 'box'
   const lbl = document.createElement('div')
   lbl.className = 'lbl'
   el.append(box, lbl)
-  if (i < dirs.length) {
+  if (cell < s.dirs.length) {
+    const d = s.dirs[cell]
     el.classList.add('dir')
+    el.dataset.path = d
     box.textContent = '📁'
-    lbl.append(csMark(dirs[i]), baseName(dirs[i]))
-    el.title = baseName(dirs[i])
+    lbl.append(csMark(d), baseName(d))
+    el.title = baseName(d)
   } else {
-    const f = files[i - dirs.length]
+    const f = s.files[cell - s.dirs.length]
+    el.dataset.path = f.path
     fillLabel(el, lbl, f)
     fillBox(el, box, f)
     if (f.path === sel) el.classList.add('sel')
@@ -230,71 +499,106 @@ function makeTile(i: number): HTMLDivElement {
   return el
 }
 
-function placeTile(el: HTMLDivElement, i: number) {
-  const r = Math.floor(i / cols)
-  const c = i % cols
+function makeHeading(s: Section): HTMLDivElement {
+  const el = document.createElement('div')
+  el.className = 'sec-head'
+  el.dataset.k = `${s.path}\n#h`
+  el.dataset.folder = s.path
+  el.title = s.path
+  el.append(...headingParts(s))
+  return el
+}
+
+function makeNote(s: Section): HTMLDivElement {
+  const el = document.createElement('div')
+  el.className = 'sec-note'
+  el.dataset.k = `${s.path}\n#n`
+  el.dataset.folder = s.path
+  el.textContent =
+    s.state === 'error' ? `フォルダを読めませんでした（${s.message}）` : s.state === 'pending' ? 'フォルダの中身を読んでいます…' : '写真がありません'
+  return el
+}
+
+function place(r: Shown) {
+  const { el, sec, cell } = r
+  if (cell < 0) {
+    el.style.width = `${scroller.clientWidth - PAD * 2}px`
+    el.style.height = `${cell === -1 ? HDR : sec.state === 'ready' ? EMPTY_H : rowH}px`
+    el.style.transform = `translate(${PAD}px, ${cell === -1 ? sec.top : sec.top + HDR}px)`
+    return
+  }
+  const c = cell % cols
   el.style.width = `${cellW}px`
   ;(el.firstChild as HTMLDivElement).style.height = `${cellW - 8}px`
-  el.style.transform = `translate(${PAD + c * (cellW + GAP)}px, ${PAD + r * rowH}px)`
+  el.style.transform = `translate(${PAD + c * (cellW + GAP)}px, ${cellY(sec.top, cell, geo())}px)`
 }
 
 let lastVisible = ''
 let visTimer = 0
-function render(relayout = false) {
-  if (relayout) {
-    // Keep the photo at the top of the screen where it is when the number of
-    // columns changes (window or left column resized).
-    // During a drag of the left column the photo of where it started is kept, so
-    // many changes back and forth do not creep.
-    const oldCols = cols
-    const oldRowH = rowH
-    const pos = Math.max(0, scroller.scrollTop - PAD) / oldRowH
-    const anchor = (colDragging && dragAnchor) || { item: Math.floor(pos) * oldCols, frac: pos % 1 }
-    if (colDragging) dragAnchor = anchor
-    layout()
-    if ((cols !== oldCols || rowH !== oldRowH) && (pos > 0 || anchor.item > 0)) {
-      scroller.scrollTop = scrollForAnchor(anchor.item, anchor.frac, cols, rowH, PAD)
-    }
-    for (const [i, el] of rendered) placeTile(el, i)
-  }
-  const n = dirs.length + files.length
+function render() {
   const top = scroller.scrollTop
   const h = scroller.clientHeight
-  const firstRow = Math.max(0, Math.floor((top - PAD) / rowH))
-  const lastRow = Math.floor((top + h - PAD) / rowH)
-  const from = Math.max(0, (firstRow - 2) * cols)
-  const to = Math.min(n - 1, (lastRow + 3) * cols - 1)
-  for (const [i, el] of rendered) {
-    if (i < from || i > to) {
-      el.remove()
-      rendered.delete(i)
+  const lo = top - 2 * rowH
+  const hi = top + h + 3 * rowH
+  const want = new Set<string>()
+  const frag = document.createDocumentFragment()
+  const add = (key: string, sec: Section, cell: number, make: () => HTMLDivElement) => {
+    want.add(key)
+    if (rendered.has(key)) return
+    const r = { el: make(), sec, cell }
+    place(r)
+    rendered.set(key, r)
+    frag.append(r.el)
+  }
+  for (const s of sections) {
+    if (s.top + s.height < lo || s.top > hi) continue
+    add(`${s.path}\n#h`, s, -1, () => makeHeading(s))
+    const n = s.dirs.length + s.files.length
+    if (s.state !== 'ready' || !n) {
+      add(`${s.path}\n#n`, s, -2, () => makeNote(s))
+      continue
+    }
+    const r0 = Math.max(0, Math.floor((lo - s.top - HDR) / rowH))
+    const r1 = Math.floor((hi - s.top - HDR) / rowH)
+    for (let c = r0 * cols; c <= Math.min(n - 1, (r1 + 1) * cols - 1); c++) add(tileKey(s, c), s, c, () => makeTile(s, c))
+  }
+  for (const [k, r] of rendered) {
+    if (!want.has(k)) {
+      r.el.remove()
+      rendered.delete(k)
     }
   }
-  const frag = document.createDocumentFragment()
-  for (let i = from; i <= to; i++) {
-    if (rendered.has(i)) continue
-    const el = makeTile(i)
-    placeTile(el, i)
-    rendered.set(i, el)
-    frag.append(el)
-  }
   scroller.append(frag)
-
-  // Tell the backend which photos are on screen, so it reads those first.
-  const vFirst = Math.max(0, firstRow * cols - dirs.length)
-  const vLast = Math.min(files.length - 1, (lastRow + 1) * cols - 1 - dirs.length)
-  const key = `${gen}:${vFirst}:${vLast}`
-  if (files.length && vLast >= 0 && key !== lastVisible && !colDragging) {
-    lastVisible = key
-    clearTimeout(visTimer)
-    const g = gen
-    visTimer = window.setTimeout(() => invoke('set_visible', { gen: g, first: vFirst, last: Math.max(vFirst, vLast) }), 30)
+  updateSticky()
+  tellVisible()
+  if (!colDragging) {
+    growSections()
+    loadVisible()
+    followScroll()
   }
   updateEmpty()
 }
 
+/** Tells the backend which photos of the current folder are on screen, so it reads those first. */
+function tellVisible() {
+  const s = curSec
+  if (!s || s.state !== 'ready' || !files.length || colDragging) return
+  const top = scroller.scrollTop
+  const firstRow = Math.floor((top - s.top - HDR) / rowH)
+  const lastRow = Math.floor((top + scroller.clientHeight - s.top - HDR) / rowH)
+  const vFirst = Math.max(0, firstRow * cols - dirs.length)
+  const vLast = Math.min(files.length - 1, (lastRow + 1) * cols - 1 - dirs.length)
+  if (vLast < 0 || vFirst > files.length - 1) return // not on screen
+  const key = `${gen}:${vFirst}:${vLast}`
+  if (key === lastVisible) return
+  lastVisible = key
+  clearTimeout(visTimer)
+  const g = gen
+  visTimer = window.setTimeout(() => invoke('set_visible', { gen: g, first: vFirst, last: Math.max(vFirst, vLast) }), 30)
+}
+
 function resetGrid() {
-  for (const el of rendered.values()) el.remove()
+  for (const r of rendered.values()) r.el.remove()
   rendered.clear()
   lastVisible = ''
   dragAnchor = null // (a folder opened while the column is dragged starts at its top)
@@ -306,18 +610,20 @@ scroller.addEventListener('scroll', () => {
 })
 /** the left column's width is being dragged (the backend hears where we are once, at the end) */
 let colDragging = false
-/** the photo at the top when that drag started */
-let dragAnchor: { item: number; frac: number } | null = null
+/** where the screen was when that drag started */
+let dragAnchor: Anchor | null = null
 let resizeRaf = 0
 new ResizeObserver(() => {
   cancelAnimationFrame(resizeRaf)
-  resizeRaf = requestAnimationFrame(() => render(true))
+  resizeRaf = requestAnimationFrame(() => relayout())
 }).observe(scroller)
 
-function tileAt(e: Event): number | null {
+function shownAt(e: Event): Shown | undefined {
   const el = (e.target as HTMLElement).closest('.tile') as HTMLDivElement | null
-  return el ? Number(el.dataset.i) : null
+  return el ? rendered.get(el.dataset.k!) : undefined
 }
+/** The photo or video of a tile (undefined for a subfolder). */
+const fileOfShown = (r: Shown) => (r.cell >= r.sec.dirs.length ? r.sec.files[r.cell - r.sec.dirs.length] : undefined)
 
 // One click selects (and shows it in the preview); folders still open at once,
 // as they have nothing to preview. Double click (or Enter) opens.
@@ -325,26 +631,26 @@ function tileAt(e: Event): number | null {
 // click that opened a folder, nor after a click on another photo.
 const clicks = new ClickPairs()
 scroller.addEventListener('click', (e) => {
-  const i = tileAt(e)
-  if (i === null || i < dirs.length) clicks.click(null)
-  if (i === null) return
-  if (i < dirs.length) openFolder(dirs[i])
+  const r = shownAt(e)
+  const f = r && fileOfShown(r)
+  if (!f) clicks.click(null)
+  if (!r) return
+  if (!f) openFolder(r.sec.dirs[r.cell])
   else {
-    clicks.click(files[i - dirs.length].path)
-    select(files[i - dirs.length].path)
+    clicks.click(f.path)
+    select(f.path)
   }
 })
 scroller.addEventListener('dblclick', (e) => {
-  const i = tileAt(e)
-  if (i === null || i < dirs.length) return
-  const f = files[i - dirs.length]
-  if (clicks.opens(f.path)) openItem(f)
+  const r = shownAt(e)
+  const f = r && fileOfShown(r)
+  if (f && clicks.opens(f.path)) openItem(f)
 })
 scroller.addEventListener('contextmenu', (e) => {
-  const i = tileAt(e)
+  const r = shownAt(e)
   e.preventDefault()
-  if (i === null || i < dirs.length) return
-  const f = files[i - dirs.length]
+  const f = r && fileOfShown(r)
+  if (!f) return
   select(f.path)
   showMenu(e.clientX, e.clientY, f)
 })
@@ -364,47 +670,53 @@ function select(path: string | null, scroll = false) {
     if (scroll && path) ensureVisible(path)
     return
   }
-  const old = sel === null ? undefined : index.get(sel)
-  if (old !== undefined) rendered.get(old + dirs.length)?.classList.remove('sel')
   sel = path
-  const i = path === null ? undefined : index.get(path)
-  if (i !== undefined) {
-    rendered.get(i + dirs.length)?.classList.add('sel')
-    if (scroll) ensureVisible(path!)
+  for (const r of rendered.values()) if (r.cell >= 0) r.el.classList.toggle('sel', !!sel && r.el.dataset.path === sel)
+  const at = path === null ? undefined : findFile(path)
+  if (!at) {
+    preview.show(null)
+    return
   }
-  preview.show(i === undefined ? null : files[i])
+  if (scroll) ensureVisible(path!)
+  if (at.sec !== curSec) {
+    // A photo of a folder before or after: the backend moves to that folder first
+    // (pictures are only read from the current folder).
+    preview.show(null)
+    switchCurrent(at.sec).then(() => {
+      if (sel === path && curSec === at.sec) preview.show(fileOf(path) ?? null)
+    })
+    return
+  }
+  preview.show(at.sec.files[at.i])
 }
 
-/** Scrolls just enough for the selected tile to be fully on screen. */
+/** Scrolls just enough for the selected tile to be fully on screen (below the heading on top). */
 function ensureVisible(path: string) {
-  const i = index.get(path)
-  if (i === undefined) return
-  const y = PAD + Math.floor((i + dirs.length) / cols) * rowH
-  if (y < scroller.scrollTop) scroller.scrollTop = y - PAD
+  const at = findFile(path)
+  if (!at) return
+  const y = cellY(at.sec.top, at.i + at.sec.dirs.length, geo())
+  if (y - HDR < scroller.scrollTop) scroller.scrollTop = y - HDR
   else if (y + rowH > scroller.scrollTop + scroller.clientHeight) scroller.scrollTop = y + rowH - scroller.clientHeight + PAD
 }
 
-/** Arrow keys over the grid: photos and videos only (folders open with a click). */
+/** Arrow keys over the list: photos and videos only (folders open with a click),
+ * on into the folders before and after. */
 function moveSelection(key: string) {
-  if (!files.length) return
-  const cur = sel === null ? undefined : index.get(sel)
-  if (cur === undefined) {
+  const at = sel === null ? undefined : findFile(sel)
+  if (!at) {
     // First press: the first photo on screen.
-    const firstRow = Math.max(0, Math.floor((scroller.scrollTop - PAD) / rowH))
-    const first = Math.min(files.length - 1, Math.max(0, firstRow * cols - dirs.length))
-    select(files[first].path, true)
-    return
-  }
-  const step = key === 'ArrowLeft' ? -1 : key === 'ArrowRight' ? 1 : key === 'ArrowUp' ? -cols : cols
-  const next = cur + step
-  if (next < 0 || next >= files.length) {
-    // Down on the last row with a gap below: go to the very last photo.
-    if (key === 'ArrowDown' && Math.floor((cur + dirs.length) / cols) < Math.floor((files.length - 1 + dirs.length) / cols)) {
-      select(files[files.length - 1].path, true)
+    const top = scroller.scrollTop
+    for (let k = partAt(tops(), top + HDR); k < sections.length; k++) {
+      const s = sections[k]
+      if (s.state !== 'ready' || !s.files.length) continue
+      const row = Math.max(0, Math.floor((top + HDR - s.top - HDR) / rowH))
+      select(s.files[Math.min(s.files.length - 1, Math.max(0, row * cols - s.dirs.length))].path, true)
+      return
     }
     return
   }
-  select(files[next].path, true)
+  const to = moveAcross(sections.map(partOf), { part: sections.indexOf(at.sec), file: at.i }, key, cols)
+  if (to) select(sections[to.part].files[to.file].path, true)
 }
 
 const labelBtn = $<HTMLButtonElement>('label')
@@ -421,8 +733,9 @@ labelBtn.addEventListener('click', () => {
 })
 
 function refreshLabels() {
-  for (const [i, el] of rendered) {
-    if (i >= dirs.length) fillLabel(el, el.lastChild as HTMLDivElement, files[i - dirs.length])
+  for (const r of rendered.values()) {
+    const f = r.cell >= 0 ? fileOfShown(r) : undefined
+    if (f) fillLabel(r.el, r.el.lastChild as HTMLDivElement, f)
   }
 }
 
@@ -449,23 +762,18 @@ function handleDates(d: { gen: number; items: [string, string][]; done?: boolean
 const zoom = $<HTMLInputElement>('zoom')
 zoom.value = String(tileW)
 zoom.addEventListener('input', () => {
-  const anchor = scroller.scrollTop / Math.max(1, scroller.scrollHeight)
-  tileW = Number(zoom.value)
   save('zoom', zoom.value)
   resetGrid()
-  layout()
-  scroller.scrollTop = anchor * scroller.scrollHeight
-  render()
+  // (the same photo stays at the top)
+  relayout(() => (tileW = Number(zoom.value)))
 })
 
 // ------------------------------------------------------------------ status
 
 function updateEmpty() {
   let msg = ''
+  // (Being read, could not be read, no photos: said under each folder's heading.)
   if (!cur) msg = '左上の「フォルダを選ぶ」から写真のフォルダを選んでください'
-  else if (listing === 'error') msg = `フォルダを読めませんでした（${errorMsg}）`
-  else if (listing === 'loading') msg = 'フォルダの中身を読んでいます…'
-  else if (!dirs.length && !files.length) msg = '写真がありません'
   empty.textContent = msg
   empty.style.display = msg ? 'flex' : 'none'
 }
@@ -495,28 +803,29 @@ function alertStatus(msg: string) {
 
 // ------------------------------------------------------------------ folders
 
-function applyListing(l: ListingOut, keepScroll: boolean) {
-  const top = scroller.scrollTop
-  dirs = l.dirs.map((d) => join(l.path, d))
-  files = l.files
-  index = new Map(files.map((f, i) => [f.path, i]))
+/** The current folder's contents (cached, or just read). */
+function applyListing(l: ListingOut) {
+  const s = curSec
+  if (!s || s.path !== l.path) return
   // Results that happened after this listing was made (it was on its way meanwhile).
+  const at = new Map(l.files.map((f, i) => [f.path, i]))
   for (const t of lateStates.values()) {
-    const i = index.get(t[0])
-    if (i !== undefined && t[2] > l.seq) applyResult(files[i], t)
+    const i = at.get(t[0])
+    if (i !== undefined && t[2] > l.seq) applyResult(l.files[i], t)
   }
-  resetGrid()
-  layout()
-  scroller.scrollTop = keepScroll ? top : 0
-  render()
+  fillSection(s, l.dirs, l.files)
   updateStatus()
   tree.setChildren(l.path, l.dirs)
   maybeShowHeicNotice(files)
-  // The selection stays if the photo is still there (the preview follows its new data).
-  const s = sel
-  sel = null
-  if (s !== null && index.has(s)) select(s)
-  else preview.show(null)
+  // The selection stays if the photo is still there (the preview follows its new
+  // data); a selection in another folder is not touched.
+  if (sel !== null && parentOf(sel) === l.path) {
+    if (index.has(sel)) preview.show(fileOf(sel)!)
+    else {
+      sel = null
+      preview.show(null)
+    }
+  }
   maybeFillDates()
 }
 
@@ -554,7 +863,7 @@ function handleListing(l: ListingOut) {
   if (l.gen !== gen) return
   listing = 'fresh'
   listMs = l.list_ms
-  applyListing(l, true)
+  applyListing(l)
   cs.refresh(l.path) // the listing was just stored in the cache
 }
 
@@ -575,7 +884,7 @@ function handleThumbs(t: ThumbsOut) {
     const i = index.get(item[0])
     if (i === undefined) continue
     applyResult(files[i], item)
-    const el = rendered.get(i + dirs.length)
+    const el = curSec && rendered.get(tileKey(curSec, i + dirs.length))?.el
     if (el) {
       fillBox(el, el.firstChild as HTMLDivElement, files[i])
       fillLabel(el, el.lastChild as HTMLDivElement, files[i])
@@ -606,25 +915,75 @@ function dispatch(kind: 'listing' | 'thumbs' | 'confirmed' | 'error' | 'dates', 
       alertStatus(`フォルダに接続できません（前回の一覧を表示中）: ${payload.message}`)
     } else {
       listing = 'error'
-      errorMsg = payload.message
-      updateEmpty()
+      if (curSec) sectionError(curSec, payload.message)
       updateStatus()
     }
   }
 }
 
+/** The folders before and after come from the folder list: the folders above
+ * this one there (up to the top of the list) get their subfolders, if not known
+ * yet (from the cache when it has them), so the list can go on. */
+async function knowSiblings(path: string) {
+  const root = tree.root
+  if (!root || path === root || !isUnder(path, root)) return
+  const chain: string[] = []
+  for (let p = parentOf(path); p && isUnder(p, root); p = parentOf(p)) {
+    chain.unshift(p)
+    if (p === root) break
+  }
+  for (const p of chain) {
+    const n = tree.nodes.get(p)
+    if (n && n.children !== null) continue
+    try {
+      tree.setChildren(p, await invoke<string[]>('list_subdirs', { path: p }))
+    } catch {
+      return
+    }
+  }
+  tree.select(tree.selected ?? path)
+  queueRender()
+}
+
 let opening = 0
-async function openFolder(path: string, opts: { reroot?: boolean } = {}) {
-  const ticket = ++opening
-  cur = path
-  save('last', path)
+/** Opens a folder (folder list, a subfolder tile, ↑, ↻, a dropped folder). One
+ * already in the photo list (the folders before and after) is scrolled to. */
+async function openFolder(path: string, opts: { reroot?: boolean; reload?: boolean } = {}) {
+  const there = sectionOf(path)
+  if (there && !opts.reload && !opts.reroot) {
+    scroller.scrollTop = there.top
+    if (there !== curSec) switchCurrent(there)
+    return
+  }
   viewer.close(false)
+  sel = null
+  preview.show(null)
+  sections = [newSection(path)]
+  curSec = sections[0] // (gets its contents from open_folder, not from peek)
+  resetGrid()
+  layout()
+  scroller.scrollTop = 0
+  render()
+  statusEl.textContent = ''
+  await switchCurrent(sections[0], opts)
+}
+
+/** The backend moves to another folder of the list (scrolled to, or a photo of it
+ * selected): its thumbnails are made, the folder list and the bar follow. The
+ * folder left stops being worked on (its thumbnails stay as far as they got). */
+async function switchCurrent(s: Section, opts: { reroot?: boolean } = {}) {
+  const ticket = ++opening
+  const path = s.path
+  curSec = s
+  cur = path
+  dirs = s.dirs
+  files = s.files
+  index = s.index
+  save('last', path)
   hideMenu()
   clicks.reset() // (open_folder stops the old folder's picture reads)
   stopTaken()
-  sel = null
   datesPending = false
-  preview.show(null)
   pathEl.textContent = path
   pathEl.title = path
   // Marks may be out of date now (the last folder's final thumbnails, cache limit):
@@ -636,20 +995,15 @@ async function openFolder(path: string, opts: { reroot?: boolean } = {}) {
   $<HTMLButtonElement>('up').disabled = parentOf(path) === null
   if (opts.reroot || !tree.root || !isUnder(path, tree.root)) tree.setRoot(path)
   tree.select(path)
+  knowSiblings(path)
 
-  dirs = []
-  files = []
-  index = new Map()
   lateStates = new Map()
-  listing = 'loading'
+  listing = s.state === 'ready' ? 'cached' : 'loading'
   listMs = 0
   finishedMs = 0
   openedAt = performance.now()
-  resetGrid()
-  layout()
-  scroller.scrollTop = 0
-  render()
-  statusEl.textContent = ''
+  lastVisible = ''
+  updateStatus()
 
   let res: OpenResult
   try {
@@ -657,19 +1011,19 @@ async function openFolder(path: string, opts: { reroot?: boolean } = {}) {
   } catch (e) {
     if (ticket !== opening) return
     listing = 'error'
-    errorMsg = String(e)
-    updateEmpty()
+    sectionError(s, String(e))
     return
   }
   if (ticket !== opening) return
   gen = res.gen
   if (res.cached) {
     listing = 'cached'
-    applyListing(res.cached, false)
+    applyListing(res.cached)
   }
   const pending = early.filter((e) => e.payload.gen === gen)
   early = early.filter((e) => e.payload.gen > gen)
   for (const e of pending) dispatch(e.kind, e.payload)
+  render() // (the backend hears what is on screen)
 }
 
 listen<ListingOut>('listing', (e) => dispatch('listing', e.payload))
@@ -824,7 +1178,7 @@ $('up').addEventListener('click', () => {
   const p = parentOf(cur)
   if (p) openFolder(p, { reroot: !!tree.root && !isUnder(p, tree.root) })
 })
-$('reload').addEventListener('click', () => cur && openFolder(cur))
+$('reload').addEventListener('click', () => cur && openFolder(cur, { reload: true }))
 
 document.addEventListener('keydown', (e) => {
   if (!$('menu').hidden && e.key === 'Escape') {
@@ -846,10 +1200,10 @@ document.addEventListener('keydown', (e) => {
       e.preventDefault() // held down: open once, not once per repeat
       return
     }
-    const i = index.get(sel)
-    if (i !== undefined) {
+    const f = fileOf(sel)
+    if (f) {
       e.preventDefault()
-      openItem(files[i])
+      openItem(f)
     }
     return
   }
@@ -1175,7 +1529,7 @@ const preview = new (class {
   /** the wanted width before the drag (CSS may show it narrower in a small window) */
   let startWanted = ''
   const settled = () => {
-    render(true)
+    relayout()
     colDragging = false
     dragAnchor = null
     render() // now tells the backend what is on screen
@@ -1276,9 +1630,9 @@ const viewer = new (class {
   }
 
   refreshMeta() {
-    const i = this.path === null ? undefined : index.get(this.path)
-    if (!this.isOpen() || i === undefined) return
-    const d = dateText(files[i])
+    const f = fileOf(this.path)
+    if (!this.isOpen() || !f) return
+    const d = dateText(f)
     $('vw-date').textContent = d.text
     $('vw-date').title = d.about
   }
@@ -1287,9 +1641,19 @@ const viewer = new (class {
     return !this.el.hidden
   }
 
-  /** Photos in folder order (videos open in the OS app, so they are skipped). */
+  /** Photos in list order, across the folders shown (videos open in the OS app,
+   * so they are skipped). */
   photos() {
-    return files.filter((f) => !f.video)
+    return sections.flatMap((s) => (s.state === 'ready' ? s.files.filter((f) => !f.video) : []))
+  }
+
+  /** A folder before / after the ones shown that may have more photos. */
+  more(d: number): Section | null {
+    const edge = d > 0 ? sections[sections.length - 1] : sections[0]
+    if (!edge) return null
+    if (edge.state === 'pending') return edge
+    const n = neighbor(siblingsOf(edge.path), edge.path, d)
+    return n ? newSection(n) : null
   }
 
   open(path: string) {
@@ -1299,10 +1663,18 @@ const viewer = new (class {
   }
 
   go(path: string) {
-    const i = index.get(path)
-    if (i === undefined) return
-    const f = files[i]
+    const at = findFile(path)
+    if (!at) return
+    const f = at.sec.files[at.i]
     this.path = path
+    if (at.sec !== curSec) {
+      // On into the next folder: the backend moves there first (pictures are
+      // only read from the current folder).
+      this.cancel()
+      this.msg.textContent = ''
+      switchCurrent(at.sec).then(() => this.isOpen() && this.path === path && curSec === at.sec && this.go(path))
+      return
+    }
     this.cancel()
     const t = this.token
     // Only the picture on screen is kept: big ones are tens of MB decoded.
@@ -1310,9 +1682,12 @@ const viewer = new (class {
     this.msg.textContent = ''
     const list = this.photos()
     const k = list.findIndex((p) => p.path === path)
-    $('vw-count').textContent = `${k + 1} / ${list.length}`
-    $<HTMLButtonElement>('vw-prev').disabled = k <= 0
-    $<HTMLButtonElement>('vw-next').disabled = k < 0 || k >= list.length - 1
+    // Counted in its folder (named when the list goes on into other folders).
+    const own = at.sec.files.filter((p) => !p.video)
+    const name = sections.length > 1 ? `${baseName(at.sec.path)}  ` : ''
+    $('vw-count').textContent = `${name}${own.findIndex((p) => p.path === path) + 1} / ${own.length}`
+    $<HTMLButtonElement>('vw-prev').disabled = k <= 0 && !this.more(-1)
+    $<HTMLButtonElement>('vw-next').disabled = k < 0 || (k >= list.length - 1 && !this.more(1))
     $('vw-name').textContent = f.name
     $('vw-name').title = f.path
     this.waiting = false
@@ -1370,11 +1745,23 @@ const viewer = new (class {
     }
   }
 
-  step(d: number) {
+  step(d: number, again = true) {
     const list = this.photos()
     const k = list.findIndex((p) => p.path === this.path)
+    if (k < 0) return
     const next = list[k + d]
-    if (k >= 0 && next) this.go(next.path)
+    if (next) {
+      this.go(next.path)
+      return
+    }
+    // Past the last photo shown: the next folder in the list (read now if needed).
+    const s = again ? this.more(d) : null
+    if (!s) return
+    if (!sections.includes(s)) relayout(() => (d > 0 ? sections.push(s) : sections.unshift(s)))
+    const from = this.path
+    peekNow(s).then(() => {
+      if (this.isOpen() && this.path === from) this.step(d, s.state === 'ready' && !s.files.some((f) => !f.video))
+    })
   }
 
   /** reselect: the last photo seen becomes the selection (and is scrolled to). */
@@ -1401,13 +1788,13 @@ $('vw-close').addEventListener('click', () => viewer.close())
 $('vw-prev').addEventListener('click', () => viewer.step(-1))
 $('vw-next').addEventListener('click', () => viewer.step(1))
 $('vw-os').addEventListener('click', () => {
-  const i = viewer.path === null ? undefined : index.get(viewer.path)
-  if (i !== undefined) openInOs(files[i])
+  const f = fileOf(viewer.path)
+  if (f) openInOs(f)
 })
 $('vw-stage').addEventListener('contextmenu', (e) => {
   e.preventDefault()
-  const i = viewer.path === null ? undefined : index.get(viewer.path)
-  if (i !== undefined) showMenu(e.clientX, e.clientY, files[i], true)
+  const f = fileOf(viewer.path)
+  if (f) showMenu(e.clientX, e.clientY, f, true)
 })
 // Resized window: a sharper picture if the stage grew past it.
 let resizeViewTimer = 0
@@ -1489,9 +1876,10 @@ async function selftest() {
   const t0 = performance.now()
   const viewportSpinners = () => {
     const top = scroller.scrollTop, bottom = top + scroller.clientHeight
-    return [...rendered.entries()].filter(([i, el]) => {
-      const y = PAD + Math.floor(i / cols) * rowH
-      return y + rowH > top && y < bottom && el.querySelector('.spin')
+    return [...rendered.values()].filter((r) => {
+      if (r.cell < 0) return false
+      const y = cellY(r.sec.top, r.cell, geo())
+      return y + rowH > top && y < bottom && r.el.querySelector('.spin')
     }).length
   }
   const firstScreen = async (label: string) => {
@@ -1521,6 +1909,20 @@ async function selftest() {
     while (!files.length && performance.now() - t1 < 20000) await wait(10)
     await firstScreen(`opened subfolder ${cur}`)
     report('subfolder')
+    // Folders one after another: scrolling down goes on into the next one.
+    const from = cur
+    for (let k = 0; k < 60 && cur === from; k++) {
+      scroller.scrollTop += Math.round(scroller.clientHeight * 0.8)
+      await wait(120)
+    }
+    await wait(800)
+    const head = document.querySelector(`.sec-head[data-folder="${CSS.escape(cur ?? '')}"]`)
+    log(
+      `chain: ${from ? baseName(from) : '-'} -> ${cur ? baseName(cur) : '-'} sticky="${sticky.querySelector('.nm')?.textContent}" tree="${tree.selected ? baseName(tree.selected) : '-'}" ` +
+        `parts=${sections.map((s) => baseName(s.path) + ':' + s.state + ':' + s.files.length).join(',')} tiles=${rendered.size} headingTop=${head ? Math.round(head.getBoundingClientRect().top - scroller.getBoundingClientRect().top) : '-'} ` +
+        `scroll=${Math.round(scroller.scrollTop)}/${scroller.scrollHeight - scroller.clientHeight} tops=${sections.map((s) => s.top).join(',')}`,
+    )
+    await firstScreen(`next folder ${cur}`)
     $('up').click()
     await wait(500)
     report(`after up: ${cur}`)
@@ -1548,7 +1950,7 @@ async function selectionTest(log: (m: string) => Promise<unknown>, wait: (ms: nu
     const i = pvImg()
     return !!i && i.src.startsWith(convertFileSrc('', 'view').replace(/\/$/, '')) && i.complete && i.naturalWidth > 0
   }
-  const tile = (k: number) => scroller.querySelector(`.tile[data-i="${k + dirs.length}"]`) as HTMLElement | null
+  const tile = (k: number) => scroller.querySelector(`.tile[data-path="${CSS.escape(files[k].path)}"]`) as HTMLElement | null
   // 1. One click: selected, preview shows it, nothing opens. (A failed file shows a
   //    message instead; checked once, then a photo.)
   const failed = files.findIndex((f) => f.state === 2 && !f.video)
@@ -1593,7 +1995,7 @@ async function selectionTest(log: (m: string) => Promise<unknown>, wait: (ms: nu
   log(`viewer next: load ${viewer.loadMs} ms count="${$('vw-count').textContent}" name="${$('vw-name').textContent}" img=${vImg() ? vImg()!.naturalWidth + 'x' + vImg()!.naturalHeight : '-'}`)
   key('Escape')
   await wait(100)
-  log(`viewer closed: open=${viewer.isOpen()} selIsLastSeen=${sel === last} tileSel=${!!(sel && rendered.get(index.get(sel)! + dirs.length)?.classList.contains('sel'))}`)
+  log(`viewer closed: open=${viewer.isOpen()} selIsLastSeen=${sel === last} tileSel=${!!(sel && scroller.querySelector(`.tile.sel[data-path="${CSS.escape(sel)}"]`))}`)
   // 4. Labels: capture time / file name.
   const labels = () =>
     [...scroller.querySelectorAll('.tile:not(.dir) .lbl')]
