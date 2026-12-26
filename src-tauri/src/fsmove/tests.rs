@@ -406,3 +406,47 @@ fn between_real_drives() {
         assert!(d.j.is_empty());
     }
 }
+
+/// Someone else moves the original away just when its new name was taken: our empty
+/// file is not the photo.
+#[test]
+fn a_name_holder_is_not_taken_for_the_photo() {
+    let d = dirs("holder");
+    let (items, _) = pair(&d);
+    let from = items[0].from.clone();
+    let elsewhere = d.root.join("elsewhere.heic");
+    let r = move_all(&items[..1], &d.j, &watch(false, true, |s| if s == Step::Reserved { std::fs::rename(&from, &elsewhere) } else { Ok(()) }));
+    assert_eq!(r, Moved::Unchanged(Fail::Gone(from.clone())));
+    assert!(all(&d.b).is_empty(), "no empty file left");
+    assert!(d.j.is_empty());
+    assert_eq!(stamp(&elsewhere).unwrap(), items[0].stamp);
+}
+
+/// The original went away (someone else deleted it) while its copy was given its
+/// name, or later: the copy may be the last one there is. It stays.
+#[test]
+fn a_copy_stays_if_its_original_is_gone() {
+    for plain in [false, true] {
+        // Gone just before its copy gets its name; and before the next one does.
+        for at in [Step::Publish(0), Step::Publish(1)] {
+            let d = dirs("lastcopy");
+            let (items, before) = pair(&d);
+            let (from, other) = (items[0].from.clone(), items[1].to.clone());
+            let r = move_all(&items, &d.j, &watch(true, plain, |s| match s {
+                s if s == at => std::fs::remove_file(&from).and_then(|_| if at == Step::Publish(1) { std::fs::write(&other, b"theirs") } else { Ok(()) }),
+                _ => Ok(()),
+            }));
+            assert!(matches!(&r, Moved::Split(there, _) if there == &[0]), "{at:?} {r:?}");
+            assert_eq!(all(&d.b)["P.HEIC"], before["P.HEIC"], "{at:?}");
+            assert_eq!(all(&d.a)["P.MOV"], before["P.MOV"]);
+            assert!(!all(&d.b).keys().any(|n| n.starts_with(TEMP_PREFIX)) && d.j.is_empty());
+        }
+        // The video is gone and the photo cannot be removed: no copy is taken away.
+        let d = dirs("lastvideo");
+        let (items, before) = pair(&d);
+        let video = items[1].from.clone();
+        let r = move_all(&items, &d.j, &watch(true, plain, |s| if s == Step::Unlink(0) { std::fs::remove_file(&video).and_then(|_| broken()) } else { Ok(()) }));
+        assert_eq!(all(&d.b), before, "{r:?}");
+        assert!(matches!(&r, Moved::AlsoAtSource(_, both, _) if both == &[0]), "{r:?}");
+    }
+}

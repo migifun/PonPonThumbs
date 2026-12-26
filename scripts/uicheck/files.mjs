@@ -15,7 +15,236 @@ const whole = async (p) => (await p.ev('__rv.rows()')).filter((r) => r.photos &&
 const tree = (p, rel) => p.ev(`__rv.treeAt(${j(rel)})`)
 const ran = (p) => p.ev('__rv.ran()')
 
+/** Presses the button that does it, once it can be pressed (as someone who has read it). */
+async function calm(p) {
+  for (let k = 0; k < 100 && (await p.ev('document.getElementById("ask").classList.contains("wait")')); k++) await sleep(50)
+}
+async function press(p) {
+  await calm(p)
+  await p.click(await p.ev('__rv.btnAt("ask-ok")'))
+}
+const inside = (r, pt) => pt.x >= r.left && pt.x <= r.right && pt.y >= r.top && pt.y <= r.bottom
+/** Does it again if the computer was so busy that the presses came slowly, one by one
+ *  (the app may rightly take those for an answer). */
+async function hurried(p, act, before) {
+  for (let k = 0; ; k++) {
+    await before()
+    await p.ev('__rv.pause()')
+    const r = await act()
+    if ((await p.ev('__rv.pause()')) < 650 || k === 4) return r
+    await p.key('Escape')
+    await sleep(200)
+  }
+}
+/** Opens the menu so that its "delete" is right at `to`. */
+async function deleteAt(p, to) {
+  let pt = { x: to.x - 25, y: to.y - 70 }
+  for (let k = 0; k < 5; k++) {
+    await p.rightClick(pt)
+    const m = await p.ev('__rv.menuAt("削除")')
+    if (m && Math.abs(m.y - to.y) < 4) return m
+    pt = { x: pt.x, y: pt.y + (m ? to.y - m.y : 40) }
+    await p.key('Escape')
+  }
+  return null
+}
+
 export const fileCases = {
+  // Pressed again and again without reading: nothing is deleted for good. The menu item
+  // is right where a button of the question will be (each of the two places).
+  async filesmenu(p) {
+    const out = []
+    await sleep(600)
+    const s = await p.state()
+    await p.rightClick(await at(p, s.visibleNames[2]))
+    await p.click(await p.ev('__rv.menuAt("削除")'))
+    await sleep(200)
+    const q = await p.ev('__rv.ask()')
+    const [r1, r2] = [await p.ev('__rv.rectOf("ask-ok")'), await p.ev('__rv.rectOf("ask-no")')]
+    await p.key('Escape')
+    await sleep(100)
+    const mid = (r) => ({ x: Math.round((r.left + r.right) / 2), y: Math.round((r.top + r.bottom) / 2) })
+    for (const [where, r] of [['ok', r1], ['no', r2]]) {
+      for (const [count, gap] of [[2, 80], [2, 250], [2, 450], [14, 130]]) {
+        let m = null
+        await hurried(p, () => m && p.click(m, count, gap), async () => (m = await deleteAt(p, mid(r))))
+        if (!m) {
+          out.push({ name: 'files: the menu could be put there', ok: false, detail: j({ where, r }) })
+          continue
+        }
+        await sleep(200)
+        const [ask, now] = [await p.ev('__rv.ask()'), await p.ev('__rv.rectOf("ask-ok")')]
+        out.push({ name: `files: no trash: "delete" pressed ${count} times (${gap} ms), over the ${where} button: only asked, the button is elsewhere`, ok: !(await ran(p)).length && ask?.forever && ask.focus === 'ask-no' && !inside(now, m), detail: j({ m, now, ask: !!ask, ran: await ran(p) }) })
+        await p.key('Escape')
+        await sleep(100)
+      }
+    }
+    out.push({ name: 'files: deleting for good: its button is on the other side than usual, the first choice is "no"', ok: q.forever && q.focus === 'ask-no' && r1.right < r2.left, detail: j({ r1, r2, focus: q.focus }) })
+    // Read and pressed: done.
+    await p.rightClick(await at(p, s.visibleNames[2]))
+    await p.click(await p.ev('__rv.menuAt("削除")'))
+    await sleep(200)
+    await p.shot('ask-wait')
+    await press(p)
+    await sleep(400)
+    out.push({ name: 'files: ...pressed after a moment: deleted', ok: (await ran(p)).length === 1, detail: j(await ran(p)) })
+    return out
+  },
+
+  // "To the trash" pressed twice, the trash refuses: the next question is not answered.
+  async filestwice(p) {
+    const out = []
+    await sleep(600)
+    const s = await p.state()
+    for (const [k, [part, count, gap]] of [[0.1, 2, 250], [0.5, 2, 80], [0.95, 2, 250], [0.95, 2, 450], [0.5, 14, 130]].entries()) {
+      let [pt, n] = [null, 0]
+      await hurried(p, () => p.click(pt, count, gap), async () => {
+        await p.ev('__rv.again()') // (refused at first again)
+        await p.rightClick(await at(p, s.visibleNames[k]))
+        await p.click(await p.ev('__rv.menuAt("削除")'))
+        await sleep(200)
+        await calm(p)
+        const r = await p.ev('__rv.rectOf("ask-ok")')
+        pt = { x: Math.round((r.left + r.right) / 2), y: Math.round(r.top + (r.bottom - r.top) * part) }
+        n = (await ran(p)).length
+      })
+      await sleep(300)
+      const [ask, now, did] = [await p.ev('__rv.ask()'), await p.ev('__rv.rectOf("ask-ok")'), (await ran(p)).slice(n).map((x) => x[0])]
+      out.push({ name: `files: "to the trash" pressed ${count} times (${gap} ms, at ${part} of its height): the second question stays`, ok: j(did) === j(['trash']) && ask?.forever && !inside(now, pt), detail: j({ pt, now, did, ask: !!ask }) })
+      await p.key('Escape')
+      await sleep(150)
+    }
+    return out
+  },
+
+  // The same with the keyboard, and for moving.
+  async fileskeys(p) {
+    const out = []
+    await sleep(600)
+    const s = await p.state()
+    const d = await tree(p, 'd')
+    const asks = {
+      'delete for good': async () => {
+        await p.rightClick(await at(p, s.visibleNames[1]))
+        await p.click(await p.ev('__rv.menuAt("削除")'))
+      },
+      move: async () => {
+        await p.drag(await at(p, s.visibleNames[1]), d)
+        await p.drop(d)
+      },
+    }
+    for (const [what, ask] of Object.entries(asks)) {
+      for (const key of ['Enter', ' ']) {
+        const k = key === ' ' ? 'space' : key
+        let focus = null
+        const early = await hurried(
+          p,
+          async () => {
+            await ask()
+            await sleep(100)
+            focus = (await p.ev('__rv.ask()'))?.focus
+            await p.hold(key, 0)
+            await p.hold(key, 0)
+            await sleep(100)
+            return !!(await p.ev('__rv.ask()'))
+          },
+          () => {},
+        )
+        out.push({ name: `files: ${what}: "no" is chosen first; ${k} at once is not an answer`, ok: focus === 'ask-no' && early && !(await ran(p)).length, detail: j({ focus, early, ran: await ran(p) }) })
+        // On the other button, and held down from before it could be pressed.
+        if (!early) await ask()
+        await sleep(100)
+        await p.key('Tab')
+        const on = (await p.ev('__rv.ask()'))?.focus
+        await p.hold(key, 2200)
+        await sleep(200)
+        out.push({ name: `files: ${what}: ${k} held down does not go through`, ok: on === 'ask-ok' && !(await ran(p)).length && !!(await p.ev('__rv.ask()')), detail: j({ on, ran: await ran(p) }) })
+        await p.key('Escape')
+        await sleep(100)
+      }
+    }
+    // The move question, clicked in a hurry where its button is.
+    await hurried(p, async () => p.click(await p.ev('__rv.btnAt("ask-ok")'), 6, 120), async () => {
+      await asks.move()
+      await sleep(100)
+    })
+    await sleep(100)
+    out.push({ name: 'files: move: clicks in a hurry are not an answer', ok: !(await ran(p)).length && !!(await p.ev('__rv.ask()')), detail: j(await ran(p)) })
+    // And after a moment Enter on the button does it.
+    await calm(p)
+    await p.ev('document.getElementById("ask-ok").focus()')
+    await p.key('Enter')
+    await sleep(400)
+    out.push({ name: 'files: ...after a moment, Enter on the button moves it', ok: (await ran(p)).length === 1, detail: j(await ran(p)) })
+    return out
+  },
+
+  // The tree is scrolled with the wheel while a photo is held over it.
+  async fileswheel(p) {
+    const out = []
+    await sleep(600)
+    const s = await p.state()
+    const to = await tree(p, 'f10')
+    const under = () => p.ev(`document.elementFromPoint(${to.x},${to.y})?.closest('.node')?.title.split('/').pop()`)
+    await p.drag(await at(p, s.visibleNames[2]), to)
+    const before = [await p.ev('__rv.lit()'), await under()]
+    await p.mouse('mouseWheel', to.x, to.y, { deltaX: 0, deltaY: 150, buttons: 1 })
+    await sleep(400)
+    const now = [await p.ev('__rv.lit()'), await under()]
+    await p.drop(to)
+    await sleep(300)
+    const q = await p.ev('__rv.ask()')
+    out.push({ name: 'files: the wheel over the folders while dragging: the one under the pointer lights up and is asked about', ok: j(before) === j([['f10'], 'f10']) && now[1] !== 'f10' && now[0][0] === now[1] && q.title.includes(`「${now[1]}」`), detail: j({ before, now, q: q?.title }) })
+    await p.key('Escape')
+    // Scrolled by something else in the very moment it is let go.
+    await sleep(100)
+    const x = await tree(p, 'f10')
+    await p.drag(await at(p, s.visibleNames[2]), x)
+    await p.ev(`(addEventListener('pointerup', () => (document.getElementById('tree').scrollTop += 150), { capture: true, once: true }), 0)`)
+    await p.drop(x)
+    await sleep(300)
+    const t = (await p.ev('__rv.ask()'))?.title ?? null
+    out.push({ name: 'files: let go where another folder has just come: never the one that was there before', ok: t === null || !t.includes('「f10」'), detail: String(t) })
+    return out
+  },
+
+  // Folders of the same name: the question says which.
+  async filesnames(p) {
+    await sleep(600)
+    const s = await p.state()
+    await p.ev(`[...document.querySelectorAll('#tree .node')].find((e) => e.title.endsWith('/2024')).querySelector('.tw').click()`)
+    await sleep(300)
+    const to = await tree(p, '2024/trip')
+    await p.drag(await at(p, s.visibleNames[2]), to)
+    await p.drop(to)
+    await sleep(200)
+    const q = await p.ev('__rv.ask()')
+    await p.shot('ask-names')
+    return [{ name: 'files: two folders of one name: the question says where it is', ok: /2024 › trip/.test(q.lines) && !/2023/.test(q.lines), detail: j(q) }]
+  },
+
+  // The video is in the trash already, the photo is refused, and the answer is "no".
+  async fileshalf(p) {
+    const out = []
+    await sleep(600)
+    const s = await p.state()
+    const x = s.visibleNames.find((n) => n.endsWith('p005.jpg'))
+    const video = x.slice(2).replace('.jpg', '.mov')
+    await p.rightClick(await at(p, x))
+    await p.click(await p.ev('__rv.menuAt("削除")'))
+    await sleep(200)
+    await press(p)
+    await sleep(300)
+    const q = await p.ev('__rv.ask()')
+    await p.shot('ask-half')
+    await p.key('Escape')
+    await sleep(200)
+    const t = await p.ev('__rv.toast()')
+    out.push({ name: 'files: half of a Live Photo in the trash: the second question says so', ok: q.forever && q.lines.includes(`「${video}」`) && q.files.length === 1, detail: j(q) })
+    out.push({ name: 'files: ...and after "no" it is said what is where', ok: !!t && t.includes(`「${video}」`) && t.includes(`「${x.slice(2)}」`) && t.includes('ゴミ箱に入れました'), detail: String(t) })
+    return out
+  },
+
   async files(p) {
     const out = []
     await sleep(700)
@@ -60,7 +289,7 @@ export const fileCases = {
     await p.drag(await at(p, one), d)
     await p.drop(d)
     await sleep(200)
-    await p.click(await p.ev('__rv.btnAt("ask-ok")'))
+    await press(p)
     await sleep(400)
     s = await p.state()
     out.push({
@@ -85,7 +314,7 @@ export const fileCases = {
     await sleep(200)
     q = await p.ev('__rv.ask()')
     await p.shot('ask-live')
-    await p.click(await p.ev('__rv.btnAt("ask-ok")'))
+    await press(p)
     await sleep(400)
     const pair = [mov.slice(2).replace('.mov', '.jpg'), mov.slice(2)]
     out.push({
@@ -102,7 +331,7 @@ export const fileCases = {
     await p.drag(await at(p, x), b)
     await p.drop(b)
     await sleep(200)
-    await p.click(await p.ev('__rv.btnAt("ask-ok")'))
+    await press(p)
     await sleep(500)
     const y2 = await p.ev(`__rv.yOf(${j(s.visibleNames[0])})`)
     for (let k = 0; k < 14; k++) await p.wheel(-300, 1, 50)
@@ -124,7 +353,7 @@ export const fileCases = {
     await p.drag(await at(p, x), a)
     await p.drop(a)
     await sleep(200)
-    await p.click(await p.ev('__rv.btnAt("ask-ok")'))
+    await press(p)
     await sleep(500)
     const y1 = await places(p, ahead)
     const under = await p.ev('[...document.querySelectorAll(".sec-head")].every((h) => h.querySelector(".nm").textContent.includes("年"))')
@@ -143,6 +372,7 @@ export const fileCases = {
     await sleep(200)
     let q = await p.ev('__rv.ask()')
     await p.shot('ask-trash')
+    await calm(p)
     await p.key('Enter')
     await sleep(150)
     out.push({ name: 'files: delete: asked with the name, Enter means no', ok: q.ok === 'ゴミ箱に入れる' && !q.forever && q.focus === 'ask-no' && j(q.files) === j([x.slice(2)]) && (await p.ev('__rv.ask()')) === null && !(await ran(p)).length, detail: j(q) })
@@ -150,7 +380,7 @@ export const fileCases = {
     await p.rightClick(await at(p, x))
     await p.click(await p.ev('__rv.menuAt("削除")'))
     await sleep(200)
-    await p.click(await p.ev('__rv.btnAt("ask-ok")'))
+    await press(p)
     await sleep(300)
     q = await p.ev('__rv.ask()')
     await p.shot('ask-forever')
@@ -164,7 +394,7 @@ export const fileCases = {
     await p.rightClick(await at(p, x))
     await p.click(await p.ev('__rv.menuAt("削除")'))
     await sleep(200)
-    await p.click(await p.ev('__rv.btnAt("ask-ok")'))
+    await press(p)
     await sleep(500)
     s = await p.state()
     out.push({ name: 'files: ...yes: gone from the list; the next photo is selected and in the preview', ok: !s.visibleNames.includes(x) && s.sel === next && (await p.ev('document.getElementById("pv-name").textContent')) === next.slice(2) && s.scrollTop === 0 && (await p.ev('__rv.count("c")')) === '47枚' && (await p.ev('__rv.toast()')).includes('完全に消しました'), detail: j({ sel: s.sel, next, n: await p.ev('__rv.count("c")') }) })
@@ -183,7 +413,7 @@ export const fileCases = {
     await p.click(await p.ev('__rv.menuAt("削除")'))
     await sleep(200)
     const q = await p.ev('__rv.ask()')
-    await p.click(await p.ev('__rv.btnAt("ask-ok")'))
+    await press(p)
     await sleep(500)
     let n = await p.state()
     out.push({ name: 'files: no trash here: said at once; deleted in the large view, the next photo shows', ok: q.forever && q.lines.includes('ゴミ箱が使えません') && n.viewer && n.vwName === s.visibleNames[4].slice(2), detail: j({ q, vw: n.vwName, want: s.visibleNames[4] }) })
@@ -205,7 +435,7 @@ export const fileCases = {
     await p.drop(d)
     await sleep(200)
     await p.ev(`__rv.take(${j('d/' + y.slice(2))})`)
-    await p.click(await p.ev('__rv.btnAt("ask-ok")'))
+    await press(p)
     await sleep(400)
     const t1 = await p.ev('__rv.toast()')
     const still = (await p.state()).visibleNames.includes(y)
@@ -226,7 +456,7 @@ export const fileCases = {
     await p.drag(await at(p, x), d)
     await p.drop(d)
     await sleep(200)
-    await p.click(await p.ev('__rv.btnAt("ask-ok")'))
+    await press(p)
     await sleep(700)
     const t = await p.ev('__rv.toast()')
     await p.click(await p.ev('__rv.btnAt("toast-do")'))

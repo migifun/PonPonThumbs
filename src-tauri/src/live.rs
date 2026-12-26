@@ -1,9 +1,10 @@
 //! Which files belong to a photo: the video of a Live Photo, and the `.AAE` file in
 //! which an iPhone keeps the edits made to it. They are moved and deleted together.
 //!
-//! The same name is not enough (a camera may number a photo and a film alike): the
-//! video must carry Apple's Live Photo identifier, and it must be the photo's, if the
-//! photo still has its own.
+//! The same name is not enough (a camera may number a photo and a film alike): both
+//! must carry Apple's Live Photo identifier, and it must be the same one. If that
+//! cannot be seen, only the file asked for is taken, and the other one is named in
+//! `Unit::left` (also for a photo whose identifier was lost when it was edited).
 
 use crate::fsmove::Fail;
 use crate::listing::{image_kind, Kind};
@@ -30,8 +31,13 @@ pub struct Unit {
     pub left: Vec<String>,
 }
 
+/// To compare names: "が" is one letter or two (か and the dots), whoever wrote it.
+fn plain(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    name.nfc().collect::<String>().to_lowercase()
+}
 fn stem(name: &str) -> String {
-    name.rsplit_once('.').map_or(name, |x| x.0).to_lowercase()
+    plain(name.rsplit_once('.').map_or(name, |x| x.0))
 }
 
 /// The files that go with `path` (which may be the photo or the video).
@@ -52,9 +58,13 @@ pub fn unit_of(path: &Path) -> Result<Unit, Fail> {
     }
     near.sort();
     if !near.contains(&name) {
-        // (names can differ in how accents are written; the file itself decides)
+        // The drive writes it differently (accents, capitals) but finds it: the same
+        // file, called as it was asked for.
         crate::fsmove::stamp(path)?;
-        near.push(name.clone());
+        match near.iter_mut().find(|n| plain(n) == plain(&name)) {
+            Some(n) => *n = name.clone(),
+            None => near.push(name.clone()),
+        }
     }
     let is_video = |n: &str| image_kind(n) == Some(Kind::Video);
     let photos: Vec<&String> = near.iter().filter(|n| image_kind(n).is_some() && !is_video(n)).collect();
@@ -82,8 +92,7 @@ fn pair(photo: &Path, video: &Path) -> io::Result<bool> {
     let open = |p: &Path| Source::open(p, Arc::new(AtomicBool::new(false)));
     let Some(v) = crate::video::live_id(&mut open(video)?)? else { return Ok(false) };
     let kind = image_kind(&photo.to_string_lossy()).unwrap_or(Kind::Other);
-    // A photo without the identifier: edited or saved by another app, which drops it.
-    Ok(photo_id(&mut open(photo)?, kind)?.is_none_or(|p| p.eq_ignore_ascii_case(&v)))
+    Ok(photo_id(&mut open(photo)?, kind)?.is_some_and(|p| p.eq_ignore_ascii_case(&v)))
 }
 
 /// The identifier in Apple's part of the photo's EXIF data.
@@ -213,8 +222,37 @@ pub mod tests {
         assert_eq!(names(&set, "a.JPG"), all);
         assert_eq!(names(&set, "a.MOV"), all);
         assert_eq!(names(&set, "ab.JPG").0, ["ab.JPG"]);
-        // The photo lost its identifier (edited elsewhere): still the pair.
-        assert_eq!(names(&[("a.JPG", jpeg(None)), ("a.mov", mov(Some(ID)))], "a.JPG").0, ["a.JPG", "a.mov"]);
+    }
+
+    /// One of the two has no identifier, so it is not known whether they belong
+    /// together (a photo of another camera next to the video of someone's Live Photo).
+    #[test]
+    fn without_both_identifiers_they_are_not_a_pair() {
+        // EXIF of another camera: "Canon", no part of Apple's.
+        let tiff = b"MM\0*\0\0\0\x08\0\x01\x01\x0f\0\x02\0\0\0\x06\0\0\0\x1a\0\0\0\0Canon\0";
+        let canon = [&[0xFF, 0xD8, 0xFF, 0xE1][..], &((tiff.len() + 8) as u16).to_be_bytes(), b"Exif\0\0", tiff, &jpeg(None)[2..]].concat();
+        for (photo, data) in [("a.JPG", canon), ("a.JPG", jpeg(None)), ("a.PNG", b"\x89PNG\r\n\x1a\n".to_vec()), ("a.HEIC", b"not a heic".to_vec())] {
+            let set = [(photo, data), ("a.MOV", mov(Some(ID)))];
+            assert_eq!(names(&set, photo), (vec![photo.into()], vec!["a.MOV".into()]));
+            assert_eq!(names(&set, "a.MOV"), (vec!["a.MOV".into()], vec![photo.into()]));
+        }
+    }
+
+    /// The same name with its accents written in two ways (a Mac and a PC did the copying).
+    #[test]
+    fn accents_written_differently_are_the_same_name() {
+        let (nfc, nfd) = ("が.JPG", "か\u{3099}.MOV");
+        let u = names(&[(nfc, jpeg(Some(ID))), (nfd, mov(Some(ID)))], nfc);
+        assert_eq!((u.0.len(), u.1.len()), (2, 0), "{u:?}");
+        let u = names(&[(nfc, jpeg(Some(ID))), (nfd, mov(None))], nfc);
+        assert_eq!((u.0.len(), u.1.len()), (1, 1), "named as left behind: {u:?}");
+        // The list has the other spelling than the drive: one photo, not two.
+        #[cfg(target_os = "macos")]
+        {
+            let u = names(&[(nfc, jpeg(Some(ID))), (nfd, mov(Some(ID)))], "か\u{3099}.JPG");
+            assert_eq!((u.0.len(), u.1.len()), (2, 0), "{u:?}");
+            assert_eq!(u.0[0], "か\u{3099}.JPG", "as asked for");
+        }
     }
 
     #[test]

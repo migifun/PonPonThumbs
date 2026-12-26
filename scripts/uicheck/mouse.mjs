@@ -89,6 +89,15 @@ export async function openPage(chrome, profile, url, flags = []) {
       await send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, windowsVirtualKeyCode: { ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Escape: 27, Enter: 13, Tab: 9 }[key], ...(key === 'Enter' ? { text: '\r' } : {}) })
       await send('Input.dispatchKeyEvent', { type: 'keyUp', key, code })
     },
+    /** Enter or space held down for `ms` (it repeats, as on a real keyboard). */
+    async hold(key, ms) {
+      const k = key === ' ' ? { key, code: 'Space', windowsVirtualKeyCode: 32, text: ' ' } : { key, code: key, windowsVirtualKeyCode: 13, text: '\r' }
+      for (const t = Date.now(), n = { n: 0 }; !n.n || Date.now() - t < ms; n.n++) {
+        await send('Input.dispatchKeyEvent', { type: 'keyDown', ...k, autoRepeat: n.n > 0 })
+        await sleep(40)
+      }
+      await send('Input.dispatchKeyEvent', { type: 'keyUp', key, code: k.code })
+    },
     mouse,
     async rightClick(pt) {
       if (!pt) throw new Error('nothing to click there')

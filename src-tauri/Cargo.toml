@@ -5,7 +5,7 @@ description = "PonPonThumbs - fast thumbnail browser for network folders"
 authors = ["migifun"]
 license = "MIT"
 edition = "2021"
-rust-version = "1.83"  # io::ErrorKind::FileTooLarge
+rust-version = "1.89"  # File::try_lock
 
 [lib]
 name = "app_lib"
@@ -15,6 +15,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2.5.3", features = [] }
 
 [dependencies]
+unicode-normalization = "0.1"
 serde_json = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 log = "0.4"

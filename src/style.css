@@ -174,11 +174,15 @@ body.dragging, body.dragging * { cursor: grabbing !important; }
 #ask-files li { padding: 2px 0; }
 #ask-buttons { display: flex; justify-content: flex-end; gap: 10px; }
 #ask-buttons button { padding: 7px 16px; }
+/* the button that does it on the left, "no" on the right (see askUser) */
+#ask.left #ask-buttons { flex-direction: row-reverse; justify-content: space-between; }
 #ask-ok { background: var(--accent); border-color: var(--accent); color: #fff; }
 #ask.danger #ask-ok { background: #c0392b; border-color: #c0392b; }
+/* just appeared: not to be pressed yet */
+#ask.wait #ask-ok { opacity: .35; cursor: default; }
 #ask.forever #ask-box { border: 2px solid #e05344; }
 #ask.forever h2 { color: #ff8a7d; }
-#ask button:focus-visible { outline: 2px solid #9cc3ff; outline-offset: 2px; }
+#ask button:focus { outline: 2px solid #9cc3ff; outline-offset: 2px; }
 
 /* what was done, with "undo" after a move */
 #toast { position: fixed; z-index: 70; left: 50%; bottom: 22px; transform: translateX(-50%); max-width: min(720px, calc(100vw - 40px)); display: flex; align-items: center; gap: 12px; padding: 10px 14px; background: #2b2d33; border: 1px solid #4a4d55; border-radius: 10px; box-shadow: 0 8px 26px #0009; line-height: 1.5; }

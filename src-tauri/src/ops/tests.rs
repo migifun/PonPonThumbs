@@ -224,6 +224,13 @@ fn one_at_a_time() {
     let b = d.ops.start().unwrap();
     assert_eq!(code(d.ops.run(plan.id, &|_, _| {})), "busy");
     assert_eq!(code(d.ops.undo(&|_, _| {})), "busy");
+    // Closing the window meanwhile: held once for each operation.
+    assert_eq!([d.ops.hold_closing(), d.ops.hold_closing()], [true, false]);
+    drop(b);
+    assert!(!d.ops.hold_closing());
+    drop(d.ops.start().unwrap());
+    let b = d.ops.start().unwrap();
+    assert!(d.ops.hold_closing());
     drop(b);
     assert_eq!(d.ops.run(plan.id, &|_, _| {}).unwrap().trouble, None, "the plan is still good");
 }
@@ -269,4 +276,84 @@ fn a_listing_follows() {
     let s = Stamp { size: 5, mtime: 6 };
     edit_listing(&mut l, &["IMG_2.jpg".into()], &[("IMG_3.jpg".into(), s), ("IMG_3.AAE".into(), s), ("IMG_1.jpg".into(), s)]);
     assert_eq!(l.files.iter().map(|f| (f.name.as_str(), f.size)).collect::<Vec<_>>(), [("IMG_1.jpg", Some(5)), ("IMG_3.jpg", Some(5)), ("IMG_10.jpg", Some(1))]);
+}
+
+/// All files must still be what was asked about before the first one goes: a photo
+/// edited meanwhile keeps its video.
+#[test]
+fn nothing_is_deleted_if_one_of_them_changed() {
+    for (file, bin) in [("a/L.JPG", Bin::Maybe), ("a/L.JPG", Bin::No), ("a/L.AAE", Bin::Maybe)] {
+        let d = setup();
+        let plan = d.ops.plan_delete_with(&d.p("a/L.JPG"), (None, None), |_| bin).unwrap();
+        std::fs::write(d.p(file), b"edited").unwrap();
+        let o = d.ops.run_with(plan.id, None, &|_| panic!("not even tried"), &|_, _| {}).unwrap();
+        assert_eq!((o.trouble.unwrap().code, o.removed.len(), o.kept.len()), ("changed", 0, 3));
+        assert!(d.has("a/L.JPG") && d.has("a/L.MOV") && d.has("a/L.AAE"));
+    }
+}
+
+/// The video went to the trash, the photo was refused: said so, and only what is left
+/// is asked about next.
+#[test]
+fn half_in_the_trash_is_told() {
+    let d = setup();
+    std::fs::remove_file(d.p("a/L.AAE")).unwrap();
+    let any = (None, None);
+    let plan = d.ops.plan_delete_with(&d.p("a/L.JPG"), any, |_| Bin::Maybe).unwrap();
+    let bin = |p: &Path| if p.ends_with("L.MOV") { std::fs::remove_file(p).map_err(|e| Refused::Failed(e.to_string())) } else { Err(Refused::NoBin) };
+    let o = d.ops.run_with(plan.id, None, &bin, &|_, _| {}).unwrap();
+    assert_eq!((o.trouble.unwrap().code, o.removed.len(), o.kept.len()), ("no-bin", 1, 1));
+    let plan = d.ops.plan_delete_with(&d.p("a/L.JPG"), any, |_| Bin::Maybe).unwrap();
+    assert!(plan.forever && plan.files.len() == 1);
+}
+
+/// "Undo" works inside the folder opened, like everything else; it is not forgotten.
+#[test]
+fn undo_only_inside_the_folder_opened() {
+    let d = setup();
+    d.do_move("a/one.jpg", "b");
+    d.ops.set_root(&d.base.join("out"));
+    assert_eq!(code(d.ops.undo(&|_, _| {})), "outside");
+    // Only one of the two folders is in it.
+    d.ops.set_root(&d.p("b"));
+    assert_eq!(code(d.ops.undo(&|_, _| {})), "outside");
+    assert!(d.has("b/one.jpg") && !d.has("a/one.jpg"));
+    d.ops.set_root(&d.root);
+    assert_eq!(d.ops.undo(&|_, _| {}).unwrap().trouble, None);
+    assert!(d.has("a/one.jpg") && !d.has("b/one.jpg"));
+}
+
+/// The app is open twice: they share the list of what is half done, so only one of
+/// them moves at a time, and neither cleans up what the other is making.
+#[test]
+fn two_apps_do_not_clean_up_each_others_work() {
+    struct Then<'a>(&'a dyn Fn());
+    impl Watch for Then<'_> {
+        fn at(&self, s: Step) -> io::Result<()> {
+            if s == Step::Compare(0, 0) {
+                (self.0)();
+            }
+            Ok(())
+        }
+        fn other_drive(&self) -> bool {
+            true
+        }
+    }
+    let d = setup();
+    let plan = d.plan_move("a/one.jpg", "b").unwrap();
+    let ran = Cell::new(false);
+    let second = || {
+        let other = Ops::new(&d.base.join("app"));
+        other.set_root(&d.root); // (cleans up)
+        let plan = other.plan_move(&d.p("a/L.JPG"), (None, None), &d.p("b")).unwrap();
+        assert_eq!(code(other.run(plan.id, &|_, _| {})), "busy");
+        ran.set(true);
+    };
+    let o = d.ops.run_with(plan.id, Some(&Then(&second)), &trash::put, &|_, _| {}).unwrap();
+    assert_eq!((o.trouble, ran.get()), (None, true));
+    // Afterwards the other one can.
+    let other = Ops::new(&d.base.join("app"));
+    other.set_root(&d.root);
+    let plan = other.plan_move(&d.p("a/L.JPG"), (None, None), &d.p("b")).unwrap();
+    assert_eq!(other.run(plan.id, &|_, _| {}).unwrap().trouble, None);
 }

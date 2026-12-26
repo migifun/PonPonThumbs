@@ -12,7 +12,7 @@ import { anchorAt, blockOfCell, blocksOf, blockTops, cellsBetween, cellY, colOf,
 import { groupByDate, settled, type Group, type GroupMode } from './dategroups.ts'
 import { CacheStatusStore, type CacheStatus } from './cachestatus.ts'
 import { baseName, isUnder, join, looksLikeMediaFile, parentOf } from './paths.ts'
-import { deleteQuestion, moveQuestion, notDone, outcomeText, troubleText, type Outcome, type Plan, type Question, type Trouble } from './fileops.ts'
+import { deleteQuestion, halfText, moveQuestion, placeText, stayText, notDone, outcomeText, troubleText, type Outcome, type Plan, type Question, type Trouble } from './fileops.ts'
 import { heicNotice, storeFailedText, storeLabel, type HeicSupport } from './heicnotice.ts'
 
 /** size/mtime are null while not known yet (the folder was read by names only) */
@@ -1676,6 +1676,7 @@ const tree = new (class {
     }
     if (this.root) walk(this.root, 0)
     this.el.replaceChildren(frag)
+    if (drag?.on) aim() // (another folder may be under the pointer now)
   }
 })()
 
@@ -2358,6 +2359,21 @@ window.addEventListener('resize', () => {
 // file name, and only on their press do exactly that plan. The lists are then
 // corrected from what really happened; what is on screen stays where it is.
 
+/** Presses of the mouse, Enter and space, wherever they went: when and where the last
+ *  one was, and whether a button is down now. */
+const press = { t: -1e9, x: -1, y: -1, down: false }
+for (const type of ['pointerdown', 'pointerup', 'pointercancel'] as const)
+  window.addEventListener(type, (e) => Object.assign(press, { t: performance.now(), x: e.clientX, y: e.clientY, down: type === 'pointerdown' }), true)
+for (const type of ['keydown', 'keyup'] as const)
+  window.addEventListener(type, (e) => (e.key === 'Enter' || e.key === ' ') && (press.t = performance.now()), true)
+window.addEventListener('blur', () => (press.down = false))
+/** A question has to be on screen this long before it can be answered with yes / with
+ *  no (Esc: at once), and nothing may have been pressed for a moment: whoever is still
+ *  double-clicking, or holds a key down, has not read it. */
+const YES_AFTER = 1000
+const NO_AFTER = 400
+const QUIET = 700
+
 /** A question on top of everything. Resolves true only by its button. */
 let question: { key(e: KeyboardEvent): void } | null = null
 function askUser(q: Question, forever = false): Promise<boolean> {
@@ -2383,19 +2399,44 @@ function askUser(q: Question, forever = false): Promise<boolean> {
   ok.textContent = q.ok
   el.classList.toggle('danger', q.danger)
   el.classList.toggle('forever', forever)
+  el.classList.add('wait')
+  ok.setAttribute('aria-disabled', 'true')
   el.hidden = false
-  // Enter does what the focused button says: for deleting that is "no".
-  ;(q.danger ? no : ok).focus()
+  // The button that does it is not where something was pressed just now. (For good:
+  // on the other side than the button of the question before it.)
+  const under = () => {
+    const r = ok.getBoundingClientRect()
+    return press.x > r.left - 12 && press.x < r.right + 12 && press.y > r.top - 12 && press.y < r.bottom + 12
+  }
+  el.classList.toggle('left', forever)
+  if (under()) el.classList.toggle('left')
+  // Enter does what the focused button says: "no", until another one is chosen.
+  no.focus()
   return new Promise((resolve) => {
+    let [yesOk, noOk] = [false, false]
+    let shown = 0
+    let last = performance.now()
+    const timer = window.setInterval(() => {
+      const now = performance.now()
+      shown += Math.min(now - last, 100) // (time in which the screen stood still does not count)
+      last = now
+      if (press.down || now - press.t < QUIET) return
+      noOk ||= shown >= NO_AFTER
+      if (yesOk || shown < YES_AFTER) return
+      yesOk = true
+      el.classList.remove('wait')
+      ok.removeAttribute('aria-disabled')
+    }, 40)
     const end = (yes: boolean) => {
+      clearInterval(timer)
       question = null
       el.hidden = true
       ok.onclick = no.onclick = null
       if (!viewer.isOpen()) scroller.focus({ preventScroll: true })
       resolve(yes)
     }
-    ok.onclick = () => end(true)
-    no.onclick = () => end(false)
+    ok.onclick = () => yesOk && end(true)
+    no.onclick = () => noOk && end(false)
     question = {
       key(e) {
         if (e.key === 'Escape') {
@@ -2404,13 +2445,18 @@ function askUser(q: Question, forever = false): Promise<boolean> {
         } else if (e.key === 'Tab' || e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
           e.preventDefault()
           ;(document.activeElement === no ? ok : no).focus()
-        } else if ((e.key !== 'Enter' && e.key !== ' ') || e.repeat || (document.activeElement !== ok && document.activeElement !== no)) {
-          e.preventDefault() // (a held Enter does not press the next question's button)
+        } else if ((e.key !== 'Enter' && e.key !== ' ') || e.repeat || !(document.activeElement === ok ? yesOk : document.activeElement === no && noOk)) {
+          e.preventDefault() // (nor does a held Enter press the next question's button)
         }
       },
     }
   })
 }
+
+// A click beside the buttons does not take the choice away from "no".
+$('ask').addEventListener('mousedown', (e) => {
+  if (!(e.target as HTMLElement).closest('#ask-files')) e.preventDefault()
+})
 
 let toastTimer = 0
 function toast(text: string, opts: { bad?: boolean; button?: string; run?: () => void; stay?: boolean } = {}) {
@@ -2484,7 +2530,7 @@ function movePhoto(f: FileInfo, dest: string) {
     } catch (e) {
       return refused('move', asTrouble(e), f, dest)
     }
-    if (!(await askUser(moveQuestion(plan, baseName(dest))))) return
+    if (!(await askUser(moveQuestion(plan, baseName(dest), placeText(dest, tree.root))))) return
     try {
       const done = await running('移動しています', 'run_plan', { id: plan.id })
       canUndo = done.undo || (canUndo && !done.moved.length && !done.both.length)
@@ -2502,23 +2548,34 @@ function movePhoto(f: FileInfo, dest: string) {
 
 function deletePhoto(f: FileInfo) {
   return oneOp(async () => {
-    // (Twice at most: where the trash turns out not to work, the other question.)
+    // (Twice at most: where the trash turns out not to work, the other question.
+    // A video may be in the trash by then, and its photo not.)
+    let trashed: string[] = []
+    const say = (t: string, bad: boolean) => toast(halfText(trashed) + t, { bad: bad || trashed.length > 0 })
     for (let again = false; ; again = true) {
       let plan: Plan
       try {
         plan = await invoke<Plan>('plan_delete', { photo: seen(f) })
       } catch (e) {
-        return refused('delete', asTrouble(e), f)
+        say(notDone('delete', asTrouble(e)), true)
+        return stale(asTrouble(e), f)
       }
-      if (!(await askUser(deleteQuestion(plan, again), plan.forever))) return
+      if (!(await askUser(deleteQuestion(plan, again, trashed), plan.forever))) {
+        if (trashed.length) say(stayText(plan), true)
+        return
+      }
       try {
         const done = await running('削除しています', 'run_plan', { id: plan.id })
         finished(done)
-        if (done.trouble?.code === 'no-bin' && !again) continue
-        toast(outcomeText('delete', done, plan, ''), { bad: !!done.trouble })
+        if (done.trouble?.code === 'no-bin' && !again) {
+          trashed = done.removed.map(baseName)
+          continue
+        }
+        say(outcomeText('delete', done, plan, ''), !!done.trouble)
         if (done.trouble) await stale(done.trouble, f)
       } catch (e) {
-        refused('delete', asTrouble(e), f)
+        say(notDone('delete', asTrouble(e)), true)
+        await stale(asTrouble(e), f)
       }
       return
     }
@@ -2535,8 +2592,9 @@ function undoMove() {
       const back = done.moved.map((m) => m[1]).find((p) => findFile(p))
       if (back && !done.trouble && !viewer.isOpen()) select(back)
     } catch (e) {
-      canUndo = asTrouble(e).code === 'busy'
-      toast(notDone('undo', asTrouble(e)), { bad: true })
+      const t = asTrouble(e)
+      canUndo = t.code !== 'nothing' // (the backend still has it: once the drive or the folder is there again)
+      toast(notDone('undo', t), { bad: true })
     }
   })
 }
@@ -2631,7 +2689,14 @@ window.addEventListener('pointermove', (e) => {
   drag.y = e.clientY
   aim()
 })
-window.addEventListener('pointerup', (e) => drag && e.pointerId === drag.id && endDrag(true))
+window.addEventListener('pointerup', (e) => {
+  if (!drag || e.pointerId !== drag.id) return
+  drag.x = e.clientX
+  drag.y = e.clientY
+  endDrag(true)
+})
+// The folders move under the pointer (the wheel).
+tree.el.addEventListener('scroll', () => drag?.on && aim())
 window.addEventListener('pointercancel', (e) => drag && e.pointerId === drag.id && endDrag(false))
 window.addEventListener('blur', () => endDrag(false))
 /** The click that ends a drag is not a click. */
@@ -2696,7 +2761,10 @@ function aim() {
 
 function endDrag(drop: boolean) {
   const d = drag
-  const to = dropOn
+  // Let go: on what is under the pointer now, if that is also what was lit.
+  const lit = dropOn
+  if (drop && d?.on) aim()
+  const to = dropOn === lit ? lit : null
   drag = null
   dropOn = null
   clearTimeout(openTimer)
@@ -2870,7 +2938,7 @@ async function filesTest(root: string, log: (m: string) => Promise<unknown>) {
     let done = false
     run.finally(() => (done = true))
     while (!done) {
-      if (question) {
+      if (question && !$('ask').classList.contains('wait')) {
         log(`${what}: asked "${$('ask-title').textContent}" / ${$('ask-lines').textContent} / ${[...document.querySelectorAll('#ask-files li')].map((e) => e.textContent).join(', ')} / [${$('ask-ok').textContent}] focus=${document.activeElement?.id}`)
         $(yes ? 'ask-ok' : 'ask-no').click()
       }

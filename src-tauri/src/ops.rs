@@ -110,13 +110,16 @@ pub struct Ops {
     refused: Mutex<Vec<(PathBuf, Stamp)>>,
     busy: AtomicBool,
     cancel: AtomicBool,
+    /// The user was told that closing the window now stops this one.
+    told: AtomicBool,
     /// Counts the changes made here, see `still`.
     changes: Mutex<u64>,
 }
 
-struct Busy<'a>(&'a AtomicBool);
+struct Busy<'a>(&'a AtomicBool, #[allow(dead_code)] Option<fsmove::Alone>);
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
+        self.1 = None; // (first: the next one here may start at once)
         self.0.store(false, Ordering::SeqCst);
     }
 }
@@ -155,6 +158,7 @@ impl Ops {
             refused: Default::default(),
             busy: Default::default(),
             cancel: Default::default(),
+            told: Default::default(),
             changes: Default::default(),
         }
     }
@@ -178,8 +182,17 @@ impl Ops {
         if self.busy.swap(true, Ordering::SeqCst) {
             return Err(trouble("busy"));
         }
+        let mut b = Busy(&self.busy, None);
+        // (Another window of the app, started a second time.)
+        b.1 = Some(self.journal.alone().ok_or(trouble("busy"))?);
         self.cancel.store(false, Ordering::SeqCst);
-        Ok(Busy(&self.busy))
+        self.told.store(false, Ordering::SeqCst);
+        Ok(b)
+    }
+    /// The window is being closed: true, once for each operation, if it should stay
+    /// open to say that one is running.
+    pub fn hold_closing(&self) -> bool {
+        self.is_busy() && !self.told.swap(true, Ordering::SeqCst)
     }
 
     pub fn changes(&self) -> u64 {
@@ -350,6 +363,12 @@ impl Ops {
     fn undo_with(&self, watch: Option<&dyn Watch>, progress: &dyn Fn(u64, u64)) -> Result<Outcome, Trouble> {
         let _busy = self.start()?;
         let items = self.last.lock().unwrap().clone().ok_or(trouble("nothing"))?;
+        // (Another folder may have been opened since. It stays undoable from there.)
+        for i in &items {
+            for p in [&i.from, &i.to] {
+                self.inside(p.parent().unwrap_or(Path::new("")))?;
+            }
+        }
         let real = Real { cancel: &self.cancel, sizes: items.iter().map(|i| i.stamp.size).collect(), progress };
         let mut out = self.moved(&items, watch.unwrap_or(&real), false);
         // Nothing happened: it can be tried again.

@@ -855,12 +855,11 @@ pub fn run() {
             app.manage(AppState { cache, sched, views: Default::default(), taken: Default::default(), filling: Default::default(), ops: Ops::new(&own) });
             Ok(())
         })
-        // Closed while photos are being moved: once, the UI says so instead (what is
+        // Closed while photos are being moved: once each time, the UI says so instead (what is
         // half done is safe either way, see `fsmove::Journal`).
         .on_window_event(|w, e| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = e {
-                static TOLD: AtomicBool = AtomicBool::new(false);
-                if w.state::<AppState>().ops.is_busy() && !TOLD.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                if w.state::<AppState>().ops.hold_closing() {
                     api.prevent_close();
                     let _ = w.emit("op-closing", ());
                 }

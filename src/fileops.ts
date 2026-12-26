@@ -25,7 +25,7 @@ export type Question = {
   files: string[]
   /** the button that does it */
   ok: string
-  /** red, and not the button Enter presses */
+  /** red */
   danger: boolean
 }
 
@@ -45,22 +45,34 @@ function common(p: Plan): Pick<Question, 'files'> & { extra: string[] } {
   const one = p.files.length === 1
   return {
     files: p.files.map((f) => (one ? f.name : `${f.name}（${ROLE[f.role]}）`)),
-    extra: p.left.length ? [`同じ名前の${listed(p.left)}は、別のファイルとしてそのまま残します。`] : [],
+    extra: p.left.length ? [`同じ名前の${listed(p.left)}は、組になったファイルと確かめられないので、そのまま残します。`] : [],
   }
 }
 
-export function moveQuestion(p: Plan, dest: string): Question {
-  const { files, extra } = common(p)
-  return { title: `「${dest}」へ移動しますか？`, lines: [`${countText(p.files)}を移動します。実際のファイルが動きます。`, ...extra], files, ok: '移動する', danger: false }
+/** Where a folder is, from the folder opened down: "写真 › 2024 › 旅行". */
+export function placeText(path: string, root: string | null): string {
+  const cut = (p: string) => p.split(/[\\/]/).filter(Boolean)
+  const [all, top] = [cut(path), cut(root ?? '')]
+  const inRoot = top.length > 0 && top.every((x, i) => x === all[i])
+  return (inRoot ? all.slice(top.length - 1) : all).join(' › ')
 }
 
-export function deleteQuestion(p: Plan, refused = false): Question {
+export function moveQuestion(p: Plan, dest: string, place: string): Question {
+  const { files, extra } = common(p)
+  return { title: `「${dest}」へ移動しますか？`, lines: [`${countText(p.files)}を移動します。実際のファイルが動きます。`, `移動先：${place}`, ...extra], files, ok: '移動する', danger: false }
+}
+
+/** A part went to the trash before the trash refused the rest. */
+export const halfText = (trashed: string[]) => (trashed.length ? `${listed(trashed)}はゴミ箱に入れました。` : '')
+export const stayText = (p: Plan) => `${listed(p.files.map((f) => f.name))}は消さずに残しました。`
+
+export function deleteQuestion(p: Plan, refused = false, trashed: string[] = []): Question {
   const { files, extra } = common(p)
   if (!p.forever) return { title: 'ゴミ箱に入れますか？', lines: [`${countText(p.files)}をゴミ箱に入れます。`, ...extra], files, ok: 'ゴミ箱に入れる', danger: true }
   return {
     title: '完全に消えて、元に戻せません',
     lines: [
-      refused ? 'ゴミ箱に入れられませんでした。' : 'この場所（ルーターにつないだHDDなど）ではゴミ箱が使えません。',
+      refused ? `${halfText(trashed)}${trashed.length ? `${listed(p.files.map((f) => f.name))}は` : ''}ゴミ箱に入れられませんでした。` : 'この場所（ルーターにつないだHDDなど）ではゴミ箱が使えません。',
       `「完全に消す」を押すと、${countText(p.files)}のファイルそのものが消えます。元に戻す方法はありません。`,
       ...extra,
     ],
@@ -87,7 +99,7 @@ export function troubleText(t: Trouble): string {
     case 'away':
       return `フォルダ${n}につながりません。`.replace('フォルダ「', '「')
     case 'outside':
-      return '開いているフォルダの外なので、操作できません。'
+      return '開いているフォルダの外なので、操作できません（そのフォルダを開くとできます）。'
     case 'same':
       return 'もうそのフォルダにあります。'
     case 'kind':
@@ -124,6 +136,7 @@ export function outcomeText(what: 'move' | 'undo' | 'delete', o: Outcome, plan: 
     const from = listed(o.both.map((x) => base(x[0])))
     return `移動先には全部そろっていますが、元のフォルダの${from}を消せず、両方にあります。${troubleText(t)}`
   }
+  if (o.moved.length && !o.kept.length) return `${listed(o.moved.map((x) => base(x[1])))}は移動先にあります。${troubleText(t)}`
   if (o.moved.length) {
     return `途中で止まり、別々のフォルダに分かれました。移動先：${listed(o.moved.map((x) => base(x[1])))}、元のまま：${listed(o.kept.map(base))}。${troubleText(t)}`
   }

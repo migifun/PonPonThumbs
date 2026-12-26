@@ -106,6 +106,13 @@
     filesday: { folders: { a: 40, c: 60, d: 30 }, start: 'c', made: 'all', bin: 'yes', group: 'day', dates: (f, i) => day(8, 1 + ((i * 5) % 6)) },
     filesbin: { folders: { c: 40, d: 30 }, start: 'c', made: 'all', pairs: ['c'], bin: 'refuses' },
     filesnobin: { folders: { c: 40, d: 30 }, start: 'c', made: 'all', bin: 'no' },
+    // the video goes to the trash, the photo is refused
+    fileshalf: { folders: { c: 40, d: 30 }, start: 'c', made: 'all', pairs: ['c'], bin: 'half' },
+    filesmenu: { folders: { c: 40, d: 30 }, start: 'c', made: 'all', bin: 'no' },
+    filestwice: { folders: { c: 40, d: 30 }, start: 'c', made: 'all', bin: 'refuses' },
+    fileskeys: { folders: { c: 40, d: 30 }, start: 'c', made: 'all', bin: 'no' },
+    fileswheel: { folders: Object.fromEntries(Array.from({ length: 70 }, (_, i) => [`f${String(i).padStart(2, '0')}`, 12])), start: 'f00', made: 'all', bin: 'yes' },
+    filesnames: { folders: { '2023/trip': 12, '2024/trip': 1 }, start: '2023/trip', made: 'all', bin: 'yes' },
     filesslow: { folders: { c: 40, d: 30 }, start: 'c', made: 'all', bin: 'yes', copyMs: 1500 },
   })
   const c = cases[which]
@@ -197,6 +204,8 @@
     return { trouble: null, moved: [], both: [], removed: [], kept: [], undo: false, ...o, touched, folders: knows.map(folderOut) }
   }
 
+  const pressed = []
+  for (const t of ['pointerdown', 'keydown']) addEventListener(t, () => pressed.push(performance.now()), true)
   const calls = []
   const cbs = {}
   const handlers = {}
@@ -347,10 +356,19 @@
             refusedOnce = true
             return outcome({ trouble: fail('no-bin', name(pl.files[0])), kept: pl.files })
           }
-          for (const p of pl.files) {
-            const l = listings[parent(p)].files
-            l.splice(l.findIndex((x) => x.path === p), 1)
+          const drop = (list) => {
+            for (const p of list) {
+              const l = listings[parent(p)].files
+              l.splice(l.findIndex((x) => x.path === p), 1)
+            }
           }
+          if (pl.what === 'trash' && c.bin === 'half') {
+            refusedOnce = true
+            const [video, rest] = [pl.files.filter((p) => p.endsWith('.mov')), pl.files.filter((p) => !p.endsWith('.mov'))]
+            drop(video)
+            return outcome({ trouble: fail('no-bin', name(rest[0])), removed: video, kept: rest })
+          }
+          drop(pl.files)
           return outcome({ removed: pl.files })
         }
         case 'undo_move': {
@@ -388,6 +406,12 @@
     start: () => (held = false),
     /** what was really done: [what, names] */
     ran: () => ran.map((x) => [x.what, x.files.map(name), x.dest ? name(x.dest) : null]),
+    /** the longest pause between the presses since the last call (ms) */
+    pause: () => {
+      const t = pressed.splice(0)
+      return Math.max(0, ...t.slice(1).map((x, k) => x - t[k]))
+    },
+    again: () => (refusedOnce = false),
     lose: (rel) => lost.add(`${LIB}/${rel}`),
     take: (rel) => taken2.add(`${LIB}/${rel}`),
     inFolder: (rel) => listings[`${LIB}/${rel}`].files.length,
@@ -396,6 +420,10 @@
       if (el.hidden) return null
       const t = (id) => document.getElementById(id).textContent
       return { title: t('ask-title'), lines: t('ask-lines'), files: [...document.querySelectorAll('#ask-files li')].map((e) => e.textContent), ok: t('ask-ok'), focus: document.activeElement?.id, forever: el.classList.contains('forever') }
+    },
+    rectOf(id) {
+      const r = document.getElementById(id).getBoundingClientRect()
+      return { left: Math.round(r.left), top: Math.round(r.top), right: Math.round(r.right), bottom: Math.round(r.bottom) }
     },
     toast: () => (document.getElementById('toast').hidden ? null : document.getElementById('toast-text').textContent),
     lit: () => [...document.querySelectorAll('.node.drop')].map((e) => e.title.slice(LIB.length + 1)),

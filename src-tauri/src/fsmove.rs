@@ -111,19 +111,41 @@ enum Left {
     Name { at: PathBuf, from: PathBuf, size: u64 },
 }
 
-/// What is half done right now, kept on the local disk.
+/// What is half done right now, kept on the local disk. Should the app be open twice,
+/// both have the same one: only the one holding `alone` may move and clean up.
 pub struct Journal {
     file: PathBuf,
     left: Mutex<Vec<Left>>,
 }
+
+/// Held while working; the system lets go of it, however the app ends.
+pub struct Alone(#[allow(dead_code)] Option<File>);
 
 const TEMP_PREFIX: &str = ".ponponthumbs-";
 const TEMP_SUFFIX: &str = ".partial";
 
 impl Journal {
     pub fn open(file: PathBuf) -> Self {
-        let left = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let left = Self::read(&file).unwrap_or_default();
         Self { file, left: Mutex::new(left) }
+    }
+    fn read(file: &Path) -> Option<Vec<Left>> {
+        serde_json::from_slice(&std::fs::read(file).ok()?).ok()
+    }
+
+    /// None: another running app is at work.
+    pub fn alone(&self) -> Option<Alone> {
+        let _ = self.file.parent().map(std::fs::create_dir_all);
+        // (If there can be no such file, neither can the journal: nothing is made then.)
+        let lock = File::options().create(true).truncate(false).write(true).open(self.file.with_extension("lock")).ok();
+        if let Some(Err(std::fs::TryLockError::WouldBlock)) = lock.as_ref().map(File::try_lock) {
+            return None;
+        }
+        // What the other one left there.
+        if let Some(left) = Self::read(&self.file) {
+            *self.left.lock().unwrap() = left;
+        }
+        Some(Alone(lock))
     }
 
     fn write(&self, left: &[Left]) -> io::Result<()> {
@@ -245,7 +267,13 @@ fn rename_new(from: &Path, to: &Path, j: &Journal, w: &dyn Watch) -> Renamed {
             Err(sys::No::Exists) => return Renamed::Fail(Fail::Exists(to.to_path_buf())),
             Err(sys::No::OtherDrive) => return Renamed::OtherDrive,
             Err(sys::No::Unsupported) => {}
-            Err(sys::No::Io(e)) => return went_anyway(from, to, e),
+            Err(sys::No::Io(e)) => {
+                return match stamp(from) {
+                    // (nothing had the name `to` before, so what is there now is it)
+                    Err(Fail::Gone(_)) if stamp(to).is_ok() => Renamed::Ok,
+                    _ => Renamed::Fail(io_fail(from, e)),
+                };
+            }
         }
     }
     // Take the name with an empty file. `create_new` fails if there is any file.
@@ -281,10 +309,22 @@ fn rename_new(from: &Path, to: &Path, j: &Journal, w: &dyn Watch) -> Renamed {
         match std::fs::rename(from, to) {
             Ok(()) => Renamed::Ok,
             Err(e) if sys::is_other_drive(&e) => give_up(Renamed::OtherDrive),
-            Err(e) => match went_anyway(from, to, e) {
-                Renamed::Ok => Renamed::Ok,
-                r => give_up(r),
-            },
+            Err(e) if matches!(stamp(from), Err(Fail::Gone(_))) => {
+                // Gone from its old place. Either the call was carried out although it
+                // reported an error (the connection broke, say), or someone else took
+                // the photo away and what has the new name is still our empty file.
+                let holder = size > 0 && is_empty_now(to);
+                if !holder && stamp(to).is_ok_and(|s| s.size == size) {
+                    return Renamed::Ok;
+                }
+                // Removed only if the drive itself said that there was nothing to
+                // rename; else `sweep` looks again later.
+                if holder && e.kind() == io::ErrorKind::NotFound {
+                    remove_if(to, |s| s.size == 0);
+                }
+                Renamed::Fail(if e.kind() == io::ErrorKind::NotFound { Fail::Gone(from.to_path_buf()) } else { io_fail(from, e) })
+            }
+            Err(e) => give_up(Renamed::Fail(io_fail(from, e))),
         }
     })();
     // (Kept if the empty file may still be there, for `sweep`.)
@@ -295,13 +335,15 @@ fn rename_new(from: &Path, to: &Path, j: &Journal, w: &dyn Watch) -> Renamed {
     result
 }
 
-/// The call reported an error (the connection broke, say); it may still have been
-/// carried out: then the file is at its new place and gone from the old one.
-fn went_anyway(from: &Path, to: &Path, e: io::Error) -> Renamed {
-    if matches!(stamp(from), Err(Fail::Gone(_))) && stamp(to).is_ok() {
-        return Renamed::Ok;
-    }
-    Renamed::Fail(io_fail(from, e))
+/// Read from the file itself: right after a broken connection the size known here may
+/// be an old one.
+fn is_empty_now(p: &Path) -> bool {
+    File::open(p).and_then(|mut f| f.read(&mut [0u8; 1])).is_ok_and(|n| n == 0)
+}
+
+/// The file is gone, and its folder is there to say so (not just a drive away).
+fn surely_gone(p: &Path) -> bool {
+    matches!(stamp(p), Err(Fail::Gone(_))) && p.parent().is_some_and(Path::is_dir)
 }
 
 /// On some drives (FAT on a Mac) a new name also means a new date: put back.
@@ -482,15 +524,26 @@ fn copy_all(items: &[Item], j: &Journal, w: &dyn Watch) -> Moved {
     }
     // 2. Their names. The originals are still all there.
     let mut stamps = Vec::new();
-    // Removes our copies again (only while they are what we put there).
-    let unpublish = |n: usize, stamps: &[Stamp]| (0..n).filter(|&k| !remove_if(&items[k].to, |s| *s == stamps[k])).count() == 0;
+    // Removes our copies again (only while they are what we put there), except where
+    // someone else took the original away meanwhile: the copy may be the last one.
+    let unpublish = |stamps: &[Stamp], why: Fail| {
+        let stay: Vec<usize> = (0..stamps.len()).filter(|&k| surely_gone(&items[k].from)).collect();
+        for k in (0..stamps.len()).filter(|k| !stay.contains(k)) {
+            remove_if(&items[k].to, |s| *s == stamps[k]);
+        }
+        if stay.is_empty() {
+            Moved::Unchanged(why)
+        } else {
+            Moved::Split(stay, why)
+        }
+    };
     for (k, it) in items.iter().enumerate() {
         let r = match w.at(Step::Publish(k)) {
             Err(e) => Renamed::Fail(io_fail(&it.to, e)),
             Ok(()) => rename_new(&temps[k].1, &it.to, j, w),
         };
         let why = match r {
-            Renamed::Ok => match std::fs::metadata(&it.from).map_err(|e| io_fail(&it.from, e)).and_then(|m| {
+            Renamed::Ok => match stamp(&it.from).and_then(|_| std::fs::metadata(&it.from).map_err(|e| io_fail(&it.from, e))).and_then(|m| {
                 keep_time(&it.to, it.stamp, &m);
                 stamp(&it.to)
             }) {
@@ -501,19 +554,18 @@ fn copy_all(items: &[Item], j: &Journal, w: &dyn Watch) -> Moved {
                 }
                 Ok(_) => Fail::Differs(it.to.clone()),
                 Err(e) => {
-                    // At its place, but a drive went away.
+                    // At its place, but a drive (or the original) went away.
+                    j.done(&temps[k].0);
                     stamps.push(temps[k].2);
-                    unpublish(k + 1, &stamps);
-                    drop_temps(&temps);
-                    return Moved::Unchanged(e);
+                    drop_temps(&temps[k + 1..]);
+                    return unpublish(&stamps, e);
                 }
             },
             Renamed::OtherDrive => Fail::Io(it.to.clone(), "other drive".into()),
             Renamed::Fail(e) => e,
         };
-        unpublish(k, &stamps);
         drop_temps(&temps);
-        return Moved::Unchanged(why);
+        return unpublish(&stamps, why);
     }
     for it in items {
         sys::sync_dir(it.to.parent());
@@ -533,14 +585,17 @@ fn copy_all(items: &[Item], j: &Journal, w: &dyn Watch) -> Moved {
         });
         let Err(e) = r else { continue };
         // None removed yet: undone as a whole, if the originals are surely there.
-        if k == 0 && items.iter().all(|it| stamp(&it.from).is_ok()) && unpublish(items.len(), &stamps) {
-            return Moved::Unchanged(e);
+        if k == 0 && items.iter().all(|it| stamp(&it.from).is_ok()) {
+            let copies = items.iter().zip(&stamps);
+            if copies.filter(|(it, s)| !remove_if(&it.to, |now| now == *s)).count() == 0 {
+                return Moved::Unchanged(e);
+            }
         }
         left.push(k);
         why.get_or_insert(e);
         if k == 0 {
             // (the originals stay together)
-            left = (0..items.len()).collect();
+            left = (0..items.len()).filter(|&k| !surely_gone(&items[k].from)).collect();
             break;
         }
     }
