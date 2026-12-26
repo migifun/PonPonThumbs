@@ -138,3 +138,4 @@ body.row-drag, body.row-drag * { cursor: row-resize !important; user-select: non
 #menu[hidden] { display: none; }
 #menu button { display: block; width: 100%; text-align: left; background: transparent; border: none; border-radius: 4px; padding: 5px 10px; }
 #menu button:hover { background: var(--accent); color: #fff; }
+.sec-note.seek[hidden] { display: none; }

@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { anchorAt, cellY, layoutParts, moveAcross, nextFolder, partAt, partHeight, scrollForAnchor, type Geo, type Part } from './sections.ts'
+import { anchorAt, cellY, layoutParts, moveAcross, nextPhotoFolder, partAt, partHeight, scrollForAnchor, type Geo, type Part } from './sections.ts'
 
 const g: Geo = { cols: 4, rowH: 100, hdr: 30, pad: 10, emptyH: 34 }
 const part = (path: string, files: number, dirs = 0, ready = true): Part => ({ path, files, dirs, ready })
@@ -81,38 +81,78 @@ test('arrow keys across folders', () => {
   assert.deepEqual(moveAcross(gap, { part: 2, file: 0 }, 'ArrowUp', 4), { part: 0, file: 0 })
 })
 
-test('next folder: siblings in folder-list order, then across the folders above', () => {
-  const tree: Record<string, string[] | null> = {
-    '/p': ['/p/2023', '/p/empty', '/p/2024'],
-    '/p/2023': ['/p/2023/12-30', '/p/2023/12-31'],
-    '/p/empty': [],
-    '/p/2024': null, // not listed yet
+/** A made-up library: folder -> [photos, subfolder names]. */
+function library(def: Record<string, [number, string[]]>) {
+  const reads: string[] = []
+  const read = new Set<string>()
+  const k = {
+    kids: (p: string) => (read.has(p) && def[p] ? def[p][1].map((c) => `${p}/${c}`) : null),
+    photos: (p: string) => (read.has(p) && def[p] ? def[p][0] : null),
   }
-  const kids = (x: string) => tree[x] ?? null
-  const next = (x: string, d: number) => nextFolder(x, d, '/p', kids)
-  assert.deepEqual(next('/p/2023/12-30', 1), { path: '/p/2023/12-31' })
-  assert.deepEqual(next('/p/2023/12-31', -1), { path: '/p/2023/12-30' })
-  // The last day of 2023: 2024 has to be listed first (names only), then its first day.
-  assert.deepEqual(next('/p/2023/12-31', 1), { need: '/p/2024' })
-  tree['/p/2024'] = ['/p/2024/01-01', '/p/2024/01-02']
-  assert.deepEqual(next('/p/2023/12-31', 1), { path: '/p/2024/01-01' }, 'a folder without subfolders is passed over')
-  assert.deepEqual(next('/p/2024/01-01', -1), { path: '/p/2023/12-31' })
-  assert.equal(next('/p/2024/01-02', 1), null, 'the end of the folder list')
-  assert.equal(next('/p/2023/12-30', -1), null)
-  // Siblings at the top level; nothing past the top of the list or outside it.
-  assert.deepEqual(next('/p/2023', 1), { path: '/p/empty' })
-  assert.equal(next('/p', 1), null)
-  assert.equal(nextFolder('/q/x', 1, '/p', kids), null)
-  // Deeper: month folders inside years, days inside months.
-  const t2: Record<string, string[]> = {
-    '/r': ['/r/2023', '/r/2024'],
-    '/r/2023': ['/r/2023/12'],
-    '/r/2023/12': ['/r/2023/12/31'],
-    '/r/2024': ['/r/2024/01'],
-    '/r/2024/01': ['/r/2024/01/01'],
+  /** walks like the app: reads what is needed (counted), until a folder with photos or the end */
+  const next = (from: string, d: number, root = '/lib') => {
+    for (;;) {
+      const r = nextPhotoFolder(from, d, root, k)
+      if (!r || 'path' in r) return r?.path ?? null
+      reads.push(r.need)
+      read.add(r.need)
+    }
   }
-  assert.deepEqual(nextFolder('/r/2023/12/31', 1, '/r', (x) => t2[x] ?? null), { path: '/r/2024/01/01' })
-  assert.deepEqual(nextFolder('/r/2024/01/01', -1, '/r', (x) => t2[x] ?? null), { path: '/r/2023/12/31' })
+  const walk = (from: string, d: number, root = '/lib') => {
+    const out: string[] = []
+    for (let p: string | null = from; (p = next(p, d, root)); ) out.push(p.slice(root.length + 1))
+    return out
+  }
+  return { reads, read, walk, next }
+}
+
+test('order: the folder list with every folder opened, folders without photos passed over', () => {
+  const empties = Array.from({ length: 100 }, (_, i) => `empty-${String(i).padStart(3, '0')}`)
+  const def: Record<string, [number, string[]]> = {
+    '/lib': [0, ['2023', '2023-trip', '2024', 'deep', ...empties, 'zz-last']],
+    '/lib/2023': [0, ['day-a']],
+    '/lib/2023/day-a': [10, []],
+    '/lib/2023-trip': [15, []], // a photo folder next to the years
+    '/lib/2024': [5, ['day-b', 'day-c']], // photos right in the year
+    '/lib/2024/day-b': [10, []],
+    '/lib/2024/day-c': [10, []],
+    '/lib/deep': [0, ['a']],
+    '/lib/deep/a': [0, ['b']],
+    '/lib/deep/a/b': [0, ['c']],
+    '/lib/deep/a/b/c': [6, []],
+    '/lib/zz-last': [8, []],
+  }
+  for (const e of empties) def[`/lib/${e}`] = [0, []]
+  const lib = library(def)
+  for (const p of ['/lib', '/lib/2023', '/lib/2023/day-a']) lib.read.add(p) // (the folder opened and the list above it)
+  assert.deepEqual(lib.walk('/lib/2023/day-a', 1), ['2023-trip', '2024', '2024/day-b', '2024/day-c', 'deep/a/b/c', 'zz-last'])
+  // Each folder on the way read once: 2023-trip, 2024, day-b, day-c, deep, a, b, c, the 100 empty ones, zz-last.
+  assert.equal(lib.reads.length, 109)
+  assert.equal(new Set(lib.reads).size, lib.reads.length, 'nothing read twice')
+  // Back up: the same order the other way, nothing read again.
+  const before = lib.reads.length
+  assert.deepEqual(lib.walk('/lib/zz-last', -1), ['deep/a/b/c', '2024/day-c', '2024/day-b', '2024', '2023-trip', '2023/day-a'])
+  assert.equal(lib.reads.length, before)
+  // Never outside the folder at the top of the list.
+  assert.equal(lib.next('/lib/2024/day-b', 1, '/lib/2024'), '/lib/2024/day-c')
+  assert.equal(lib.next('/lib/2024/day-c', 1, '/lib/2024'), null)
+  assert.equal(lib.next('/lib/2024/day-b', -1, '/lib/2024'), '/lib/2024', 'the top folder itself has photos')
+  assert.equal(lib.next('/lib/2024', -1, '/lib/2024'), null)
+})
+
+test('order: going up from a folder not read yet reads only what is on the way', () => {
+  const lib = library({
+    '/lib': [0, ['2023', '2024']],
+    '/lib/2023': [0, ['12-30', '12-31']],
+    '/lib/2023/12-30': [3, []],
+    '/lib/2023/12-31': [3, []],
+    '/lib/2024': [0, ['01-01']],
+    '/lib/2024/01-01': [3, []],
+  })
+  for (const p of ['/lib', '/lib/2024', '/lib/2024/01-01']) lib.read.add(p)
+  assert.equal(lib.next('/lib/2024/01-01', -1), '/lib/2023/12-31')
+  assert.deepEqual(lib.reads, ['/lib/2023', '/lib/2023/12-31'])
+  assert.equal(lib.next('/lib/2024/01-01', 1), null)
 })
 
 test('screen on a folder not read yet: it keeps to the folder below', () => {

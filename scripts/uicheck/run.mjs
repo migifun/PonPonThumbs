@@ -91,8 +91,9 @@ server.listen(0, '127.0.0.1', async () => {
     (async () => [...(await runPage(port, '?reopen=1', base + '-reopen')), ...(await runPage(port, '?reopen=2', base + '-reopen'))])(),
     process.env.UICHECK_ONLY === 'dump' ? [] : runMouse(chrome, port, base),
   ])
+  const quiet = process.env.UICHECK_ONLY === 'dump' ? [] : await runMouse(chrome, port, base, 'alone')
   server.close()
-  const results = [...main, ...chain, ...reopen, ...mouse]
+  const results = [...main, ...chain, ...reopen, ...mouse, ...quiet]
   let failed = 0
   for (const r of results) {
     if (!r.ok) failed++

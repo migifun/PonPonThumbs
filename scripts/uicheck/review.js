@@ -22,9 +22,43 @@
     // 6: the end of a year goes on into the next year (and back)
     year: { folders: { '2023/12-30': 20, '2023/12-31': 20, '2024/01-01': 20, '2024/01-02': 20, '2025/01-01': 5 }, start: '2023/12-30', made: 'all' },
     yearup: { folders: { '2023/12-30': 20, '2023/12-31': 20, '2024/01-01': 20, '2024/01-02': 20 }, start: '2024/01-01', made: 'all' },
+    // re-review 1: the very last folder, not in the cache, opened: the folder before still comes
+    lastnew: { folders: { '2023/day-a': 30, '2023/day-b': 3 }, start: '2023/day-b', made: 'all', uncached: ['2023/day-a', '2023/day-b'], readMs: 60 },
+    // re-review 2: the order of the folder list opened: photos right in a year, a photo
+    // folder next to the years, 100 folders without photos, folders at different depths
+    order: {
+      folders: {
+        '2023/day-a': 10,
+        '2023-trip': 15,
+        '2024': 5,
+        '2024/day-b': 10,
+        '2024/day-c': 10,
+        'deep/a/b/c': 6,
+        ...Object.fromEntries(Array.from({ length: 100 }, (_, i) => [`empty-${String(i).padStart(3, '0')}`, 0])),
+        'zz-last': 8,
+      },
+      start: '2023/day-a',
+      made: 'all',
+      uncached: 'all',
+      readMs: 20,
+    },
+    // ...and the reading stops when the screen leaves the end
+    away: {
+      folders: { 'a-first': 60, ...Object.fromEntries(Array.from({ length: 300 }, (_, i) => [`empty-${String(i).padStart(3, '0')}`, 0])) },
+      start: 'a-first',
+      made: 'all',
+      uncached: 'all',
+      readMs: 100,
+    },
+    // re-review 3: a little down and back at once: the folder below is still asked for
+    wiggle: { folders: { '2023/day-a': 12, '2023/day-b': 60 }, start: '2023/day-a', made: ['2023/day-a'], thumbMs: 1500 },
+    // re-review 4: the room below the last folder
+    tail: { folders: { '2023/day-g': 30, '2023/day-h': 20, '2023/day-i': 3, '2023/day-j': 3 }, start: '2023/day-g', made: 'all' },
+    // re-review 5: videos of the folder below on screen
+    video: { folders: { '2023/day-a': 12, '2023/day-b': 6 }, start: '2023/day-a', made: ['2023/day-a'], videos: ['2023/day-b'] },
   }
   const c = cases[which]
-  const file = (dir, name, made) => ({ path: `${dir}/${name}`, name, size: 1000, mtime: Date.UTC(2025, 0, 15), state: made ? 1 : 0, video: false, dur: null, taken: made ? taken : null })
+  const file = (dir, name, made) => ({ path: `${dir}/${name}`, name, size: 1000, mtime: Date.UTC(2025, 0, 15), state: made ? 1 : 0, video: name.endsWith('.mov'), dur: null, taken: made ? taken : null })
   const listings = {}
   const madeSet = new Set()
   const addDir = (parent, name) => {
@@ -41,10 +75,14 @@
     }
     const made = c.made === 'all' || c.made.includes(rel)
     const short = parts[parts.length - 1]
-    listings[dir] = { dirs: [], files: Array.from({ length: n }, (_, i) => file(dir, `${short}-p${String(i).padStart(3, '0')}.jpg`, made)) }
+    const ext = (c.videos || []).includes(rel) ? 'mov' : 'jpg'
+    listings[dir] = { dirs: listings[dir]?.dirs || [], files: Array.from({ length: n }, (_, i) => file(dir, `${short}-p${String(i).padStart(3, '0')}.${ext}`, made)) }
     if (made) for (const f of listings[dir].files) madeSet.add(f.path)
   }
-  const uncached = new Set((c.uncached || []).map((r) => `${LIB}/${r}`))
+  for (const l of Object.values(listings)) l.dirs.sort()
+  const uncached = new Set(c.uncached === 'all' ? Object.keys(listings).filter((p) => p !== LIB) : (c.uncached || []).map((r) => `${LIB}/${r}`))
+  /** folders listed from the drive (not in the cache) */
+  const diskReads = []
   const copy = (dir) => {
     const l = listings[dir] || { dirs: [], files: [] }
     return { dirs: [...l.dirs], files: l.files.map((f) => ({ ...f, state: madeSet.has(f.path) ? 1 : 0, taken: madeSet.has(f.path) ? taken : null })) }
@@ -64,7 +102,10 @@
   setInterval(() => {
     if (!session) return
     const out = []
-    for (let k = 0; k < 3; k++) {
+    // (slow thumbnails: one at a time, every thumbMs)
+    if (c.thumbMs && performance.now() - (window.__lastMade || 0) < c.thumbMs) return
+    window.__lastMade = performance.now()
+    for (let k = 0; k < (c.thumbMs ? 1 : 3); k++) {
       let p = extra.find((x) => !madeSet.has(x))
       if (!p) {
         const fs = listings[session.dir]?.files || []
@@ -119,15 +160,22 @@
         case 'set_visible':
           if (session && args.gen === session.gen) session.vis = [args.first, args.last]
           return null
-        case 'set_shown':
-          if (session && args.gen === session.gen) extra = args.parts.flatMap((p) => p.names.map((n) => `${p.dir}/${n}`))
-          return null
+        case 'set_shown': {
+          if (!session || args.gen !== session.gen) return []
+          const asked = args.parts.flatMap((p) => p.names.map((n) => `${p.dir}/${n}`))
+          extra = asked.filter((x) => !madeSet.has(x))
+          return asked.filter((x) => madeSet.has(x)).map((x) => [x, 1])
+        }
         case 'list_subdirs':
           return (listings[args.path] || { dirs: [] }).dirs
         case 'peek_folder': {
           if (!listings[args.path] || (uncached.has(args.path) && !args.read)) return null
-          if (uncached.has(args.path)) await wait(c.readMs || 50)
-          return { path: args.path, ...copy(args.path) }
+          const read = uncached.has(args.path)
+          if (read) {
+            diskReads.push(args.path.slice(LIB.length + 1))
+            await wait(c.readMs || 50)
+          }
+          return { path: args.path, ...copy(args.path), read }
         }
         case 'folder_status':
           return args.paths.map(() => 'full')
@@ -151,6 +199,8 @@
   window.__rv = {
     calls,
     made,
+    diskReads,
+    extra: () => extra,
     ready: () => !!document.querySelector('.tile'),
     /** a tile's centre in the window, by file name */
     at(name) {
@@ -190,7 +240,14 @@
         sticky: document.querySelector('#sticky .nm')?.textContent ?? null,
         tree: document.querySelector('#tree .node.sel')?.title.slice(LIB.length + 1) ?? null,
         path: document.getElementById('path').textContent.slice(LIB.length + 1),
-        heads: [...document.querySelectorAll('.sec-head')].map((e) => e.dataset.folder.slice(LIB.length + 1)),
+        heads: [...document.querySelectorAll('.sec-head')].sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top).map((e) => e.dataset.folder.slice(LIB.length + 1)),
+        seekMark: [...document.querySelectorAll('.seek')].some((e) => !e.hidden && e.getBoundingClientRect().bottom > r.top && e.getBoundingClientRect().top < r.bottom),
+        scrollHeight: sc().scrollHeight,
+        clientHeight: sc().clientHeight,
+        lastBottom: Math.max(0, ...[...document.querySelectorAll('.tile, .sec-head')].map((e) => e.getBoundingClientRect().bottom - r.top + sc().scrollTop)),
+        visibleNames: vis.map((e) => e.dataset.path.slice(LIB.length + 1)),
+        spinningNames: vis.filter((e) => e.querySelector('.spin')).map((e) => e.dataset.path),
+        disk: diskReads.length,
         headTop: Object.fromEntries([...document.querySelectorAll('.sec-head')].map((e) => [e.dataset.folder.slice(LIB.length + 1), Math.round(e.getBoundingClientRect().top - r.top)])),
         spinning,
         sel: document.querySelector('.tile.sel')?.dataset.path.slice(LIB.length + 1) ?? null,

@@ -139,29 +139,63 @@ export function moveAcross(parts: Part[], at: Pos, key: string, cols: number): P
   return null
 }
 
-/** The folder before (d = -1) or after (d = 1) `path` in the photo list: the
- * next folder at the same depth in the order of the folder list, across the
- * folders above it (the last day of a year goes on to the first day of the next
- * year), never past `root`. `kids` gives the subfolders of a folder, null if not
- * known yet: then `need` names the folder to list first (names only, one at a
- * time, only those on the way). null: nothing more. */
+/** What is known of a folder's contents: its subfolders (full paths, in the order
+ * of the folder list) and how many photos and videos it has. null: not read yet. */
+export type Known = { kids: (p: string) => string[] | null; photos: (p: string) => number | null }
+
+/** A folder found, a folder to read first (names only) to go on, or the end (null). */
 export type Next = { path: string } | { need: string } | null
-export function nextFolder(path: string, d: number, root: string | null, kids: (p: string) => string[] | null): Next {
-  if (!root || path === root || !isUnder(path, root)) return null
-  const parent = parentOf(path)
-  if (!parent) return null
-  const sib = kids(parent)
-  if (sib === null) return { need: parent }
-  const k = sib.indexOf(path)
-  if (k < 0) return null
-  if (k + d >= 0 && k + d < sib.length) return { path: sib[k + d] }
-  // The end of this folder's siblings: on to the next folder above, and down into it.
-  let up = nextFolder(parent, d, root, kids)
-  while (up && 'path' in up) {
-    const c = kids(up.path)
-    if (c === null) return { need: up.path }
-    if (c.length) return { path: d > 0 ? c[0] : c[c.length - 1] }
-    up = nextFolder(up.path, d, root, kids) // (no subfolders: the one after it)
+
+/** The folder right before (d = -1) or after (d = 1) `path` in the folder list
+ * with every folder opened: a folder, then its subfolders, then the next folder
+ * (depth first). Never outside `root` (the folder at the top of the list). */
+export function stepInOrder(path: string, d: number, root: string | null, k: Known): Next {
+  if (!root || !isUnder(path, root)) return null
+  if (d > 0) {
+    const own = k.kids(path)
+    if (own === null) return { need: path }
+    if (own.length) return { path: own[0] }
+    for (let cur = path; cur !== root; ) {
+      const parent = parentOf(cur)
+      if (!parent || !isUnder(parent, root)) return null
+      const sib = k.kids(parent)
+      if (sib === null) return { need: parent }
+      const i = sib.indexOf(cur)
+      if (i < 0) return null
+      if (i + 1 < sib.length) return { path: sib[i + 1] }
+      cur = parent
+    }
+    return null
   }
-  return up
+  if (path === root) return null
+  const parent = parentOf(path)
+  if (!parent || !isUnder(parent, root)) return null
+  const sib = k.kids(parent)
+  if (sib === null) return { need: parent }
+  const i = sib.indexOf(path)
+  if (i < 0) return null
+  if (i === 0) return { path: parent }
+  // The one before: the last folder inside the previous sibling, all the way down.
+  let s = sib[i - 1]
+  for (;;) {
+    const c = k.kids(s)
+    if (c === null) return { need: s }
+    if (!c.length) return { path: s }
+    s = c[c.length - 1]
+  }
+}
+
+/** The next folder in that order with photos or videos (folders without any are
+ * passed over: they get no heading). `need`: read that folder first. */
+export function nextPhotoFolder(path: string, d: number, root: string | null, k: Known): Next {
+  let p = path
+  for (let guard = 0; guard < 100000; guard++) {
+    const s = stepInOrder(p, d, root, k)
+    if (!s || 'need' in s) return s
+    const n = k.photos(s.path)
+    if (n === null) return { need: s.path }
+    if (n > 0) return s
+    p = s.path
+  }
+  return null
 }

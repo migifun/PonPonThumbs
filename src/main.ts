@@ -8,7 +8,7 @@ import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { dateLabel, formatDuration, type DateLabel } from './format.ts'
 import { ClickPairs } from './clicks.ts'
 import { clampSide, previewHeight, PV_MIN, PV_RATIO, PV_ROOM, storedNumber } from './layout.ts'
-import { anchorAt, cellY, layoutParts, moveAcross, nextFolder, partAt, scrollForAnchor, type Anchor, type Geo, type Part } from './sections.ts'
+import { anchorAt, cellY, layoutParts, moveAcross, nextPhotoFolder, partAt, scrollForAnchor, type Anchor, type Geo, type Known, type Part } from './sections.ts'
 import { CacheStatusStore, type CacheStatus } from './cachestatus.ts'
 import { baseName, isUnder, join, looksLikeMediaFile, parentOf } from './paths.ts'
 import { heicNotice, storeFailedText, storeLabel, type HeicSupport } from './heicnotice.ts'
@@ -101,9 +101,9 @@ function thumbUrl(f: FileInfo) {
 // ------------------------------------------------------------------ folders after one another
 //
 // The list shows the folder opened and, as the user scrolls on, the folders
-// before and after it in the folder list (same depth, across the folders above:
-// the last day of a year goes on to the first day of the next), each under a
-// heading. The current folder has the session in the backend (all its thumbnails
+// before and after it in the order of the folder list with every folder opened
+// (a folder, its subfolders, the next folder; never outside the folder at the top
+// of the list), each under a heading. Folders without photos are passed over. The current folder has the session in the backend (all its thumbnails
 // made, its listing refreshed, sizes checked): the folder opened or the selected
 // photo's folder, and once the user scrolls, the selected photo's folder while
 // that is on screen, else the folder at the top. Photos of the other folders get
@@ -127,6 +127,8 @@ type Section = {
   cached: boolean | null
   top: number
   height: number
+  /** the folder opened (the others show their photos only: their subfolders follow them) */
+  opened: boolean
 }
 const HDR = 30
 const EMPTY_H = 34
@@ -134,8 +136,8 @@ let sections: Section[] = []
 /** the folder with the backend session (`cur`, `dirs`, `files`, `index` are its) */
 let curSec: Section | null = null
 
-function newSection(path: string): Section {
-  return { path, dirs: [], files: [], index: new Map(), state: 'pending', message: '', loading: false, cached: null, top: 0, height: 0 }
+function newSection(path: string, opened = false): Section {
+  return { path, dirs: [], files: [], index: new Map(), state: 'pending', message: '', loading: false, cached: null, top: 0, height: 0, opened }
 }
 
 function sectionOf(folder: string | null): Section | undefined {
@@ -159,22 +161,19 @@ const partOf = (s: Section): Part => ({ path: s.path, dirs: s.dirs.length, files
 const tops = () => sections.map((s) => s.top)
 const tileKey = (s: Section, cell: number) => `${s.path}\n${cell}`
 
-const kids = (p: string) => tree.nodes.get(p)?.children ?? null
-
-/** The folder before / after `path` in the photo list (see `nextFolder`), listing
- * the folders on the way that the folder list does not know yet. */
-async function nextFolderOf(path: string, d: number): Promise<string | null> {
-  for (let k = 0; k < 64; k++) {
-    const n = nextFolder(path, d, tree.root, kids)
-    if (!n || 'path' in n) return n?.path ?? null
-    try {
-      tree.setChildren(n.need, await invoke<string[]>('list_subdirs', { path: n.need }))
-    } catch {
-      return null
-    }
-    if (kids(n.need) === null) return null
-  }
-  return null
+/** What is known of folders' contents while the app runs (the folders read on the
+ * way to the next folder with photos, and those shown): a folder found to have no
+ * photos is not read again. */
+const known = new Map<string, { kids: string[]; photos: number }>()
+/** their contents as read (to show a folder found without reading it again) */
+const peeked = new Map<string, PeekOut>()
+const knownK: Known = {
+  kids: (p) => known.get(p)?.kids ?? tree.nodes.get(p)?.children ?? null,
+  photos: (p) => known.get(p)?.photos ?? null,
+}
+function remember(out: PeekOut) {
+  known.set(out.path, { kids: out.dirs.map((d) => join(out.path, d)), photos: out.files.length })
+  peeked.set(out.path, out)
 }
 
 /** Scroll positions set here (not by the user): see `pinned`. */
@@ -191,7 +190,19 @@ let pinned = false
 let tail = 0
 /** The room needed below for the screen to be at `y`: counted for a screen as tall
  * as it can get, so a taller window later does not push the screen back up. */
-const tailFor = (y: number) => Math.max(0, Math.ceil(y + Math.max(scroller.clientHeight, window.screen.availHeight || 0) - contentH))
+const tailFor = (y: number) => Math.max(0, Math.ceil(y + scroller.clientHeight - contentH))
+
+/** "Looking for the next folder" at either end while folders are read for it. */
+const SEEK_H = 34
+const seekMarks = new Map<number, HTMLDivElement>()
+for (const d of [-1, 1]) {
+  const el = document.createElement('div')
+  el.className = 'sec-note seek'
+  el.textContent = d > 0 ? '次のフォルダを探しています…' : '前のフォルダを探しています…'
+  el.hidden = true
+  scroller.append(el)
+  seekMarks.set(d, el)
+}
 
 function layout() {
   const w = scroller.clientWidth - PAD * 2
@@ -199,12 +210,20 @@ function layout() {
   cellW = Math.floor((w - GAP * (cols - 1)) / cols)
   rowH = cellW + LABEL + GAP
   const l = layoutParts(sections.map(partOf), geo())
+  const above = seekMarks.get(-1)!
+  const below = seekMarks.get(1)!
+  const base = above.hidden ? 0 : SEEK_H
   sections.forEach((s, k) => {
-    s.top = l.tops[k]
+    s.top = base + l.tops[k]
     s.height = l.heights[k]
   })
-  spacer.style.height = `${l.total + tail}px`
-  contentH = l.total
+  contentH = base + l.total + (below.hidden ? 0 : SEEK_H)
+  for (const [el, y] of [[above, 0], [below, base + l.total]] as const) {
+    el.style.width = `${scroller.clientWidth - PAD * 2}px`
+    el.style.height = `${SEEK_H}px`
+    el.style.transform = `translate(${PAD}px, ${y}px)`
+  }
+  spacer.style.height = `${contentH + tail}px`
 }
 let contentH = 0
 
@@ -219,8 +238,9 @@ function relayout(change?: () => void) {
   if (a) {
     const y = scrollForAnchor(a, sections.map(partOf), tops(), geo())
     if (y !== null) {
-      // Room below for the screen to stay where it is (it shrinks as it can).
-      const t = tailFor(y)
+      // Room below for the screen to stay where it is (it shrinks as it can; once
+      // the user has scrolled, it does not grow).
+      const t = pinned ? tailFor(y) : Math.min(tail, tailFor(y))
       if (t !== tail) {
         tail = t
         spacer.style.height = `${contentH + tail}px`
@@ -236,7 +256,10 @@ function relayout(change?: () => void) {
 function fillSection(s: Section, dirNames: string[], list: FileInfo[]) {
   relayout(() => {
     dropRendered(s)
-    s.dirs = dirNames.map((d) => join(s.path, d))
+    const all = dirNames.map((d) => join(s.path, d))
+    known.set(s.path, { kids: all, photos: list.length })
+    peeked.set(s.path, { path: s.path, dirs: dirNames, files: list, read: false })
+    s.dirs = s.opened ? all : [] // (the others' subfolders follow them in the list)
     s.files = list
     s.index = new Map(list.map((f, i) => [f.path, i]))
     s.state = 'ready'
@@ -267,7 +290,7 @@ function dropRendered(s: Section) {
   }
 }
 
-type PeekOut = { path: string; dirs: string[]; files: FileInfo[] }
+type PeekOut = { path: string; dirs: string[]; files: FileInfo[]; read: boolean }
 
 /** A folder next to the current one: from the cache, or (read) listed by names. */
 async function peek(s: Section, read = false) {
@@ -299,47 +322,106 @@ async function peekNow(s: Section) {
   if ((s.state as string) !== 'ready' && sections.includes(s)) await peek(s, true)
 }
 
-/** Nearing either end: the next folder (one at a time, and only once the last
- * one added is known). Below first. */
-let growing = 0
-/** the folder at each end known to have nothing after / before it */
+/** Nearing either end: the next folder with photos (one at a time). Below first. */
 const ends = new Map<number, string>()
-function growSections() {
-  if (!curSec || !sections.length || viewer.isOpen() || growing) return
+function nearEdge(d: number) {
+  if (!sections.length) return false
+  if (viewer.isOpen()) return true // (the large view goes on into it)
   const top = scroller.scrollTop
   const h = scroller.clientHeight
+  if (d > 0) {
+    const last = sections[sections.length - 1]
+    return last.top + last.height < top + 2 * h
+  }
+  return sections[0].top > top - h
+}
+function growSections() {
+  if (!curSec || !sections.length || viewer.isOpen()) return
   const first = sections[0]
   const last = sections[sections.length - 1]
-  const below = last.top + last.height < top + 2 * h
-  if (below && last.state !== 'pending' && ends.get(1) !== last.path) {
-    grow(last, 1)
+  if (seeking.has(1)) return
+  if (nearEdge(1) && last.state !== 'pending' && ends.get(1) !== last.path) {
+    seek(1)
     return
   }
-  if (first.state !== 'pending' && first.top > top - h && ends.get(-1) !== first.path) grow(first, -1)
+  if (!seeking.has(-1) && nearEdge(-1) && first.state !== 'pending' && ends.get(-1) !== first.path) seek(-1)
 }
-async function grow(edge: Section, d: number) {
-  growing++
+
+/** Folders read at a time while looking for the next folder with photos; then a
+ * pause, and on only while the screen is still at that end. */
+const SEEK_BATCH = 4
+const seeking = new Map<number, Promise<Section | null>>()
+/** The next folder with photos before / after the list (read as needed, see
+ * `nextPhotoFolder`), added to the list. untilFound: the large view going on
+ * into it (whatever the screen does). */
+function seek(d: number, untilFound = false): Promise<Section | null> {
+  const running = seeking.get(d)
+  if (running) return running
+  const p = doSeek(d, untilFound).finally(() => {
+    seeking.delete(d)
+    queueRender() // (e.g. nothing below: the folders above are looked for now)
+  })
+  seeking.set(d, p)
+  return p
+}
+async function doSeek(d: number, untilFound: boolean): Promise<Section | null> {
   const list = sections
-  let n: string | null
+  const edgeOf = () => (d > 0 ? sections[sections.length - 1] : sections[0])
+  const edge = edgeOf()
+  const moved = () => list !== sections || edgeOf() !== edge
+  let reads = 0
+  // The mark shows if the search takes a moment.
+  const markTimer = window.setTimeout(() => !moved() && setSeekMark(d, true), 300)
   try {
-    n = await nextFolderOf(edge.path, d)
+    for (;;) {
+      if (moved()) return null
+      const r = nextPhotoFolder(edge.path, d, tree.root, knownK)
+      if (!r) {
+        ends.set(d, edge.path)
+        return null
+      }
+      if ('path' in r) return addSection(r.path, d)
+      if (reads >= SEEK_BATCH) {
+        setSeekMark(d, true)
+        await new Promise((res) => setTimeout(res, 250))
+        if (moved() || (!untilFound && !nearEdge(d))) return null
+        reads = 0
+      }
+      let out: PeekOut | null = null
+      try {
+        out = await invoke<PeekOut | null>('peek_folder', { path: r.need, read: true })
+      } catch {
+        out = null
+      }
+      if (out) {
+        remember(out)
+        if (tree.root && isUnder(r.need, tree.root)) tree.setChildren(r.need, out.dirs)
+        if (out.read) reads++
+      } else {
+        known.set(r.need, { kids: [], photos: 0 }) // (could not be read: passed over)
+        reads++
+      }
+    }
   } finally {
-    growing--
+    clearTimeout(markTimer)
+    setSeekMark(d, false)
   }
-  // (another folder opened meanwhile, or the end moved)
-  if (list !== sections || edge !== (d > 0 ? sections[sections.length - 1] : sections[0])) return queueRender()
-  if (!n) {
-    ends.set(d, edge.path)
-    return
-  }
-  if (sectionOf(n)) return
-  const s = newSection(n)
-  if (d > 0) {
-    sections.push(s)
-    layout()
-  } else relayout(() => sections.unshift(s))
-  peek(s)
-  queueRender()
+}
+function setSeekMark(d: number, on: boolean) {
+  const el = seekMarks.get(d)!
+  if (el.hidden === !on) return
+  relayout(() => (el.hidden = !on))
+}
+/** A folder found: added at that end, with its contents as just read. */
+function addSection(path: string, d: number): Section {
+  const there = sectionOf(path)
+  if (there) return there
+  const s = newSection(path)
+  relayout(() => (d > 0 ? sections.push(s) : sections.unshift(s)))
+  const out = peeked.get(path)
+  if (out) fillSection(s, out.dirs, out.files)
+  else peek(s)
+  return s
 }
 
 /** Folders on screen that the cache does not know: listed now (names only). */
@@ -655,19 +737,34 @@ function tellShown() {
     const names: string[] = []
     for (let c = Math.max(s.dirs.length, r0 * cols); c <= Math.min(s.dirs.length + s.files.length - 1, (r1 + 1) * cols - 1); c++) {
       const f = s.files[c - s.dirs.length]
-      if (f.state === 0 && !f.video) names.push(f.name)
+      if (f.state === 0) names.push(f.name) // (videos too: their frame)
     }
     if (names.length) parts.push({ dir: s.path, names })
   }
   const key = `${gen}|${JSON.stringify(parts)}`
-  if (key === lastShown) return
+  if (key === lastShown) {
+    // Back to what was sent: a newer screen waiting to be sent is not wanted any more.
+    clearTimeout(shownTimer)
+    shownTimer = 0
+    return
+  }
   const now = performance.now()
   if (!shownTimer) shownSince = now
   clearTimeout(shownTimer)
   const send = () => {
     shownTimer = 0
     lastShown = key
-    invoke('set_shown', { gen: g, parts }).catch(() => {})
+    invoke<[string, number][]>('set_shown', { gen: g, parts }).then((done) => {
+      // Made meanwhile (e.g. before the folder was listed again): shown now.
+      for (const [path, state] of done) {
+        const at = findFile(path)
+        if (!at) continue
+        const f = at.sec.files[at.i]
+        f.state = state
+        const el = rendered.get(tileKey(at.sec, at.i + at.sec.dirs.length))?.el
+        if (el) fillBox(el, el.firstChild as HTMLDivElement, f)
+      }
+    }, () => {})
   }
   const g = gen
   if (now - shownSince > 600) send()
@@ -700,6 +797,7 @@ function resetGrid() {
   lastShown = ''
   tail = 0
   ends.clear()
+  for (const el of seekMarks.values()) el.hidden = true
   dragAnchor = null // (a folder opened while the column is dragged starts at its top)
 }
 
@@ -1075,7 +1173,7 @@ async function openFolder(path: string, opts: { reroot?: boolean; reload?: boole
   sel = null
   preview.show(null)
   clicks.reset()
-  sections = [newSection(path)]
+  sections = [newSection(path, true)]
   curSec = sections[0] // (gets its contents from open_folder, not from peek)
   resetGrid()
   layout()
@@ -1780,7 +1878,7 @@ const viewer = new (class {
   more(d: number): boolean {
     const edge = d > 0 ? sections[sections.length - 1] : sections[0]
     if (!edge) return false
-    return edge.state === 'pending' || nextFolder(edge.path, d, tree.root, kids) !== null
+    return edge.state === 'pending' || nextPhotoFolder(edge.path, d, tree.root, knownK) !== null
   }
 
   /** That folder (listing the folders on the way if needed). */
@@ -1788,9 +1886,7 @@ const viewer = new (class {
     const edge = d > 0 ? sections[sections.length - 1] : sections[0]
     if (!edge) return null
     if (edge.state === 'pending') return edge
-    const n = await nextFolderOf(edge.path, d)
-    if (!n || edge !== (d > 0 ? sections[sections.length - 1] : sections[0])) return null
-    return sectionOf(n) ?? newSection(n)
+    return seek(d, true)
   }
 
   open(path: string) {

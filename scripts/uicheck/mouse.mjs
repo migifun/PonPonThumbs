@@ -9,9 +9,9 @@ import { join } from 'node:path'
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
-async function launch(chrome, profile) {
+async function launch(chrome, profile, flags = []) {
   rmSync(profile, { recursive: true, force: true })
-  const proc = spawn(chrome, ['--headless=new', '--disable-gpu', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--window-size=1200,800', '--no-first-run', 'about:blank'], { stdio: 'ignore' })
+  const proc = spawn(chrome, ['--headless=new', '--disable-gpu', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--window-size=1200,800', '--no-first-run', ...flags, 'about:blank'], { stdio: 'ignore' })
   const portFile = join(profile, 'DevToolsActivePort')
   for (let k = 0; k < 200 && !existsSync(portFile); k++) await sleep(50)
   await sleep(100)
@@ -45,10 +45,10 @@ async function launch(chrome, profile) {
 }
 
 /** One page with the driver's helpers. */
-export async function openPage(chrome, profile, url) {
-  const b = await launch(chrome, profile)
+export async function openPage(chrome, profile, url, flags = []) {
+  const b = await launch(chrome, profile, flags)
   const { send } = b
-  await send('Emulation.setDeviceMetricsOverride', { width: 1200, height: 800, deviceScaleFactor: 1, mobile: false })
+  await send('Emulation.setDeviceMetricsOverride', { width: 1200, height: 800, deviceScaleFactor: 1, mobile: false, screenWidth: 2560, screenHeight: 1600 })
   await send('Page.enable')
   await send('Page.navigate', { url })
   const ev = async (expr) => {
@@ -89,7 +89,7 @@ export async function openPage(chrome, profile, url) {
 }
 
 // Each case: name -> async (page) => [{ name, ok, detail }]
-const cases = {
+export const cases = {
   // 1. A folder with few photos opened (at start, and from the folder list): it
   //    stays the current one, at the top, without the user touching anything.
   async few(p) {
@@ -224,19 +224,156 @@ const cases = {
   },
 }
 
-export async function runMouse(chrome, port, profileBase) {
-  const all = await Promise.all(
-    Object.entries(cases).map(async ([k, f]) => {
+
+// Re-review cases.
+const sleepUntil = async (p, cond, ms = 4000) => {
+  for (let t = 0; t < ms; t += 100) {
+    if (await cond()) return true
+    await sleep(100)
+  }
+  return false
+}
+Object.assign(cases, {
+  // 1. The very last folder, not in the cache, opened: the folder before is added
+  //    without the user touching anything (scroll bars shown only while scrolling).
+  async lastnew(p) {
+    await sleep(2000)
+    let s = await p.state()
+    const added = s.heads.includes('2023/day-a') && s.headTop['2023/day-b'] === 0 && s.scrollTop > 0
+    await p.wheel(-200, 4)
+    await sleep(500)
+    s = await p.state()
+    return [{ name: 'mouse r1: last folder not in the cache opened: the folder before comes, up works', ok: added && (s.spinning['day-a'] || [0, 0])[1] > 0, detail: JSON.stringify({ added, heads: s.heads, top: s.scrollTop, spinning: s.spinning }) }]
+  },
+
+  // 2. The order of the folder list opened; folders without photos passed over;
+  //    each folder read once; the same order back up.
+  async order(p) {
+    await sleep(800)
+    const seen = []
+    const merge = (heads) => {
+      for (const h of heads) if (!seen.includes(h)) seen.push(h)
+    }
+    let marked = false
+    for (let k = 0; k < 300; k++) {
+      await p.wheel(300, 1, 60)
+      const s = await p.state()
+      merge(s.heads)
+      marked ||= s.seekMark
+      if (s.heads.includes('zz-last') && s.sticky === 'zz-last') break
+    }
+    await sleep(500)
+    let s = await p.state()
+    merge(s.heads)
+    const down = seen.slice(seen.indexOf('2023/day-a'))
+    const want = ['2023/day-a', '2023-trip', '2024', '2024/day-b', '2024/day-c', 'deep/a/b/c', 'zz-last']
+    const reads = await p.ev('__rv.diskReads')
+    const twice = reads.filter((x, i) => reads.indexOf(x) !== i)
+    const out = [
+      { name: 'mouse r2: order of the folder list opened (photos in a year, a photo folder next to the years, deep folders)', ok: JSON.stringify(down) === JSON.stringify(want), detail: down.join(' > ') },
+      { name: 'mouse r2: 100 folders without photos passed over, each read once, "looking" mark shown', ok: twice.length === 0 && reads.length <= 112 && reads.filter((x) => x.startsWith('empty-')).length === 100 && marked, detail: `reads ${reads.length}, twice ${twice}, mark ${marked}` },
+    ]
+    const before = reads.length
+    const up = []
+    for (let k = 0; k < 300; k++) {
+      await p.wheel(-300, 1, 60)
+      s = await p.state()
+      for (const h of [...s.heads].reverse()) if (!up.includes(h)) up.push(h)
+      if (s.scrollTop === 0 && s.heads[0] === '2023/day-a') break
+    }
+    const back = up.slice(up.indexOf('zz-last'))
+    const after = (await p.ev('__rv.diskReads')).length
+    out.push({ name: 'mouse r2: back up: the same order the other way, nothing read again', ok: JSON.stringify(back.slice(0, want.length)) === JSON.stringify([...want].reverse()) && after - before <= 2, detail: `${back.join(' < ')} | new reads ${after - before}` })
+    return out
+  },
+  async away(p) {
+    await sleep(800)
+    const s0 = await p.state()
+    // At the end: folders are read a few at a time.
+    for (let k = 0; k < 40; k++) await p.wheel(400, 1, 30)
+    const s1a = await p.state()
+    await sleep(1300)
+    const s1 = await p.state()
+    // Away from the end: the reading stops.
+    for (let k = 0; k < 40; k++) await p.wheel(-400, 1, 30)
+    await sleep(600)
+    const s2 = await p.state()
+    await sleep(1500)
+    const s3 = await p.state()
+    return [{ name: 'mouse r2: reading only while at the end, a few at a time; stops when the screen leaves', ok: s0.disk <= 2 && s1.disk > s1a.disk && s1.disk - s1a.disk <= 12 && s1.seekMark && s3.disk - s2.disk === 0, detail: `reads: start ${s0.disk}, at the end ${s1a.disk} -> 1.3 s later ${s1.disk} (4 at a time, 100 ms each; mark ${s1.seekMark}), left ${s2.disk}, 1.5 s later ${s3.disk}` }]
+  },
+
+  // 3. A little down and back at once: the photos of the folder below on screen
+  //    are still the ones asked for.
+  async wiggle(p) {
+    await sleep(1200)
+    const pt = await p.ev('__rv.scrollerAt()')
+    // (far enough that the photos on screen down there are others)
+    await p.wheel(1600, 1, 0)
+    // (back as soon as the screen down there is drawn)
+    await sleepUntil(p, async () => (await p.state()).visibleNames.some((n) => n > '2023/day-b/day-b-p019'), 1000)
+    await p.wheel(-1600, 1, 0)
+    await sleep(1500)
+    const s = await p.state()
+    const extra = await p.ev('__rv.extra()')
+    const missing = s.spinningNames.filter((n) => !extra.includes(n))
+    return [{ name: 'mouse r3: down and back at once: the folder below on screen still gets its thumbnails', ok: s.spinningNames.length > 0 && missing.length === 0, detail: `spinning ${s.spinningNames.length}, not asked ${missing.length} (${pt.y})` }]
+  },
+
+  // 4. The room below the last folder: a folder opened there comes to the top, but
+  //    the screen never goes past it, and the room does not keep growing.
+  async tail(p) {
+    await sleep(600)
+    await p.click(await p.ev('__rv.treeAt("2023/day-j")'))
+    await sleep(800)
+    await p.wheel(400, 6)
+    await sleep(500)
+    let s = await p.state()
+    const j = s.spinning['day-j'] || [0, 0]
+    const first = { top: s.headTop['2023/day-j'], photos: j[1] }
+    const gaps = []
+    for (let k = 0; k < 4; k++) {
+      await p.ev(`(() => { const z = document.getElementById('zoom'); z.value = String(${k % 2 ? 160 : 220}); z.dispatchEvent(new Event('input')) })()`)
+      await sleep(300)
+      await p.wheel(400, 4)
+      await sleep(400)
+      s = await p.state()
+      gaps.push(Math.round(s.scrollHeight - s.lastBottom))
+    }
+    return [{ name: 'mouse r4: room below the last folder: its photos stay on screen, the room does not grow', ok: first.top >= -2 && first.photos === 3 && gaps.every((g) => g <= s.clientHeight) && gaps[3] <= gaps[1] + 2, detail: JSON.stringify({ first, gaps, h: s.clientHeight }) }]
+  },
+
+  // 5. Videos of the folder below on screen get their frame.
+  async video(p) {
+    await sleep(2500)
+    const made = await p.ev('__rv.made.filter((m) => m[0].endsWith(".mov")).length')
+    const s = await p.state()
+    const vis = s.visibleNames.filter((n) => n.endsWith('.mov')).length
+    return [{ name: 'mouse r5: videos of the folder below on screen get their frame', ok: vis > 0 && made >= vis, detail: `on screen ${vis}, made ${made}` }]
+  },
+})
+const flagsFor = { lastnew: ['--hide-scrollbars'], wiggle: ['--disable-smooth-scrolling'] }
+
+/** Cases timed against the app's own short waits: run on their own, after the
+ * others (a busy machine draws frames late and hides what they look for). */
+export const alone = ['wiggle']
+
+/** which: 'parallel' (all but `alone`, at the same time) or 'alone' (those, one by one) */
+export async function runMouse(chrome, port, profileBase, which = 'parallel') {
+  const run = async ([k, f]) => {
       let p
       try {
-        p = await openPage(chrome, `${profileBase}-mouse-${k}`, `http://127.0.0.1:${port}/?review=${k}`)
+        p = await openPage(chrome, `${profileBase}-mouse-${k}`, `http://127.0.0.1:${port}/?review=${k}`, flagsFor[k])
         return await f(p)
       } catch (e) {
         return [{ name: `mouse ${k}`, ok: false, detail: String(e) }]
       } finally {
         p?.close()
       }
-    }),
-  )
-  return all.flat()
+  }
+  const list = Object.entries(cases).filter(([k]) => alone.includes(k) === (which === 'alone'))
+  if (which === 'parallel') return (await Promise.all(list.map(run))).flat()
+  const out = []
+  for (const c of list) out.push(...(await run(c)))
+  return out
 }

@@ -19,6 +19,8 @@
   const slow = new Set([`${LIB}/2024-05`])
 
   const calls = []
+  /** folders listed from the drive (not in the cache) */
+  const diskReads = []
   const cbs = {}
   const handlers = {}
   let nextId = 1
@@ -59,6 +61,7 @@
         case 'peek_folder': {
           const l = listings[args.path]
           if (!l || (uncached.has(args.path) && !args.read)) return null
+          if (uncached.has(args.path)) diskReads.push(args.path.split('/').pop())
           uncached.delete(args.path)
           if (slow.has(args.path)) await new Promise((r) => setTimeout(r, 600))
           return { path: args.path, dirs: l.dirs, files: l.files.map((f) => ({ ...f })) }
@@ -119,8 +122,8 @@
     const h6 = heading('2024-06')
     check('start: opened folder at the top, its heading stuck on top', h6 && Math.abs(relTop(h6)) <= 1 && stickyText() === '2024-06' && sc().scrollTop > 0, `top=${h6 && relTop(h6)} sticky=${stickyText()} scrollTop=${sc().scrollTop}`)
     // Only the folders right before and after were looked at; the backend works on one.
-    const peeks = since(t0, 'peek_folder').map((c) => c[1].path.split('/').pop() + (c[1].read ? '(read)' : ''))
-    check('start: only the folders next to it looked at', peeks.every((p) => ['2024-05', '2024-07', '2024-04'].includes(p)) && opens(t0).join() === '2024-06', `peek=${peeks} open=${opens(t0)}`)
+    const peeks = since(t0, 'peek_folder').map((c) => c[1].path.split('/').pop())
+    check('start: only the folders next to it looked at', peeks.every((p) => ['2024-05', '2024-07', '2024-04'].includes(p)) && opens(t0).join() === '2024-06' && !diskReads.length, `peek=${peeks} open=${opens(t0)} disk=${diskReads}`)
     // The folder before was filled in above while the screen stayed on 2024-06.
     check('folder above filled in: screen did not move', h6 && Math.abs(relTop(h6)) <= 1 && !!heading('2024-05') && !!tile('05-p039.jpg') === tile('05-p039.jpg')?.isConnected, `2024-06 heading at ${h6 && relTop(h6)}`)
 
@@ -128,8 +131,8 @@
     let t = performance.now()
     await toHeading('2024-07')
     check('scrolled into the next folder: it becomes the current one', opens(t).join() === '2024-07' && stickyText() === '2024-07' && treeSel() === `${LIB}/2024-07` && $('path').textContent === `${LIB}/2024-07`, `open=${opens(t)} sticky=${stickyText()} tree=${treeSel()} st=${sc().scrollTop} sh=${sc().scrollHeight} heads=${[...document.querySelectorAll('.sec-head')].map((e) => e.dataset.folder.slice(-2))}`)
-    // Its subfolder shows as a tile, at the start of its part.
-    check('subfolder tile in a folder of the list', !!document.querySelector(`.tile.dir[data-path="${LIB}/2024-07/extra"]`))
+    // Its subfolder follows it, under a heading of its own (as in the folder list opened).
+    check('subfolder follows its folder in the list', !!document.querySelector(`.sec-head[data-folder="${LIB}/2024-07/extra"]`) && !document.querySelector(`.tile.dir[data-path="${LIB}/2024-07/extra"]`), [...document.querySelectorAll('.sec-head')].map((e) => e.dataset.folder.slice(5)).join())
 
     // Scrolling on steadily (never stopping): the folder it stays in for a moment
     // becomes the current one while still scrolling.
@@ -141,7 +144,7 @@
       await wait(50)
       if (!during && opens(t).length) during = `${opens(t)} after ${k + 1} steps`
     }
-    check('scrolling steadily: the folder scrolled into follows without stopping', during.startsWith('2024-08'), during || `none (sticky ${stickyText()})`)
+    check('scrolling steadily: the folder scrolled into follows without stopping', /^(extra|2024-08) /.test(during), during || `none (sticky ${stickyText()})`)
     await toHeading('2024-07')
 
     // Passing folders quickly starts nothing for them; 2024-08 (not in the cache)
@@ -153,7 +156,7 @@
     }
     await wait(600)
     const passed = opens(t)
-    const listed = since(tSteady, 'peek_folder').filter((c) => c[1].read).map((c) => c[1].path.split('/').pop())
+    const listed = diskReads
     check('passing quickly: no work started for folders passed', passed.length <= 1, `open=${passed}`)
     check('folder not in the cache: listed when it came on screen', listed.join() === '2024-08' && !!heading('2024-08'), `listed=${listed}`)
 
@@ -257,9 +260,10 @@
     }
     await wait(600)
     check('scrolled to the top: the earlier folders came', !!heading('2024-01') && stickyText() === '2024-01' && sc().scrollTop === 0, `sticky=${stickyText()} top=${sc().scrollTop}`)
-    await toHeading('2024-04')
-    const note = [...document.querySelectorAll('.sec-note')].find((e) => e.dataset.folder === `${LIB}/2024-04`)
-    check('a folder without photos: its heading and a line saying so', note?.textContent === '写真がありません', note?.textContent)
+    await toHeading('2024-03')
+    const heads = [...document.querySelectorAll('.sec-head')].sort((a, b) => relTop(a) - relTop(b)).map((e) => e.dataset.folder.slice(5))
+    const k3 = heads.indexOf('2024-03')
+    check('a folder without photos: passed over (no heading)', k3 >= 0 && heads[k3 + 1] === '2024-05' && !heads.includes('2024-04'), heads.join())
 
     // Far folder in the folder list (not in the photo list): the list starts again there.
     t = performance.now()
