@@ -336,8 +336,12 @@ function rearrange(list: Section[]) {
     if (dy + rowH > HDR && dy < scroller.clientHeight) fixed = { path: sel!, dy }
   }
   if (fixed || (switchAt && !sectionOf(switchAt.path))) switchAt = null
-  // (The first row at least half in view: the one above it is behind the heading.)
-  if (!fixed) switchAt ??= keepAt(HDR + GAP + (rowH - GAP) / 2)
+  if (!fixed && !switchAt) {
+    // At the start of a folder: that is what stays. Else the first row at least half in
+    // view (the one above it is behind the heading).
+    const a = keepAt()
+    switchAt = a?.cell === null ? a : keepAt(HDR + GAP + (rowH - GAP) / 2)
+  }
   relayout(() => {
     for (const s of list) {
       dropRendered(s)

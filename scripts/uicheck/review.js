@@ -89,6 +89,9 @@
     daybroken: { folders: { a: 40, b: 4 }, start: 'a', made: 'all', group: 'day', broken: 'b/b-p001.jpg', dates: (f, i) => day(1, f === 'b' ? 3 : 1 + (i % 3)) },
     // a long folder, nothing selected: headings to and fro
     dayback: { folders: { a: 60, b: 400 }, start: 'b', made: 'all', dates: (f, i) => (f === 'a' ? day(1, 1) : day(2 + Math.floor(i / 23 / 28), 1 + (Math.floor(i / 23) % 28))) },
+    // opened by day, dates still to come, the first photos by name are not of the first day; and the same with all known
+    dayopen: { hold: true, folders: { a: 30, big: 200, c: 10 }, start: 'big', made: ['a', 'c'], group: 'day', dates: (f, i) => day(8, i < 100 ? 5 + (i % 3) : 1 + (i % 3)) },
+    daypress: { folders: { a: 30, big: 200, c: 10 }, start: 'big', made: 'all', dates: (f, i) => day(8, i < 100 ? 5 + (i % 3) : 1 + (i % 3)) },
     // the photos of each day far apart in the order of names
     dayvis: { folders: { big: 300 }, start: 'big', made: 'all', dates: (f, i) => day(8, 1 + ((i * 7) % 10)) },
     // videos: waiting, without a picture, empty
