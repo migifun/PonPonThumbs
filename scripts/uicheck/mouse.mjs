@@ -6,6 +6,7 @@
 import { spawn } from 'node:child_process'
 import { readFileSync, writeFileSync, existsSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
+import { availableParallelism } from 'node:os'
 import { dateCases } from './dates.mjs'
 import { fileCases } from './files.mjs'
 
@@ -571,7 +572,17 @@ export async function runMouse(chrome, port, profileBase, which = 'parallel') {
   // MOUSE_ONLY=case,case: just those (while working on them)
   const only = process.env.MOUSE_ONLY?.split(',')
   const list = Object.entries(cases).filter(([k]) => alone.includes(k) === (which === 'alone') && (!only || only.includes(k)))
-  if (which === 'parallel') return (await Promise.all(list.map(run))).flat()
+  if (which === 'parallel') {
+    // Not more browsers at once than the computer can feed (each has several processes):
+    // on a small one the pictures came too late for the checks.
+    const done = []
+    let next = 0
+    const worker = async () => {
+      for (let k = next++; k < list.length; k = next++) done[k] = await run(list[k])
+    }
+    await Promise.all(Array.from({ length: Math.max(4, availableParallelism()) }, worker))
+    return done.flat()
+  }
   const out = []
   for (const c of list) out.push(...(await run(c)))
   return out
