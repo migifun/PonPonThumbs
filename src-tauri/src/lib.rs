@@ -38,8 +38,8 @@ struct AppState {
     views: views::Views,
     /// Capture times read one by one (the selected photo), see `views::TakenReads`.
     taken: Arc<views::TakenReads>,
-    /// Session whose missing capture times are being filled in (0 = none).
-    filling: std::sync::atomic::AtomicU64,
+    /// Folders whose missing capture times are being filled in, with their session.
+    filling: std::sync::Mutex<std::collections::HashSet<(u64, String)>>,
 }
 
 #[derive(Serialize, Clone)]
@@ -541,24 +541,25 @@ async fn read_taken(app: AppHandle, path: String) -> Result<String, String> {
 }
 
 /// Looks up the capture times of files whose thumbnails were made before they were
-/// kept, once the folder's thumbnails are done. Reads only the bytes holding the
-/// time; stops when the user opens another folder. Results go out as `dates`.
+/// kept, once the current folder's thumbnails are done. `path`: the current folder or
+/// another one on screen. Reads only the bytes holding the time; stops when the user
+/// opens another folder. Results go out as `dates`.
 #[tauri::command]
 fn fill_dates(app: AppHandle, gen: u64, path: String) {
     use std::sync::atomic::Ordering;
     let st = app.state::<AppState>();
-    if st.filling.swap(gen, Ordering::SeqCst) == gen {
+    if !st.filling.lock().unwrap().insert((gen, path.clone())) {
         return; // already running for this folder
     }
     let app2 = app.clone();
     std::thread::spawn(move || {
         let st = app2.state::<AppState>();
         let done = || {
-            let _ = st.filling.compare_exchange(gen, 0, Ordering::SeqCst, Ordering::SeqCst);
+            st.filling.lock().unwrap().remove(&(gen, path.clone()));
         };
         // Told to the UI also when there was nothing to do, so it stops waiting.
         let finished = |items: Vec<(String, String)>| {
-            let _ = app2.emit("dates", serde_json::json!({ "gen": gen, "items": items, "done": true }));
+            let _ = app2.emit("dates", serde_json::json!({ "gen": gen, "path": path, "items": items, "done": true }));
         };
         if !st.sched.wait_idle(gen) {
             return done();
@@ -591,7 +592,7 @@ fn fill_dates(app: AppHandle, gen: u64, path: String) {
             if found.len() >= 64 || last_emit.elapsed().as_millis() > 300 {
                 st.cache.set_taken(&found);
                 let items: Vec<_> = found.drain(..).map(|(p, _, _, t)| (p, t)).collect();
-                let _ = app2.emit("dates", serde_json::json!({ "gen": gen, "items": items }));
+                let _ = app2.emit("dates", serde_json::json!({ "gen": gen, "path": path, "items": items }));
                 last_emit = std::time::Instant::now();
             }
         }

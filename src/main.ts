@@ -131,6 +131,8 @@ type Section = {
   grouped: boolean
   /** capture times missing from the cache were looked up (see fill_dates) */
   looked: boolean
+  /** ...or are still to be asked for (the current folder: see `maybeFillDates`) */
+  toLook: boolean
   /** pending: contents not known yet; error: could not be read */
   state: 'pending' | 'ready' | 'error'
   message: string
@@ -155,7 +157,7 @@ let sections: Section[] = []
 let curSec: Section | null = null
 
 function newSection(path: string, opened = false): Section {
-  return { path, dirs: [], files: [], index: new Map(), list: [], groups: null, grouped: false, looked: false, state: 'pending', message: '', loading: false, cached: null, top: 0, height: 0, opened, triedAt: 0, away: false }
+  return { path, dirs: [], files: [], index: new Map(), list: [], groups: null, grouped: false, looked: false, toLook: true, state: 'pending', message: '', loading: false, cached: null, top: 0, height: 0, opened, triedAt: 0, away: false }
 }
 
 function sectionOf(folder: string | null): Section | undefined {
@@ -205,6 +207,15 @@ let progTop = 0
 function setScroll(y: number) {
   scroller.scrollTop = y
   progTop = scroller.scrollTop
+  switchAt = null
+}
+/** Scrolled by the user (not to a position set here)? Then the current folder
+ * follows the screen again. */
+function noticeScroll() {
+  if (Math.abs(scroller.scrollTop - progTop) <= 1) return
+  pinned = false
+  switchAt = null
+  progTop = scroller.scrollTop
 }
 /** The current folder was chosen (opened, clicked in the folder list, a photo of
  * it selected): it stays the current one until the user scrolls. */
@@ -253,9 +264,11 @@ let contentH = 0
 
 /** Where the screen is, and the photo there: if that photo gets another place (its
  * date was read, a photo above it went), the screen goes with it. */
-type Kept = Anchor & { photo?: string }
-function keepAt(): Kept | null {
-  const a: Kept | null = anchorAt(sections.map(partOf), tops(), geo(), scroller.scrollTop)
+type Kept = Anchor & { photo?: string; dy?: number }
+/** dy: what is that far below the top of the screen. */
+function keepAt(dy = 0): Kept | null {
+  const a: Kept | null = anchorAt(sections.map(partOf), tops(), geo(), scroller.scrollTop + dy)
+  if (a) a.dy = dy
   const s = a && a.cell !== null ? sectionOf(a.path) : undefined
   if (a && s) a.photo = s.files[a.cell! - s.dirs.length]?.path
   return a
@@ -307,21 +320,30 @@ function datesCame(s: Section) {
   rearrange([s])
 }
 
+/** Where the screen was when the headings changed. Kept until the screen goes
+ * elsewhere: taken anew at each change, the photo at the start of the top row would be
+ * another one each time, and the screen would wander off a row at a time. */
+let switchAt: Kept | null = null
+
 /** The headings of these folders change; the photo selected, if on screen, else the
  * one at the top, stays where it is. */
 function rearrange(list: Section[]) {
+  noticeScroll()
   const at = sel === null ? undefined : findFile(sel)
   let fixed: { path: string; dy: number } | null = null
   if (at && at.sec.state === 'ready') {
     const dy = tileY(at.sec, at.i + at.sec.dirs.length) - scroller.scrollTop
     if (dy + rowH > HDR && dy < scroller.clientHeight) fixed = { path: sel!, dy }
   }
+  if (fixed || (switchAt && !sectionOf(switchAt.path))) switchAt = null
+  // (The first row at least half in view: the one above it is behind the heading.)
+  if (!fixed) switchAt ??= keepAt(HDR + GAP + (rowH - GAP) / 2)
   relayout(() => {
     for (const s of list) {
       dropRendered(s)
       arrange(s)
     }
-  })
+  }, switchAt)
   const now = fixed && findFile(fixed.path)
   if (!fixed || !now) return
   const y = Math.max(0, tileY(now.sec, now.i + now.sec.dirs.length) - fixed.dy)
@@ -337,16 +359,20 @@ function rearrange(list: Section[]) {
 
 /** Lays the list out again (sizes or contents changed, folders added) keeping what
  * is on screen where it is: a folder added or read above does not move the view,
- * nor does a change in the number of columns. */
-function relayout(change?: () => void) {
-  const a = (colDragging && dragAnchor) || keepAt()
+ * nor does a change in the number of columns. `at`: what to keep, if not what is at
+ * the top now. */
+function relayout(change?: () => void, at: Kept | null = null) {
+  noticeScroll()
+  const kept = switchAt // (what is on screen stays: still good after this)
+  const a = (colDragging && dragAnchor) || (at ? { ...at } : keepAt())
   if (colDragging && a) dragAnchor = a
   change?.()
   layout()
   if (a) {
     followPhoto(a)
-    const y = scrollForAnchor(a, sections.map(partOf), tops(), geo())
-    if (y !== null) {
+    const at = scrollForAnchor(a, sections.map(partOf), tops(), geo())
+    if (at !== null) {
+      const y = Math.max(0, at - (a.dy ?? 0))
       // Room below for the screen to stay where it is (it shrinks as it can; once
       // the user has scrolled, it does not grow).
       const t = pinned ? tailFor(y) : Math.min(tail, tailFor(y))
@@ -357,6 +383,8 @@ function relayout(change?: () => void) {
       if (Math.abs(y - scroller.scrollTop) > 0.5) setScroll(y)
     }
   }
+  progTop = scroller.scrollTop // (also where a shorter list put the screen)
+  switchAt = kept
   for (const r of rendered.values()) place(r)
   render()
 }
@@ -729,9 +757,10 @@ function fillBox(el: HTMLDivElement, box: HTMLDivElement, f: FileInfo) {
 const takenReading = new Set<string>()
 
 function dateOf(f: FileInfo): DateLabel {
-  // Capture time not known yet: read for the current folder (datesPending), the
-  // other folders' only once they are the current one (so "…", not "unknown").
-  const notYet = f.taken === null && (datesPending || parentOf(f.path) !== cur)
+  // Capture time not known yet: being read (datesPending), or in another folder,
+  // whose turn comes (so "…", not "unknown").
+  const dir = parentOf(f.path)
+  const notYet = f.taken === null && (dir === cur ? datesPending : !sectionOf(dir)?.looked)
   return dateLabel(f.taken, f.mtime, f.state === 0 || notYet || takenReading.has(f.path))
 }
 
@@ -900,6 +929,7 @@ function render() {
     growSections()
     loadVisible()
     followScroll()
+    fillNext()
   }
   updateEmpty()
 }
@@ -989,6 +1019,7 @@ function resetGrid() {
   rendered.clear()
   lastVisible = ''
   lastShown = ''
+  switchAt = null
   tail = 0
   ends.clear()
   for (const el of seekMarks.values()) el.hidden = true
@@ -997,11 +1028,7 @@ function resetGrid() {
 
 let raf = 0
 scroller.addEventListener('scroll', () => {
-  // Scrolled by the user (not to a position set here): the current folder follows the screen again.
-  if (Math.abs(scroller.scrollTop - progTop) > 1) {
-    pinned = false
-    progTop = scroller.scrollTop
-  }
+  noticeScroll()
   if (!raf) raf = requestAnimationFrame(() => ((raf = 0), render()))
 })
 /** the left column's width is being dragged (the backend hears where we are once, at the end) */
@@ -1138,25 +1165,53 @@ function refreshLabels() {
 }
 
 /** Old thumbnails (from before capture times were kept) get theirs looked up, once
- * the folder's thumbnails are done. Only when the times are shown. */
+ * the current folder's thumbnails are done. Only when the times are shown. The other
+ * folders on screen follow, one after another (a short last folder never becomes the
+ * current one). */
 function maybeFillDates() {
-  if ((labelMode !== 'date' && groupMode === 'folder') || !cur || !gen) return
-  if (!files.some((f) => f.taken === null && f.state !== 0)) return
-  datesPending = true
-  refreshLabels()
-  invoke('fill_dates', { gen, path: cur }).catch(() => {})
+  if (curSec && !(filling?.gen === gen && filling.path === cur)) curSec.toLook = true
+  fillNext()
+}
+/** the folder whose capture times are being looked up */
+let filling: { gen: number; path: string } | null = null
+function fillNext() {
+  if ((labelMode !== 'date' && groupMode === 'folder') || !curSec || !gen) return
+  if (filling) {
+    if (filling.gen === gen) return
+    // (Stopped when the current folder changed: its turn comes again.)
+    const s = sectionOf(filling.path)
+    if (s && s !== curSec) s.toLook = true
+    filling = null
+  }
+  const top = scroller.scrollTop
+  const bottom = top + scroller.clientHeight
+  const wants = (s: Section) => s.toLook && s.state === 'ready' && s.list.some((f) => f.taken === null && f.state !== 0)
+  const s = wants(curSec) ? curSec : sections.find((s) => s !== curSec && s.top <= bottom && s.top + s.height >= top && wants(s))
+  if (!s) return
+  s.toLook = false
+  const mine = (filling = { gen, path: s.path })
+  if (s === curSec) {
+    datesPending = true
+    refreshLabels()
+  }
+  invoke('fill_dates', mine).catch(() => {
+    if (filling === mine) filling = null
+  })
 }
 
-function handleDates(d: { gen: number; items: [string, string][]; done?: boolean }) {
+function handleDates(d: { gen: number; path: string; items: [string, string][]; done?: boolean }) {
+  const s = sectionOf(d.path)
   for (const [path, taken] of d.items) {
-    const i = index.get(path)
-    if (i !== undefined) files[i].taken = taken
+    const i = s?.index.get(path)
+    if (i !== undefined) s!.files[i].taken = taken
   }
   if (d.done) {
-    datesPending = false
-    if (curSec) curSec.looked = true
+    filling = null
+    if (d.path === cur) datesPending = false
+    if (s) s.looked = true
   }
-  if (curSec) datesCame(curSec)
+  if (s) datesCame(s)
+  if (d.done) fillNext()
   refreshLabels()
   preview.refreshMeta()
 }
@@ -1484,7 +1539,7 @@ listen<ListingOut>('listing', (e) => dispatch('listing', e.payload))
 listen<ThumbsOut>('thumbs', (e) => dispatch('thumbs', e.payload))
 listen<{ gen: number; list_ms: number }>('listing-confirmed', (e) => dispatch('confirmed', e.payload))
 listen<{ gen: number; message: string }>('listing-error', (e) => dispatch('error', e.payload))
-listen<{ gen: number; items: [string, string][]; done?: boolean }>('dates', (e) => dispatch('dates', e.payload))
+listen<{ gen: number; path: string; items: [string, string][]; done?: boolean }>('dates', (e) => dispatch('dates', e.payload))
 listen<{ path: string; dirs: string[] }>('subdirs', (e) => tree.setChildren(e.payload.path, e.payload.dirs))
 
 // ------------------------------------------------------------------ folder cache status

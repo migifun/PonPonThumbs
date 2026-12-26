@@ -83,6 +83,13 @@
     dayold: { folders: { old: 50 }, start: 'old', made: 'all', group: 'month', noTaken: true, dates: (f, i) => day(1 + (i % 3), 5) },
     // scrolling through many folders, each of several days
     daychain: { folders: Object.fromEntries(Array.from({ length: 8 }, (_, k) => [`f${k}`, 70])), start: 'f0', made: 'all', group: 'day', dates: (f, i) => day(1 + Number(f[1]), 1 + ((i * 3) % 6)) },
+    // a short last folder (never the current one), its dates not in the cache; or one photo that cannot be read
+    dayshort: { folders: { a: 40, b: 4 }, start: 'a', made: 'all', group: 'day', oldIn: 'b', dates: (f, i) => day(1, f === 'b' ? 3 : 1 + (i % 3)) },
+    daybroken: { folders: { a: 40, b: 4 }, start: 'a', made: 'all', group: 'day', broken: 'b/b-p001.jpg', dates: (f, i) => day(1, 1 + (i % 3)) },
+    // a long folder, nothing selected: headings to and fro
+    dayback: { folders: { a: 60, b: 400 }, start: 'b', made: 'all', dates: (f, i) => (f === 'a' ? day(1, 1) : day(2 + Math.floor(i / 23 / 28), 1 + (Math.floor(i / 23) % 28))) },
+    // the photos of each day far apart in the order of names
+    dayvis: { folders: { big: 300 }, start: 'big', made: 'all', dates: (f, i) => day(8, 1 + ((i * 7) % 10)) },
     // videos: waiting, without a picture, empty
     vids: { folders: { v: 4 }, start: 'v', made: 'all', videos: ['v'], states: [0, 2, 2, 1], sizes: [1000, 1000, 0, 1000] },
   })
@@ -120,9 +127,12 @@
   let offline = c.offline === 'all' ? 'all' : (c.offline || []).map((r) => `${LIB}/${r}`)
   const isOff = (path) => offline === 'all' || offline.some((o) => path === o || path.startsWith(o + '/'))
   const failedReads = []
+  /** old photos whose dates were looked up since (the cache keeps them) */
+  const filled = new Set()
+  const isBroken = (path) => !!c.broken && path === `${LIB}/${c.broken}`
   const copy = (dir) => {
     const l = listings[dir] || { dirs: [], files: [] }
-    return { dirs: [...l.dirs], files: l.files.map((f, i) => ({ ...f, state: c.states ? c.states[i] : madeSet.has(f.path) ? 1 : 0, size: c.sizes ? c.sizes[i] : f.size, taken: madeSet.has(f.path) && !c.noTaken ? takenOf(f.path) : null })) }
+    return { dirs: [...l.dirs], files: l.files.map((f, i) => ({ ...f, state: isBroken(f.path) ? 2 : c.states ? c.states[i] : madeSet.has(f.path) ? 1 : 0, size: c.sizes ? c.sizes[i] : f.size, taken: madeSet.has(f.path) && !c.noTaken && !(c.oldIn && !filled.has(f.path) && f.path.startsWith(`${LIB}/${c.oldIn}/`)) && !isBroken(f.path) ? takenOf(f.path) : null })) }
   }
 
   const calls = []
@@ -238,9 +248,10 @@
           return takenOf(args.path)
         case 'fill_dates': {
           const g = args.gen
-          const items = (listings[args.path]?.files || []).filter((f) => madeSet.has(f.path)).map((f) => [f.path, takenOf(f.path)])
-          setTimeout(() => emit('dates', { gen: g, items: items.slice(0, 20) }), 300)
-          setTimeout(() => emit('dates', { gen: g, items: items.slice(20), done: true }), 600)
+          const items = (listings[args.path]?.files || []).filter((f) => madeSet.has(f.path) && !isBroken(f.path)).map((f) => [f.path, takenOf(f.path)])
+          setTimeout(() => items.forEach((x) => filled.add(x[0])), 300)
+          setTimeout(() => emit('dates', { gen: g, path: args.path, items: items.slice(0, 20) }), 300)
+          setTimeout(() => emit('dates', { gen: g, path: args.path, items: items.slice(20), done: true }), 600)
           return null
         }
         case 'plugin:event|listen':

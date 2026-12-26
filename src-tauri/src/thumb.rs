@@ -359,7 +359,13 @@ fn motion_jpeg(info: &crate::video::VideoInfo, frame: &[u8], max: u32) -> Option
     if !crate::video::is_motion_jpeg(info) {
         return None;
     }
-    let img = jpeg_scaled(frame, max).ok()?;
+    let mut img = jpeg_scaled(frame, max).ok()?;
+    // Interlaced (Motion JPEG-A of old capture devices): the frame is two pictures of
+    // half the height, every other line each. The first one, at its full height.
+    let flat = (img.width() as f64 / img.height() as f64) / (info.width as f64 / info.height.max(1) as f64);
+    if (1.8..2.2).contains(&flat) {
+        img = image::imageops::resize(&img, img.width(), img.height() * 2, image::imageops::FilterType::Triangle);
+    }
     Some(apply_transforms(fit(img, max), &crate::video::frame_transforms(info)))
 }
 
@@ -966,6 +972,30 @@ pub(crate) mod tests {
         let t = [Mirror(1), Rotate(1)];
         assert_eq!(apply_transforms(quad_image(), &remaining_steps(&t, true, true)), quad_image());
         assert_eq!(remaining_steps(&t, false, false), t.to_vec());
+    }
+
+    /// Interlaced Motion JPEG-A: two pictures of half the height in one frame.
+    #[test]
+    fn interlaced_motion_jpeg_has_its_full_height() {
+        let (file, _, _) = crate::video::tests::sample_video(8192, false, false);
+        let moov_at = file.windows(4).position(|w| w == b"moov").unwrap() - 4;
+        let mut info = crate::video::parse_moov(&file[moov_at + 8..]).unwrap();
+        (info.codec, info.width, info.height) = (*b"mjpa", 640, 480);
+        let jpeg = |h: u32| {
+            let img = RgbImage::from_fn(640, h, |x, y| image::Rgb(match (x < 320, y < h / 2) {
+                (true, true) => [255, 0, 0],
+                (false, true) => [0, 0, 255],
+                (true, false) => [0, 255, 0],
+                (false, false) => [255, 255, 0],
+            }));
+            let mut out = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95).encode_image(&img).unwrap();
+            out
+        };
+        for frame in [[jpeg(240), jpeg(240)].concat(), jpeg(480)] {
+            let img = motion_jpeg(&info, &frame, 256).unwrap();
+            assert_eq!((img.dimensions(), quadrants(&img).as_str()), ((256, 192), "rbgy"));
+        }
     }
 
     /// The same, with ImageIO's picture as the reference (macOS): a decoder that

@@ -531,7 +531,6 @@ fn pick(s: &State) -> Option<Slot> {
         if best.map_or(true, |(bp, _)| p < bp) {
             best = Some((p, Slot::Extra(k)));
         }
-        break; // (top first: the first one that can start is the best of them)
     }
     best.map(|(_, slot)| slot)
 }
@@ -1312,6 +1311,10 @@ mod tests {
         sched2.set_extra(gen, vec![("/y".into(), item("/y/v.mov", 10, 1))]);
         assert_eq!(take(&sched2).2.path, "/x/p0.jpg");
         assert_eq!(super::pick(&sched2.inner.state.lock().unwrap()), Some(Slot::Extra(0)));
+        // A folder below that starts with a video: its photos on screen come first.
+        sched2.set_items(gen, vec![]);
+        sched2.set_extra(gen, ["v.mov", "b.jpg", "c.jpg"].map(|n| ("/y".to_string(), item(&format!("/y/{n}"), 10, 1))).into());
+        assert_eq!(super::pick(&sched2.inner.state.lock().unwrap()), Some(Slot::Extra(1)));
         std::fs::remove_dir_all(d).ok();
         std::fs::remove_dir_all(d2).ok();
     }

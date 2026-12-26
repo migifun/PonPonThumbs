@@ -29,6 +29,39 @@ async function wrongRows(p, by = 'day') {
   return { bad, checked, heads: [top, ...rows.filter((r) => r.head && r.y > 0)].map((r) => `${r.head} ${r.folder}`) }
 }
 
+async function shortLast(p, what, days3, unknown) {
+  await sleep(500)
+  await p.wheel(900, 6, 100)
+  await sleep(2500)
+  const s = await p.state()
+  const heads = await p.ev('[...document.querySelectorAll(".sec-head")].filter((e) => e.dataset.folder === "/lib/b").map((e) => e.textContent)')
+  const asked = await p.ev('__rv.calls.filter((c) => c[0] === "fill_dates").map((c) => c[1].path)')
+  const days = heads.filter((h) => h.startsWith('2024年1月')).length
+  return { name: `dates: a short last folder, never the current one: ${what}`, ok: s.path === 'a' && asked.join() === '/lib/b' && !heads.some((h) => h.includes('読んでいます')) && days === days3 && heads.some((h) => h.includes('分からない')) === unknown, detail: JSON.stringify({ path: s.path, asked, heads }) }
+}
+
+async function toAndFro(p, what) {
+  await sleep(500)
+  const go = async (g) => {
+    await p.click(await p.ev(`__rv.groupAt("${g}")`))
+    await sleep(120)
+    return p.state()
+  }
+  const bad = []
+  for (let k = 0; k < 6; k++) {
+    await p.wheel(k === 4 ? -900 : 530, 1, 350)
+    const a = await p.state()
+    // (the first row at least half in view below the heading)
+    const top = (await p.ev('__rv.rows()')).find((r) => r.photos && r.y > -40).photos[0]
+    for (const g of ['day', 'folder', 'day', 'month', 'folder']) {
+      const s = await go(g)
+      if (!s.visibleNames.includes(top)) bad.push(`${top} not on screen by ${g}`)
+      if (g === 'folder' && Math.abs(s.scrollTop - a.scrollTop) > 1) bad.push(`${a.scrollTop} -> ${s.scrollTop}`)
+    }
+  }
+  return { name: `dates: nothing selected, headings to and fro (${what}): the photo on top stays, no drift`, ok: !bad.length, detail: JSON.stringify(bad.slice(0, 5)) }
+}
+
 export const dateCases = {
   async daymix(p) {
     const out = []
@@ -118,6 +151,35 @@ export const dateCases = {
     const w = await wrongRows(p, 'month')
     const asked = await p.ev('__rv.calls.filter((c) => c[0] === "fill_dates").length')
     return [{ name: 'dates: thumbnails from before dates were kept: looked up, then by month', ok: asked === 1 && !w.bad.length && w.checked > 10 && w.heads[0] === '2024年1月 old', detail: JSON.stringify({ asked, bad: w.bad.slice(0, 3), heads: w.heads }) }]
+  },
+
+  // A last folder too short to reach the top of the screen: its dates are read too.
+  async dayshort(p) {
+    return [await shortLast(p, 'its dates are looked up', 1, false)]
+  },
+  async daybroken(p) {
+    return [await shortLast(p, 'a photo without a date to be had does not keep it waiting', 2, true)]
+  },
+
+  // Nothing selected: the photo on top stays on screen, and back in the first order
+  // the screen is where it was, however often the headings change.
+  async dayback(p) {
+    return [await toAndFro(p, 'days in the order of names')]
+  },
+  async dayvis(p) {
+    const out = [await toAndFro(p, 'days mixed')]
+    // The backend counts in the order of the folder, also by day.
+    await p.click(await p.ev('__rv.groupAt("day")'))
+    await p.wheel(500, 2, 60)
+    await sleep(500)
+    const r = await p.ev(`(() => {
+      const box = document.getElementById('scroller').getBoundingClientRect()
+      const n = [...document.querySelectorAll('.tile')].filter((e) => { const b = e.getBoundingClientRect(); return b.bottom > box.top && b.top < box.bottom }).map((e) => Number(/p(\\d+)/.exec(e.dataset.path)[1]))
+      const c = __rv.calls.filter((c) => c[0] === 'set_visible').at(-1)[1]
+      return { want: [Math.min(...n), Math.max(...n)], told: [c.first, c.last] }
+    })()`)
+    out.push({ name: 'dates: by day: the backend is told the photos on screen by their place in the folder', ok: r.want[1] - r.want[0] > 60 && Math.abs(r.want[0] - r.told[0]) <= 10 && Math.abs(r.want[1] - r.told[1]) <= 10, detail: JSON.stringify(r) })
+    return out
   },
 
   // Down through many folders and back up: always on to the next photos, no jump.

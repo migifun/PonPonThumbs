@@ -811,6 +811,9 @@ mod tests {
         // A video stored again with a version keeps it, even without a duration.
         c.put_thumbs(&[row("/v/nodur.MP4", None, None, Some(2))]);
         assert!(kept(&[]).contains(&"/v/nodur.MP4".to_string()));
+        // What the versions before this one could not decode is tried again now.
+        c.put_thumbs(&[row("/v/before.mov", None, Some(5), Some(1))]);
+        assert!(!c.rows_for_dir_with(d, crate::thumb::VIDEO_FRAME_VERSION, &[]).contains_key("/v/before.mov"));
         std::fs::remove_dir_all(dir).ok();
     }
 }
