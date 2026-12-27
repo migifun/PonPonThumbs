@@ -4,8 +4,9 @@
 // user's). The page runs with review.js standing in for the backend.
 // Used by run.mjs; each case runs in a Chrome of its own, all at the same time.
 import { spawn } from 'node:child_process'
-import { readFileSync, existsSync, rmSync } from 'node:fs'
+import { readFileSync, writeFileSync, existsSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
+import { dateCases } from './dates.mjs'
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
@@ -82,6 +83,17 @@ export async function openPage(chrome, profile, url, flags = []) {
         await mouse('mouseWheel', pt.x, pt.y, { deltaX: 0, deltaY: dy })
         await sleep(gap)
       }
+    },
+    key: async (key, code = key) => {
+      await send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, windowsVirtualKeyCode: { ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Escape: 27, Enter: 13 }[key] })
+      await send('Input.dispatchKeyEvent', { type: 'keyUp', key, code })
+    },
+    mouse,
+    /** a picture of the page, if UICHECK_SHOTS names a folder for them */
+    async shot(name) {
+      if (!process.env.UICHECK_SHOTS) return
+      const r = await send('Page.captureScreenshot', { format: 'png' })
+      writeFileSync(join(process.env.UICHECK_SHOTS, `${name}.png`), Buffer.from(r.data, 'base64'))
     },
     close: b.close,
   }
@@ -470,6 +482,7 @@ Object.assign(cases, {
     return [{ name: 'mouse u5: a listing that never comes back does not hold up another folder opened', ok: seen.includes('c/day-3') && seen.includes('c/day-4'), detail: seen.join(' > ') }]
   },
 })
+Object.assign(cases, dateCases)
 const flagsFor = { lastnew: ['--hide-scrollbars'], wiggle: ['--disable-smooth-scrolling'] }
 
 /** Cases timed against the app's own short waits: run on their own, after the

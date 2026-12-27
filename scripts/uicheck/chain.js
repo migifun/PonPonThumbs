@@ -227,7 +227,7 @@
     await wait(300)
     const topName = () => {
       const r = sc().getBoundingClientRect()
-      const ts = [...document.querySelectorAll('.tile:not(.dir)')].filter((e) => e.getBoundingClientRect().bottom > r.top + 31)
+      const ts = [...document.querySelectorAll('.tile:not(.dir)')].filter((e) => e.getBoundingClientRect().bottom > r.top + 47)
       ts.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top || a.getBoundingClientRect().left - b.getBoundingClientRect().left)
       return ts[0]?.dataset.path.split('/').pop()
     }

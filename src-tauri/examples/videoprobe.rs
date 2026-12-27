@@ -1,6 +1,6 @@
 //! Read-only: how many bytes does a video still need?
 //! `cargo run --release --example videoprobe -- <video files...>`
-//! Thumbnails go to /tmp/pv-video-<n>.jpg (never next to the videos).
+//! Thumbnails go to the temp folder, pv-video-<n>.jpg (never next to the videos).
 use app_lib::reader::Source;
 use app_lib::video;
 use std::sync::atomic::AtomicBool;
@@ -18,27 +18,17 @@ fn main() {
             continue;
         };
         let frame = video::read_keyframe(&mut src, &info).unwrap();
-        let mut out = String::new();
-        if let Some(f) = &frame {
-            if let Some(heic) = video::frame_as_heic(&info, f) {
-                #[cfg(target_os = "macos")]
-                match app_lib::imageio::decode_thumbnail(&heic, 256) {
-                    Ok(img) => {
-                        let path = format!("/tmp/pv-video-{n}.jpg");
-                        img.save(&path).ok();
-                        out = format!("thumb {}x{} -> {path}", img.width(), img.height());
-                    }
-                    Err(e) => out = format!("decode failed: {e}"),
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    let _ = (n, &heic);
-                    out = "key frame found (decoding it is macOS-only for now)".into();
-                }
-            } else {
-                out = "no decodable frame (codec not supported)".into();
+        // The same path as the app's thumbnails.
+        let mut src2 = Source::open(std::path::Path::new(&p), Arc::new(AtomicBool::new(false))).unwrap();
+        let out = match app_lib::thumb::video(&mut src2) {
+            Ok((Some(t), _)) => {
+                let path = std::env::temp_dir().join(format!("pv-video-{n}.jpg"));
+                std::fs::write(&path, &t.jpeg).ok();
+                format!("thumb -> {}", path.display())
             }
-        }
+            Ok((None, meta)) => format!("no frame (key frame read: {}, version {})", frame.is_some(), meta.fver),
+            Err(e) => format!("failed: {e}"),
+        };
         println!(
             "{p}: {} {}x{} rot{}{} {:.1}s size={} KB | index read {} KB, total read {} KB in {:?} | kf={:?} | {out}",
             String::from_utf8_lossy(&info.codec),

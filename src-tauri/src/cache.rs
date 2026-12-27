@@ -281,6 +281,14 @@ impl Cache {
         };
     }
 
+    /// The capture times known of a folder's files: (path, taken).
+    pub fn taken_known(&self, dir: &str) -> Vec<(String, String)> {
+        let c = self.read.lock().unwrap();
+        let Ok(mut q) = c.prepare_cached("SELECT path, taken FROM thumbs WHERE dir=?1 AND taken IS NOT NULL") else { return Vec::new() };
+        let rows = q.query_map([dir], |r| Ok((r.get(0)?, r.get(1)?)));
+        rows.map(|r| r.flatten().collect()).unwrap_or_default()
+    }
+
     /// How much of a folder's thumbnails are cached, judged only from the cache
     /// (the folder listing and thumbnails as they were when last seen). Never
     /// touches the folder itself.
@@ -811,6 +819,9 @@ mod tests {
         // A video stored again with a version keeps it, even without a duration.
         c.put_thumbs(&[row("/v/nodur.MP4", None, None, Some(2))]);
         assert!(kept(&[]).contains(&"/v/nodur.MP4".to_string()));
+        // What the versions before this one could not decode is tried again now.
+        c.put_thumbs(&[row("/v/before.mov", None, Some(5), Some(1))]);
+        assert!(!c.rows_for_dir_with(d, crate::thumb::VIDEO_FRAME_VERSION, &[]).contains_key("/v/before.mov"));
         std::fs::remove_dir_all(dir).ok();
     }
 }
