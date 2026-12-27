@@ -88,6 +88,18 @@ pub fn probe(src: &mut Source) -> io::Result<Option<VideoInfo>> {
     Ok(parse_moov(&moov))
 }
 
+/// The identifier a Live Photo's video shares with its photo.
+pub fn live_id(src: &mut Source) -> io::Result<Option<String>> {
+    let Some((start, len)) = find_moov(src)? else { return Ok(None) };
+    if len > MAX_MOOV {
+        return Ok(None); // (hours long: not a Live Photo)
+    }
+    let moov = src.read_range(start, len as usize)?;
+    let metas = [child(&moov, b"meta"), path(&moov, &[b"udta", b"meta"])];
+    let id = metas.into_iter().flatten().find_map(|m| mdta_value(m, b"com.apple.quicktime.content.identifier"));
+    Ok(id.map(|v| String::from_utf8_lossy(v).trim_matches(['\0', ' ']).to_string()).filter(|s| !s.is_empty()))
+}
+
 pub fn parse_moov(moov: &[u8]) -> Option<VideoInfo> {
     let mvhd = child(moov, b"mvhd")?;
     let (timescale, duration) = match mvhd.first()? {

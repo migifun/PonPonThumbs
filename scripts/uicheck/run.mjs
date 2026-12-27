@@ -39,6 +39,12 @@ const types = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/htm
 const server = createServer((req, res) => {
   const url = new URL(req.url, 'http://x')
   if (url.pathname.startsWith('/img/')) {
+    // (a picture asked for with the number of a folder session that is over: refused, as the backend does)
+    const now = /^\/img\/view\/s(\d+)\//.exec(url.pathname)
+    if (now && url.searchParams.get('g') !== now[1]) {
+      res.writeHead(404)
+      return res.end()
+    }
     res.writeHead(200, { 'Content-Type': 'image/png' })
     return res.end(decodeURIComponent(url.pathname).includes('tall') ? tallPng : png)
   }

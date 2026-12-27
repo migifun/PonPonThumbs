@@ -53,6 +53,15 @@
       </div>
     </div>
     <div id="menu" hidden></div>
+    <div id="toast" role="status" hidden><span id="toast-text"></span><button id="toast-do" hidden></button><button id="toast-close" title="閉じる">×</button></div>
+    <div id="ask" hidden>
+      <div id="ask-box" role="alertdialog" aria-modal="true" aria-labelledby="ask-title">
+        <h2 id="ask-title"></h2>
+        <div id="ask-lines"></div>
+        <ul id="ask-files"></ul>
+        <div id="ask-buttons"><button id="ask-no">やめる</button><button id="ask-ok"></button></div>
+      </div>
+    </div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>
