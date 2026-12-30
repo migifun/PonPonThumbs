@@ -29,7 +29,7 @@ pub mod mf;
 
 use cache::{Cache, ThumbState};
 use listing::Listing;
-use ops::{Ops, Outcome, PlanOut, Trouble};
+use ops::{CopyOutcome, CopyPlanOut, Looked, Ops, Outcome, PlanOut, Trouble};
 use scheduler::{Item, Scheduler};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -662,7 +662,35 @@ async fn undo_move(app: AppHandle) -> Result<Done, Trouble> {
     on_own_thread(move || finish(&app, |p| app.state::<AppState>().ops.undo(p))).await.map_err(crashed)?
 }
 
-/// Stops a copy to another drive (nothing is moved then).
+/// A photo picked for the album (see `ops::album`): what belongs to it, and its size.
+#[tauri::command]
+async fn album_look(app: AppHandle, path: String) -> Result<Looked, Trouble> {
+    on_own_thread(move || app.state::<AppState>().ops.look(Path::new(&path))).await.map_err(crashed)?
+}
+
+/// What copying photos of the album (numbers from `album_look`) to `dest` would do.
+#[tauri::command]
+async fn plan_copy(app: AppHandle, ids: Vec<u64>, dest: String) -> Result<CopyPlanOut, Trouble> {
+    on_own_thread(move || app.state::<AppState>().ops.plan_copy(&ids, Path::new(&dest))).await.map_err(crashed)?
+}
+
+/// Copies them. The originals are only read.
+#[tauri::command]
+async fn run_copy(app: AppHandle, id: u64, raws: bool) -> Result<CopyOutcome, Trouble> {
+    on_own_thread(move || {
+        let last = std::cell::Cell::new(None::<std::time::Instant>);
+        app.state::<AppState>().ops.run_copy(id, raws, &|done, total, n, of| {
+            if last.get().is_none_or(|t| t.elapsed().as_millis() >= 100) {
+                last.set(Some(std::time::Instant::now()));
+                let _ = app.emit("copy-progress", serde_json::json!({ "done": done, "total": total, "n": n, "of": of }));
+            }
+        })
+    })
+    .await
+    .map_err(crashed)?
+}
+
+/// Stops a copy (the album's; or one to another drive: nothing is moved then).
 #[tauri::command]
 fn cancel_op(state: State<'_, AppState>) {
     state.ops.cancel();
@@ -902,6 +930,9 @@ pub fn run() {
             run_plan,
             undo_move,
             cancel_op,
+            album_look,
+            plan_copy,
+            run_copy,
             refresh_folder
         ])
         .run(tauri::generate_context!())

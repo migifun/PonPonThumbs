@@ -31,6 +31,8 @@ export type Question = {
   ok: string
   /** red */
   danger: boolean
+  /** nothing to decide: one button, with this text */
+  only?: string
   /** something to tick (never ticked beforehand), and what it is about */
   choice?: { text: string; note: string; files: string[]; off: boolean }
 }
@@ -127,7 +129,11 @@ export function troubleText(t: Trouble): string {
     case 'kind':
       return '写真と動画だけを操作できます。'
     case 'busy':
-      return 'ほかの移動か削除が終わるまでお待ちください。'
+      return 'ほかの移動・削除・コピーが終わるまでお待ちください。'
+    case 'full':
+      return '移動先の空きが足りません。'
+    case 'too-big':
+      return `${n}は、移動先のディスクには大きすぎます。`
     case 'expired':
       return '確認した内容が古くなりました。もう一度やり直してください。'
     case 'no-bin':

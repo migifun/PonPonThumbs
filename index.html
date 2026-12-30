@@ -40,6 +40,13 @@
         </header>
         <div id="notice" hidden><span id="notice-text"></span><span id="notice-links"></span><button id="notice-close" title="閉じる">閉じる</button></div>
         <div id="scroller" tabindex="0"><div id="sticky" hidden></div><div id="spacer"></div><div id="empty"></div></div>
+        <section id="album" class="none" aria-label="一時アルバム">
+          <div id="al-head"><b>一時アルバム</b><span id="al-count"></span></div>
+          <div id="al-hint">写真の右上の丸を押すと、ここにたまります。フォルダを移っても残り、「ダウンロード」でまとめてコピーできます。</div>
+          <div id="al-strip"></div>
+          <div id="al-do"><button id="al-save" title="コピー先のフォルダを選んで、アルバムの写真をコピーする（元の写真はそのまま）">ダウンロード…</button><button id="al-clear" title="アルバムから全部外す（写真のファイルはそのまま）">全部空にする</button></div>
+          <div id="al-run" hidden><div id="al-text" role="status"></div><div id="al-bar"><i></i></div><button id="al-stop">やめる</button></div>
+        </section>
       </main>
     </div>
     <div id="viewer" hidden>
@@ -49,6 +56,7 @@
       <div id="vw-bar">
         <div id="vw-info"><span id="vw-name"></span><span id="vw-date"></span></div>
         <span id="vw-count"></span>
+        <button id="vw-pick" aria-pressed="false"></button>
         <button id="vw-os" title="OSの標準のアプリで開く">OSのアプリで開く</button>
         <button id="vw-close" title="閉じる（Esc）">×</button>
       </div>

@@ -6,10 +6,10 @@ use std::cell::Cell;
 
 const ID: &str = "6F1E8F2C-0000-4000-8000-0123456789AB";
 
-struct D {
-    base: PathBuf,
-    root: PathBuf,
-    ops: Ops,
+pub(super) struct D {
+    pub base: PathBuf,
+    pub root: PathBuf,
+    pub ops: Ops,
 }
 impl Drop for D {
     fn drop(&mut self) {
@@ -17,10 +17,10 @@ impl Drop for D {
     }
 }
 impl D {
-    fn p(&self, s: &str) -> PathBuf {
+    pub fn p(&self, s: &str) -> PathBuf {
         s.split('/').fold(self.root.clone(), |p, x| p.join(x))
     }
-    fn has(&self, s: &str) -> bool {
+    pub fn has(&self, s: &str) -> bool {
         self.p(s).exists()
     }
     fn plan_move(&self, a: &str, b: &str) -> Result<PlanOut, Trouble> {
@@ -31,7 +31,7 @@ impl D {
     }
 }
 /// root/{a,b}: a/L.JPG + L.MOV + L.AAE (a Live Photo), a/one.jpg. Next to root: "out".
-fn setup() -> D {
+pub(super) fn setup() -> D {
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let base = std::env::temp_dir().join(format!("ppt-ops-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
     let root = base.join("photos");
@@ -47,7 +47,7 @@ fn setup() -> D {
     ops.set_root(&root);
     D { base, root, ops }
 }
-fn code<T: std::fmt::Debug>(r: Result<T, Trouble>) -> &'static str {
+pub(super) fn code<T: std::fmt::Debug>(r: Result<T, Trouble>) -> &'static str {
     r.unwrap_err().code
 }
 

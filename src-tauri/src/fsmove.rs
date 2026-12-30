@@ -13,6 +13,8 @@
 //! - Another drive: copied under a temporary name, read back and compared byte by
 //!   byte, given its name (as above), and only then is the original removed.
 //!
+//! Copying (`copy_new`) is the same as moving to another drive, without the last step.
+//!
 //! Anything half done is written down first (`Journal`), so what a crash or a pulled
 //! cable leaves behind is cleaned up later, and nothing else ever is.
 
@@ -48,6 +50,10 @@ pub enum Fail {
     Exists(PathBuf),
     /// The copy is not the same as the original.
     Differs(PathBuf),
+    /// No space left (or the quota is used up).
+    Full(PathBuf),
+    /// Larger than a file can be on that drive (FAT: 4 GB).
+    TooBig(PathBuf),
     Cancelled,
     Io(PathBuf, String),
 }
@@ -55,6 +61,9 @@ pub enum Fail {
 fn io_fail(p: &Path, e: io::Error) -> Fail {
     if e.kind() == io::ErrorKind::Interrupted {
         return Fail::Cancelled;
+    }
+    if matches!(e.kind(), io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded) {
+        return Fail::Full(p.to_path_buf());
     }
     Fail::Io(p.to_path_buf(), e.to_string())
 }
@@ -205,7 +214,7 @@ impl Journal {
     }
 }
 
-fn is_temp(p: &Path) -> bool {
+pub fn is_temp(p: &Path) -> bool {
     p.file_name().is_some_and(|n| {
         let n = n.to_string_lossy();
         n.starts_with(TEMP_PREFIX) && n.ends_with(TEMP_SUFFIX)
@@ -390,6 +399,34 @@ fn fill(f: &mut File, buf: &mut [u8]) -> io::Result<usize> {
 /// File times on simple drives are kept in steps (FAT: 2 seconds).
 const TIME_STEP_MS: i64 = 2000;
 
+/// Reads both from their drives: how many bytes they have, if they are the same.
+pub fn equal(k: usize, one: &Path, other: &Path, w: &dyn Watch) -> Result<Option<u64>, Fail> {
+    let (err_a, err_b) = (|e| io_fail(one, e), |e| io_fail(other, e));
+    let mut a = File::open(one).map_err(err_a)?;
+    let mut b = File::open(other).map_err(err_b)?;
+    sys::uncached(&a);
+    sys::uncached(&b);
+    let (mut x_buf, mut y_buf) = (vec![0u8; CHUNK], vec![0u8; CHUNK]);
+    let mut n = 0u64;
+    loop {
+        w.at(Step::Compare(k, n)).map_err(err_b)?;
+        let x = fill(&mut a, &mut x_buf).map_err(err_a)?;
+        let y = fill(&mut b, &mut y_buf).map_err(err_b)?;
+        if x_buf[..x] != y_buf[..y] {
+            return Ok(None);
+        }
+        n += x as u64;
+        if x == 0 {
+            return Ok(Some(n));
+        }
+    }
+}
+
+/// As good as the same date, on whatever drive.
+pub fn same_time(a: Stamp, b: Stamp) -> bool {
+    (a.mtime - b.mtime).abs() <= TIME_STEP_MS
+}
+
 /// Copies `it` to `temp`, compares, and gives the copy the original's times.
 fn copy_checked(k: usize, it: &Item, temp: &Path, w: &dyn Watch) -> Result<Stamp, Fail> {
     let src_err = |e| io_fail(&it.from, e);
@@ -413,7 +450,10 @@ fn copy_checked(k: usize, it: &Item, temp: &Path, w: &dyn Watch) -> Result<Stamp
         if got == 0 {
             break;
         }
-        dst.write_all(&buf[..got]).map_err(dst_err)?;
+        dst.write_all(&buf[..got]).map_err(|e| match e.kind() {
+            io::ErrorKind::FileTooLarge => Fail::TooBig(it.from.clone()),
+            _ => dst_err(e),
+        })?;
         n += got as u64;
     }
     sys::extras(&src, &dst);
@@ -423,24 +463,7 @@ fn copy_checked(k: usize, it: &Item, temp: &Path, w: &dyn Watch) -> Result<Stamp
     drop(src);
 
     // Both read again, from the drives.
-    let mut a = File::open(&it.from).map_err(src_err)?;
-    let mut b = File::open(temp).map_err(dst_err)?;
-    sys::uncached(&a);
-    sys::uncached(&b);
-    let mut other = vec![0u8; CHUNK];
-    let mut n = 0u64;
-    loop {
-        w.at(Step::Compare(k, n)).map_err(dst_err)?;
-        let x = fill(&mut a, &mut buf).map_err(src_err)?;
-        let y = fill(&mut b, &mut other).map_err(dst_err)?;
-        if buf[..x] != other[..y] {
-            return Err(Fail::Differs(it.from.clone()));
-        }
-        n += x as u64;
-        if x == 0 {
-            break;
-        }
-    }
+    let Some(n) = equal(k, &it.from, temp, w)? else { return Err(Fail::Differs(it.from.clone())) };
     if n != it.stamp.size {
         return Err(Fail::Changed(it.from.clone()));
     }
@@ -509,7 +532,84 @@ fn take_back(items: &[Item], n: usize, why: Fail, j: &Journal, w: &dyn Watch) ->
     }
 }
 
+/// Copies all of `items`, or none; the originals are only read. Whole, compared, with
+/// their dates, and never over a file that is there. `Err`: `Unchanged` (nothing was
+/// left at the destination), or `Split` (copies that stay because their original went
+/// away meanwhile).
+pub fn copy_new(items: &[Item], j: &Journal, w: &dyn Watch) -> Result<Vec<Stamp>, Moved> {
+    for it in items {
+        same(&it.from, it.stamp).and_then(|_| free(&it.to)).map_err(Moved::Unchanged)?;
+    }
+    let stamps = copies(items, j, w)?;
+    for it in items {
+        lock_as_original(it);
+    }
+    Ok(stamps)
+}
+
+/// Read-only as the original is.
+fn lock_as_original(it: &Item) {
+    if std::fs::metadata(&it.from).is_ok_and(|m| m.permissions().readonly()) {
+        lock(&it.to);
+    }
+}
+fn lock(p: &Path) {
+    if let Ok(m) = std::fs::metadata(p) {
+        let mut r = m.permissions();
+        r.set_readonly(true);
+        let _ = std::fs::set_permissions(p, r);
+    }
+}
+
 fn copy_all(items: &[Item], j: &Journal, w: &dyn Watch) -> Moved {
+    let stamps = match copies(items, j, w) {
+        Ok(s) => s,
+        Err(m) => return m,
+    };
+    // 3. The originals go, now that every copy is in place.
+    let mut left = Vec::new();
+    let mut why = None;
+    for (k, it) in items.iter().enumerate() {
+        let locked = std::fs::metadata(&it.from).is_ok_and(|m| m.permissions().readonly());
+        let r = w.at(Step::Unlink(k)).map_err(|e| io_fail(&it.from, e)).and_then(|_| match same(&it.from, it.stamp) {
+            Err(Fail::Gone(_)) => Ok(()),
+            Err(e) => Err(e),
+            // (The copy must still be there, too.)
+            Ok(()) => same(&it.to, stamps[k]).and_then(|_| match std::fs::remove_file(&it.from) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(io_fail(&it.from, e)),
+                _ => Ok(()),
+            }),
+        });
+        let Err(e) = r else {
+            // Read-only as the original was. (Last: until now it may have to be removed.)
+            if locked {
+                lock(&it.to);
+            }
+            continue;
+        };
+        // None removed yet: undone as a whole, if the originals are surely there.
+        if k == 0 && items.iter().all(|it| stamp(&it.from).is_ok()) {
+            let copies = items.iter().zip(&stamps);
+            if copies.filter(|(it, s)| !remove_if(&it.to, |now| now == *s)).count() == 0 {
+                return Moved::Unchanged(e);
+            }
+        }
+        left.push(k);
+        why.get_or_insert(e);
+        if k == 0 {
+            // (the originals stay together)
+            left = (0..items.len()).filter(|&k| !surely_gone(&items[k].from)).collect();
+            break;
+        }
+    }
+    match why {
+        None => Moved::Done(stamps),
+        Some(e) => Moved::AlsoAtSource(stamps, left, e),
+    }
+}
+
+/// The copies, at their places; the originals untouched.
+fn copies(items: &[Item], j: &Journal, w: &dyn Watch) -> Result<Vec<Stamp>, Moved> {
     // 1. Whole, compared copies of all of them, under temporary names.
     let mut temps: Vec<(Left, PathBuf, Stamp)> = Vec::new();
     let drop_temps = |temps: &[(Left, PathBuf, Stamp)]| {
@@ -524,13 +624,13 @@ fn copy_all(items: &[Item], j: &Journal, w: &dyn Watch) -> Moved {
         let l = Left::Temp(temp.clone());
         if let Err(e) = j.add(l.clone()) {
             drop_temps(&temps);
-            return Moved::Unchanged(io_fail(&temp, e));
+            return Err(Moved::Unchanged(io_fail(&temp, e)));
         }
         let r = copy_checked(k, it, &temp, w);
         temps.push((l, temp, *r.as_ref().unwrap_or(&it.stamp)));
         if let Err(e) = r {
             drop_temps(&temps);
-            return Moved::Unchanged(e);
+            return Err(Moved::Unchanged(e));
         }
     }
     // 2. Their names. The originals are still all there.
@@ -569,66 +669,52 @@ fn copy_all(items: &[Item], j: &Journal, w: &dyn Watch) -> Moved {
                     j.done(&temps[k].0);
                     stamps.push(temps[k].2);
                     drop_temps(&temps[k + 1..]);
-                    return unpublish(&stamps, e);
+                    return Err(unpublish(&stamps, e));
                 }
             },
             Renamed::OtherDrive => Fail::Io(it.to.clone(), "other drive".into()),
             Renamed::Fail(e) => e,
         };
         drop_temps(&temps);
-        return unpublish(&stamps, why);
+        return Err(unpublish(&stamps, why));
     }
     for it in items {
         sys::sync_dir(it.to.parent());
     }
-    // 3. The originals go, now that every copy is in place.
-    let mut left = Vec::new();
-    let mut why = None;
-    for (k, it) in items.iter().enumerate() {
-        let locked = std::fs::metadata(&it.from).is_ok_and(|m| m.permissions().readonly());
-        let r = w.at(Step::Unlink(k)).map_err(|e| io_fail(&it.from, e)).and_then(|_| match same(&it.from, it.stamp) {
-            Err(Fail::Gone(_)) => Ok(()),
-            Err(e) => Err(e),
-            // (The copy must still be there, too.)
-            Ok(()) => same(&it.to, stamps[k]).and_then(|_| match std::fs::remove_file(&it.from) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(io_fail(&it.from, e)),
-                _ => Ok(()),
-            }),
-        });
-        let Err(e) = r else {
-            // Read-only as the original was. (Last: until now it may have to be removed.)
-            if let (true, Ok(m)) = (locked, std::fs::metadata(&it.to)) {
-                let mut p = m.permissions();
-                p.set_readonly(true);
-                let _ = std::fs::set_permissions(&it.to, p);
-            }
-            continue;
-        };
-        // None removed yet: undone as a whole, if the originals are surely there.
-        if k == 0 && items.iter().all(|it| stamp(&it.from).is_ok()) {
-            let copies = items.iter().zip(&stamps);
-            if copies.filter(|(it, s)| !remove_if(&it.to, |now| now == *s)).count() == 0 {
-                return Moved::Unchanged(e);
-            }
-        }
-        left.push(k);
-        why.get_or_insert(e);
-        if k == 0 {
-            // (the originals stay together)
-            left = (0..items.len()).filter(|&k| !surely_gone(&items[k].from)).collect();
-            break;
-        }
-    }
-    match why {
-        None => Moved::Done(stamps),
-        Some(e) => Moved::AlsoAtSource(stamps, left, e),
-    }
+    Ok(stamps)
 }
 
 // ---------------------------------------------------------------- system calls
 
+/// Free space on the drive of this folder, for this user. None: not known.
+pub fn free_space(dir: &Path) -> Option<u64> {
+    sys::free_space(dir)
+}
+
 mod sys {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    pub fn free_space(dir: &Path) -> Option<u64> {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+        let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+        (unsafe { libc::statfs(c.as_ptr(), &mut fs) } == 0).then(|| fs.f_bavail.saturating_mul(fs.f_bsize as u64))
+    }
+    #[cfg(windows)]
+    pub fn free_space(dir: &Path) -> Option<u64> {
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        // (a share has to end in a backslash)
+        let w = crate::trash::wide(&dir.join(""));
+        let mut free = 0u64;
+        unsafe { GetDiskFreeSpaceExW(PCWSTR(w.as_ptr()), Some(&mut free), None, None) }.ok()?;
+        Some(free)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    pub fn free_space(_: &Path) -> Option<u64> {
+        None
+    }
 
     pub enum No {
         Exists,
