@@ -159,15 +159,18 @@ impl Cache {
     }
 
     pub fn put_listing(&self, dir: &str, l: &Listing) {
+        self.put_json(dir, &serde_json::to_string(l).unwrap_or_default());
+    }
+
+    pub(crate) fn put_json(&self, dir: &str, json: &str) {
         let mut c = self.write.lock().unwrap();
-        let json = serde_json::to_string(l).unwrap_or_default();
         let old: i64 = c
             .query_row("SELECT bytes FROM dirs WHERE path=?", [dir], |r| r.get(0))
             .optional()
             .ok()
             .flatten()
             .unwrap_or(0);
-        let bytes = listing_bytes(dir, &json);
+        let bytes = listing_bytes(dir, json);
         if c
             .execute(
                 "INSERT INTO dirs(path,data,atime,bytes) VALUES(?,?,?,?)
@@ -295,6 +298,8 @@ impl Cache {
     pub fn folder_status(&self, dir: &str, raw: bool) -> FolderStatus {
         match self.get_listing(dir) {
             None => FolderStatus::None,
+            // (An older version did not look for all the files that count now.)
+            Some(l) if l.files.is_empty() && !l.complete() => FolderStatus::None,
             Some(l) => folder_status_of(dir, &l, &self.rows_for_dir(dir), raw),
         }
     }
@@ -573,7 +578,7 @@ mod tests {
         let dir = tmp("clear");
         let c = Cache::open(&dir).unwrap();
         c.put_thumbs(&[NewThumb { path: "/x/a.jpg", dir: "/x", size: 1, mtime: 1, jpeg: Some(b"abc"), dur: None, fver: None, taken: None }]);
-        c.put_listing("/x", &Listing { dirs: vec!["sub".into()], files: vec![] });
+        c.put_listing("/x", &Listing { dirs: vec!["sub".into()], files: vec![], ..Default::default() });
         assert!(c.total_bytes() > 0);
         c.clear();
         assert_eq!(c.total_bytes(), 0);
@@ -608,7 +613,7 @@ mod tests {
             // Make older folders look older.
             c.put_thumbs(&rows);
             c.write.lock().unwrap().execute("UPDATE thumbs SET atime=? WHERE dir=?", params![folder, d]).unwrap();
-            c.put_listing(&d, &Listing { dirs: vec![], files: vec![] });
+            c.put_listing(&d, &Listing { dirs: vec![], files: vec![], ..Default::default() });
         }
         assert!(c.total_bytes() <= limit, "{} > {limit}", c.total_bytes());
         assert_eq!(c.total_bytes(), exact_total(&c));
@@ -635,7 +640,7 @@ mod tests {
                             .collect();
                         c.put_thumbs(&rows);
                         if round % 7 == 0 {
-                            c.put_listing(&d, &Listing { dirs: vec![format!("r{round}")], files: vec![] });
+                            c.put_listing(&d, &Listing { dirs: vec![format!("r{round}")], files: vec![], ..Default::default() });
                         }
                         let _ = c.states_for_dir(&d);
                         let _ = c.get_thumb(&paths[0]);
@@ -711,6 +716,7 @@ mod tests {
         let l = Listing {
             dirs: vec!["旅行".into()],
             files: vec![crate::listing::FileEntry { name: "写真_一枚目.jpg".into(), size: Some(1), mtime: Some(1) }],
+            ..Default::default()
         };
         for _ in 0..5 {
             c.put_listing("/写真/アルバム", &l);
@@ -792,7 +798,7 @@ mod tests {
         let d = "/nowhere/写真";
         assert_eq!(c.folder_status(d, true), FolderStatus::None, "never opened");
         let e = |n: &str, s: Option<u64>| FileEntry { name: n.into(), size: s, mtime: s.map(|s| s as i64) };
-        let mut l = Listing { dirs: vec!["sub".into()], files: vec![e("a.jpg", Some(1)), e("b.jpg", None), e("c.png", Some(3))] };
+        let mut l = Listing { dirs: vec!["sub".into()], files: vec![e("a.jpg", Some(1)), e("b.jpg", None), e("c.png", Some(3))], ..Default::default() };
         c.put_listing(d, &l);
         assert_eq!(c.folder_status(d, true), FolderStatus::None, "nothing cached yet");
         let p = |n: &str| Path::new(d).join(n).to_string_lossy().into_owned();
@@ -817,17 +823,17 @@ mod tests {
         assert_eq!(c.folder_status(d, true), FolderStatus::Full);
         // ...so a folder of only such files has no mark, even with no thumbnail at all
         // (also what HEIC-only folders look like on Windows).
-        let only = Listing { dirs: vec![], files: vec![e("huge.png", huge), e("huge2.tif", huge)] };
+        let only = Listing { dirs: vec![], files: vec![e("huge.png", huge), e("huge2.tif", huge)], ..Default::default() };
         c.put_listing("/nowhere/only-huge", &only);
         assert_eq!(c.folder_status("/nowhere/only-huge", true), FolderStatus::Empty);
-        let mixed = Listing { dirs: vec![], files: vec![e("huge.png", huge), e("new.jpg", Some(1))] };
+        let mixed = Listing { dirs: vec![], files: vec![e("huge.png", huge), e("new.jpg", Some(1))], ..Default::default() };
         c.put_listing("/nowhere/mixed", &mixed);
         assert_eq!(c.folder_status("/nowhere/mixed", true), FolderStatus::None, "no thumbnail yet: not partial");
         // Evicted / cleared thumbnails: back to "none".
         c.clear();
         c.put_listing(d, &l);
         assert_eq!(c.folder_status(d, true), FolderStatus::None);
-        c.put_listing("/nowhere/empty", &Listing { dirs: vec!["x".into()], files: vec![] });
+        c.put_listing("/nowhere/empty", &Listing { dirs: vec!["x".into()], files: vec![], ..Default::default() });
         assert_eq!(c.folder_status("/nowhere/empty", true), FolderStatus::Empty);
         assert_eq!(serde_json::to_string(&FolderStatus::Partial).unwrap(), "\"partial\"");
         std::fs::remove_dir_all(dir).ok();

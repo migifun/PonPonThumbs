@@ -55,12 +55,16 @@ pub fn unit_of(path: &Path) -> Result<Unit, Fail> {
     };
     let dir = path.parent().ok_or_else(|| Fail::Gone(path.to_path_buf()))?;
     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    let mut near = Vec::new();
+    let (mut near, mut odd) = (Vec::new(), Vec::new());
     for e in std::fs::read_dir(dir).map_err(|e| fail(dir, e))? {
-        let n = e.map_err(|e| fail(dir, e))?.file_name();
-        let n = n.to_string_lossy();
+        let e = e.map_err(|e| fail(dir, e))?;
+        let n = e.file_name().to_string_lossy().into_owned();
         if stem(&n) == stem(&name) && !n.starts_with('.') {
-            near.push(n.into_owned());
+            // A folder or a link called like a video, edits or a RAW file goes with nothing.
+            // (One called like a photo still makes it unclear whose the others are.)
+            let photo = !n.to_lowercase().ends_with(".aae") && !matches!(image_kind(&n), Some(Kind::Video | Kind::Raw));
+            let file = photo || n == name || e.file_type().map_or(true, |t| t.is_file());
+            if file { &mut near } else { &mut odd }.push(n);
         }
     }
     near.sort();
@@ -85,7 +89,7 @@ pub fn unit_of(path: &Path) -> Result<Unit, Fail> {
         if let ([e], true) = (&edits[..], photos.is_empty() && videos.is_empty() && near.iter().filter(|n| is_raw(n)).count() == 1) {
             files.push((dir.join(e), Role::Edits));
         }
-        let left = near.iter().filter(|n| !files.iter().any(|f| f.0 == dir.join(n))).cloned().collect();
+        let left = near.iter().filter(|n| !files.iter().any(|f| f.0 == dir.join(n))).chain(&odd).cloned().collect();
         return Ok(Unit { files, left, raws: vec![] });
     }
     let mut names: Vec<(String, Role)> = vec![(name.clone(), if is_video(&name) { Role::Video } else { Role::Photo })];
@@ -102,7 +106,8 @@ pub fn unit_of(path: &Path) -> Result<Unit, Fail> {
     }
     let has_photo = names[0].1 == Role::Photo;
     // (A film of the same name says nothing about whose the RAW file is.)
-    let (raws, left) = near.iter().filter(|n| !names.iter().any(|x| x.0 == **n)).cloned().partition(|n| has_photo && is_raw(n));
+    let (raws, mut left): (Vec<_>, Vec<_>) = near.iter().filter(|n| !names.iter().any(|x| x.0 == **n)).cloned().partition(|n| has_photo && is_raw(n));
+    left.append(&mut odd);
     Ok(Unit { files: names.into_iter().map(|(n, r)| (dir.join(n), r)).collect(), left, raws })
 }
 

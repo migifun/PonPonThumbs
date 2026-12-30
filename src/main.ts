@@ -1139,7 +1139,8 @@ function openItem(f: FileInfo) {
   else viewer.open(f.path)
 }
 
-function select(path: string | null, scroll = false) {
+/** gone: the photo selected before does not exist any more (its picture must not stay). */
+function select(path: string | null, scroll = false, gone = false) {
   if (path === sel) {
     if (scroll && path) ensureVisible(path)
     return
@@ -1155,14 +1156,16 @@ function select(path: string | null, scroll = false) {
   if (scroll) ensureVisible(path!)
   if (at.sec !== curSec) {
     // A photo of a folder before or after: the backend moves to that folder first
-    // (pictures are only read from the current folder).
-    preview.show(null)
-    switchCurrent(at.sec, { pin: true }).then(() => {
+    // (pictures are only read from the current folder). The picture before stays
+    // meanwhile, like within a folder.
+    const moved = switchCurrent(at.sec, { pin: true })
+    preview.show(at.sec.files[at.i], gone)
+    moved.then(() => {
       if (sel === path && curSec === at.sec) preview.show(fileOf(path) ?? null)
     })
     return
   }
-  preview.show(at.sec.files[at.i])
+  preview.show(at.sec.files[at.i], gone)
 }
 
 /** Scrolls just enough for the selected tile to be fully on screen (below the heading on top). */
@@ -1388,7 +1391,8 @@ function applyListing(l: ListingOut) {
     if (index.has(sel)) preview.show(fileOf(sel)!)
     else {
       sel = null
-      preview.show(null)
+      // (Deleted or moved: the one after it is selected next, without an empty box between.)
+      if (!nextComes) preview.show(null)
     }
   }
   maybeFillDates()
@@ -1809,6 +1813,7 @@ document.addEventListener('keydown', (e) => {
     hideMenu()
     return
   }
+  if (e.key.startsWith('Arrow')) hideMenu() // (it is about the photo it was opened for)
   if (viewer.isOpen()) {
     viewer.key(e)
     return
@@ -1908,7 +1913,12 @@ const pictureEnv = {
 function neighbours(list: FileInfo[], f: FileInfo, way: number): FileInfo[] {
   if (parentOf(f.path) !== cur) return []
   const i = list.findIndex((x) => x.path === f.path)
-  return i < 0 ? [] : [list[i + way], list[i - way]].filter((x) => !!x)
+  if (i < 0) return []
+  const near = [list[i + way], list[i - way]]
+  // It may be deleted or moved now, with what has the same name: the one after these too.
+  const stem = (x: FileInfo) => x.name.replace(/\.[^.]*$/, '')
+  if (opBusy) near.unshift(list.slice(i + 1).find((x) => stem(x) !== stem(f))!)
+  return [...new Set(near.filter((x) => !!x))]
 }
 
 const preview = new (class {
@@ -1925,7 +1935,7 @@ const preview = new (class {
       ...pictureEnv,
       need: () => neededPx(this.box.clientWidth, this.box.clientHeight, 2048),
       // (Only once the folder's thumbnails are done: they come first.)
-      ahead: (f) => (viewer.isOpen() || files.some((x) => x.state === 0) ? [] : neighbours(files, f, this.way)),
+      ahead: (f) => (viewer.isOpen() || (!opBusy && files.some((x) => x.state === 0)) ? [] : neighbours(files, f, this.way)),
       failed: (f) => (f.video ? '▶ この動画の絵は出せません' : 'この写真は表示できません'),
       mark: (f) => {
         if (f.raw) return rawBadge()
@@ -1939,8 +1949,11 @@ const preview = new (class {
     true,
   )
 
-  show(f: FileInfo | null) {
-    if (f && this.f && f.path !== this.f.path) this.way = (index.get(f.path) ?? 0) < (index.get(this.f.path) ?? 0) ? -1 : 1
+  show(f: FileInfo | null, gone = false) {
+    if (f && this.f && f.path !== this.f.path) {
+      const [a, b] = [findFile(this.f.path), findFile(f.path)]
+      if (a && b) this.way = (sections.indexOf(b.sec) - sections.indexOf(a.sec) || b.i - a.i) < 0 ? -1 : 1
+    }
     this.f = f
     // Before the text: an unread capture time shows "reading", not "could not read".
     if (f) readTaken(f)
@@ -1950,8 +1963,11 @@ const preview = new (class {
       e.id = 'pv-empty'
       e.textContent = '写真を選ぶとここに表示します'
       this.pic.clear(e)
-    } else if (!viewer.isOpen()) this.pic.show(f)
-    else this.pic.f = f // (read when the large view is closed)
+    } else if (!viewer.isOpen()) this.pic.show(f, gone)
+    else {
+      this.pic.f = f // (read when the large view is closed)
+      if (gone) this.pic.face()
+    }
   }
 
   /** The selected file's data changed (thumbnail made, size learned). */
@@ -2145,19 +2161,23 @@ const preview = new (class {
     t = window.setTimeout(() => preview.resized(), 300)
   })
 }
+/** Something is done with the photo seen in the preview or the large view: on a slow
+ * drive that may still be the one before. The one meant is put on screen first. */
+async function withFace(pic: PictureBox<FileInfo>, run: (f: FileInfo) => void) {
+  const f = pic.f
+  if (!f) return
+  await pic.face()
+  if (pic.f?.path === f.path) run(pic.f)
+}
 $('preview').addEventListener('dblclick', () => {
-  const f = preview.f
-  if (f) openItem(f)
+  withFace(preview.pic, openItem)
 })
 $('preview').addEventListener('contextmenu', (e) => {
   e.preventDefault()
-  if (preview.f) showMenu(e.clientX, e.clientY, preview.f)
+  withFace(preview.pic, (f) => showMenu(e.clientX, e.clientY, f))
 })
 
 // ------------------------------------------------------------------ large view
-
-/** Longest the list stays on screen while the large view opens. */
-const OPEN_MS = 150
 
 const viewer = new (class {
   el = $<HTMLDivElement>('viewer')
@@ -2171,16 +2191,17 @@ const viewer = new (class {
     {
       ...pictureEnv,
       need: () => neededPx(this.stage.clientWidth, this.stage.clientHeight, 4096),
-      ahead: (f) => (this.isOpen() ? neighbours(files.filter((x) => !x.video), f, this.way) : []),
+      // (While thumbnails are still made, only the one that comes next.)
+      ahead: (f) => (this.isOpen() ? neighbours(files.filter((x) => !x.video), f, this.way).slice(0, opBusy || !files.some((x) => x.state === 0) ? 3 : 1) : []),
+      name: (f) => f.name,
       failed: () => 'この写真は表示できません（「OSのアプリで開く」で開けることがあります）',
       shown: () => this.seen(),
     },
     false,
   )
 
-  openTimer = 0
+  /** Its first picture is there: the large view takes the place of the list. */
   seen() {
-    clearTimeout(this.openTimer)
     this.el.classList.remove('opening')
   }
 
@@ -2225,19 +2246,23 @@ const viewer = new (class {
     return seek(d, true)
   }
 
+  /** Opened, but its first picture is not there yet: the list is still seen. */
+  opening() {
+    return this.isOpen() && this.el.classList.contains('opening')
+  }
+
   open(path: string) {
+    if (!findFile(path)) return
     hideMenu()
     preview.pause()
-    // (The list stays on screen until the picture is there, for a moment at most: not
-    // black first and then the photo.)
+    // The list stays on screen until the picture is there, however long that takes (a
+    // small note says so): never black first and then the photo.
     this.el.classList.add('opening')
-    clearTimeout(this.openTimer)
-    this.openTimer = window.setTimeout(() => this.seen(), OPEN_MS)
     this.el.hidden = false
     this.go(path)
   }
 
-  go(path: string) {
+  go(path: string, gone = false) {
     const at = findFile(path)
     if (!at) return
     const f = at.sec.files[at.i]
@@ -2259,14 +2284,15 @@ const viewer = new (class {
       // On into the next folder: the backend moves there first (pictures are only
       // read from the current folder). Also for the next photo while it is moving:
       // asked for now, its picture would be refused.
-      this.pic.cancel()
-      this.pic.dropNear()
-      switchCurrent(at.sec, { pin: true }).then(() => this.isOpen() && this.path === path && curSec === at.sec && this.go(path))
+      // (It waits for that by itself, see `busy`.)
+      const moved = switchCurrent(at.sec, { pin: true })
+      this.pic.show(f, gone)
+      moved.then(() => this.isOpen() && this.path === path && curSec === at.sec && this.go(path))
       return
     }
     readTaken(f)
     this.refreshMeta()
-    this.pic.show(f)
+    this.pic.show(f, gone)
   }
 
   step(d: number, again = true) {
@@ -2322,18 +2348,22 @@ $('vw-close').addEventListener('click', () => viewer.close())
 $('vw-prev').addEventListener('click', () => viewer.step(-1))
 $('vw-next').addEventListener('click', () => viewer.step(1))
 $('vw-pick').addEventListener('click', () => {
-  const f = fileOf(viewer.path)
-  if (f) album.toggle(f)
+  withFace(viewer.pic, (f) => album.toggle(f))
 })
 $('vw-os').addEventListener('click', () => {
-  const f = fileOf(viewer.path)
-  if (f) openInOs(f)
+  withFace(viewer.pic, openInOs)
 })
 $('vw-stage').addEventListener('contextmenu', (e) => {
   e.preventDefault()
-  const f = fileOf(viewer.path)
-  if (f) showMenu(e.clientX, e.clientY, f, true)
+  withFace(viewer.pic, (f) => showMenu(e.clientX, e.clientY, f, true))
 })
+// While it opens, the list is what is seen: pressing anything there is meant for the
+// list, and the large view does not come up later over it.
+window.addEventListener('pointerdown', (e) => {
+  if (!viewer.opening()) return
+  const tile = (e.target as HTMLElement).closest?.<HTMLElement>('.tile')
+  if (e.button !== 0 || tile?.dataset.path !== viewer.path) viewer.close(false)
+}, true)
 // Resized window: a sharper picture if the stage grew past it.
 let resizeViewTimer = 0
 window.addEventListener('resize', () => {
@@ -2367,12 +2397,13 @@ const QUIET = 700
 /** A question on top of everything. Resolves with something only by its button: what was
  *  ticked. `harmless` (nothing is moved or deleted): answered sooner, yes is chosen. */
 let question: { key(e: KeyboardEvent): void } | null = null
-function askUser(q: Question, forever = false, harmless = false): Promise<{ ticked: boolean } | null> {
+function askUser(q: Question, f: FileInfo | null, forever = false, harmless = false): Promise<{ ticked: boolean } | null> {
   hideMenu()
   const el = $<HTMLDivElement>('ask')
   const ok = $<HTMLButtonElement>('ask-ok')
   const no = $<HTMLButtonElement>('ask-no')
   $('ask-title').textContent = q.title
+  $('ask-pic').replaceChildren(...(f ? [faceOf(f)] : []))
   $('ask-lines').replaceChildren(
     ...q.lines.map((t) => {
       const p = document.createElement('p')
@@ -2509,6 +2540,8 @@ async function oneOp(run: () => Promise<void>) {
   if (opBusy) return toast(troubleText({ code: 'busy', names: [], detail: '' }), { bad: true })
   opBusy = true
   hideToast() // (what was said about the last one)
+  // The one that would be shown next is read while the question is on screen.
+  ;(viewer.isOpen() ? viewer.pic : preview.pic).readAhead()
   try {
     await rootSet
     await run()
@@ -2547,7 +2580,7 @@ function movePhoto(f: FileInfo, dest: string) {
     } catch (e) {
       return refused('move', asTrouble(e), f, dest)
     }
-    const yes = await askUser(moveQuestion(plan, baseName(dest), placeText(dest, tree.root)))
+    const yes = await askUser(moveQuestion(plan, baseName(dest), placeText(dest, tree.root)), f)
     if (!yes) return
     if (yes.ticked) plan = withRaws(plan)
     try {
@@ -2575,12 +2608,12 @@ function deletePhoto(f: FileInfo) {
     for (let again = false; ; again = true) {
       let plan: Plan
       try {
-        plan = await invoke<Plan>('plan_delete', { photo: seen(f) })
+        plan = await invoke<Plan>('plan_delete', { photo: seen(f), again })
       } catch (e) {
         say(notDone('delete', asTrouble(e)), true)
         return stale(asTrouble(e), f)
       }
-      const yes = await askUser(deleteQuestion(plan, again, trashed), plan.forever)
+      const yes = await askUser(deleteQuestion(plan, trashed), f, plan.forever)
       if (!yes) {
         if (trashed.length) say(stayText(plan), true)
         return
@@ -2589,7 +2622,8 @@ function deletePhoto(f: FileInfo) {
       try {
         const done = await running('削除しています', 'run_plan', { id: plan.id, raws: yes.ticked })
         finished(done)
-        if (done.trouble?.code === 'no-bin' && !again) {
+        // (The photo itself is still there. A RAW file refused by itself stays, and is named.)
+        if (done.trouble?.code === 'no-bin' && !again && done.kept.some((p) => baseName(p) === f.name)) {
           trashed = done.removed.map(baseName)
           continue
         }
@@ -2641,6 +2675,8 @@ async function refreshFolder(path: string, photo?: string) {
 }
 
 /** The lists after something was moved or deleted. */
+/** A photo that went is being replaced by the next one (see `finished`). */
+let nextComes = false
 function finished(done: OpDone) {
   const gone = new Set([...done.moved.map((m) => m[0]), ...done.removed])
   // What is shown next, if the photo shown went: the one after it, else before.
@@ -2652,11 +2688,16 @@ function finished(done: OpDone) {
   const inView = viewer.isOpen() ? next(viewer.photos(), viewer.path) : undefined
   const selected = next(sectionOf(sel === null ? null : parentOf(sel))?.files ?? [], sel)
   album.follow(done)
+  nextComes = !!selected && inView === undefined
   for (const l of done.folders) folderNow(l)
+  nextComes = false
   // Folders the cache does not know: read now.
   for (const p of done.touched) if (!done.folders.some((l) => l.path === p)) refreshFolder(p)
-  if (selected !== undefined && inView === undefined) select(selected)
-  if (inView) viewer.go(inView)
+  if (selected !== undefined && inView === undefined) {
+    select(selected, false, true)
+    if (sel === null) preview.show(null) // (the next one is not in the list after all)
+  }
+  if (inView) viewer.go(inView, true)
   else if (inView === null) viewer.close(false)
 }
 
@@ -2666,7 +2707,7 @@ function folderNow(l: ListingOut) {
   if (s && s === curSec && l.gen === gen) applyListing(l)
   else if (s && s.state === 'ready') {
     fillSection(s, l.dirs, l.files)
-    if (sel !== null && parentOf(sel) === l.path && !s.index.has(sel)) select(null)
+    if (sel !== null && parentOf(sel) === l.path && !s.index.has(sel)) nextComes ? (sel = null) : select(null)
   } else if (!s) {
     remember({ path: l.path, dirs: l.dirs, files: l.files, read: false })
     ends.clear()
@@ -2999,7 +3040,7 @@ const album = new (class {
       if (!plan.files && !plan.raws.length) return toast(`アルバムの写真は、もう全部「${place}」にあるようです（コピーしていません）。`)
       const full = tooFull(plan, place)
       if (full) return toast(full, { bad: true })
-      const yes = await askUser(copyQuestion(plan, dest, place), false, true)
+      const yes = await askUser(copyQuestion(plan, dest, place), null, false, true)
       if (!yes) return
       done = await this.run(plan.id, yes.ticked, place)
     } catch (e) {
@@ -3010,7 +3051,7 @@ const album = new (class {
     if (tree.root && isUnder(dest, tree.root) && done.files) await refreshFolder(dest)
     const r = copyResult(done, place)
     if (!r.files.length) return toast(r.text, { bad: r.bad })
-    await askUser({ title: r.bad ? 'コピーできなかった写真があります' : 'コピーしました', lines: [r.text], files: r.files, ok: '', danger: false, only: '閉じる' }, false, true)
+    await askUser({ title: r.bad ? 'コピーできなかった写真があります' : 'コピーしました', lines: [r.text], files: r.files, ok: '', danger: false, only: '閉じる' }, null, false, true)
   }
 
   private async run(id: number, raws: boolean, place: string) {
@@ -3085,9 +3126,24 @@ async function showInList(f: FileInfo) {
 
 // ------------------------------------------------------------------ right-click menu
 
+/** A photo's small picture, for the menu and the questions (or its kind of file). */
+function faceOf(f: FileInfo): HTMLElement {
+  const i = document.createElement('i')
+  if (f.state === 1) i.style.backgroundImage = `url("${thumbUrl(f)}")`
+  else i.textContent = (f.name.split('.').pop() || '?').toUpperCase()
+  return i
+}
+
 function showMenu(x: number, y: number, f: FileInfo, inViewer = false) {
   const m = $<HTMLDivElement>('menu')
-  m.replaceChildren()
+  // Which photo it is about: always said, with its picture.
+  const head = document.createElement('div')
+  head.className = 'menu-head'
+  const name = document.createElement('span')
+  name.className = 'nm'
+  name.textContent = f.name
+  head.append(faceOf(f), name)
+  m.replaceChildren(head)
   const item = (text: string, run: () => void) => {
     const b = document.createElement('button')
     b.textContent = text

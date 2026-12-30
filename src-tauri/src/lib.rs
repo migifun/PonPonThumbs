@@ -187,27 +187,50 @@ struct PeekOut {
 /// A folder shown next to the current one in the photo list (the folders before
 /// and after it). Its contents as last seen, from the cache. Not in the cache:
 /// `read` lists its names (one round trip on the drive, nothing else), else None.
-/// That listing is not stored: when the folder becomes the current one it counts
+/// That listing is not stored (unless there was one of an older version): when the folder becomes the current one it counts
 /// as a first visit (no size check after its thumbnails, see `open_folder`).
 /// Thumbnails are made for its photos only while they are on screen (`set_shown`);
 /// the whole folder only once it is the current one.
 #[tauri::command]
 async fn peek_folder(app: AppHandle, path: String, read: bool) -> Result<Option<PeekOut>, String> {
-    let st = app.state::<AppState>();
-    let (l, was_read) = match st.cache.get_listing(&path) {
+    // (On a thread of its own only if the drive is needed.)
+    if let Some(out) = peek(&app.state::<AppState>(), &path, false)? {
+        return Ok(Some(out));
+    }
+    if !read {
+        return Ok(None);
+    }
+    on_own_thread(move || peek(&app.state::<AppState>(), &path, true)).await?
+}
+
+fn peek(st: &AppState, path: &str, read: bool) -> Result<Option<PeekOut>, String> {
+    // Listed by an older version: files shown now are missing in it. It counts as not in
+    // the cache, unless the drive is away.
+    let (known, old) = match st.cache.get_listing(path) {
+        Some(l) if !l.complete() => (None, Some(l)),
+        l => (l, None),
+    };
+    let (l, was_read) = match known {
         Some(l) => (l, false),
         None if read => {
-            let p = PathBuf::from(&path);
-            let l = on_own_thread(move || listing::list_names_cancellable(&p, &AtomicBool::new(false)))
-                .await?
-                .map_err(|e| e.to_string())?;
+            let then = st.ops.changes();
+            let l = match (listing::list_names_cancellable(Path::new(path), &AtomicBool::new(false)), old) {
+                (Ok(l), None) => l,
+                (Ok(l), old) => {
+                    let l = l.with_known_from(old.as_ref());
+                    st.ops.still(then, || st.cache.put_listing(path, &l));
+                    l
+                }
+                (Err(_), Some(old)) => old,
+                (Err(e), None) => return Err(e.to_string()),
+            };
             eprintln!("[pv] listed {} for the photo list ({} dirs, {} images)", path, l.dirs.len(), l.files.len());
             (l, true)
         }
         None => return Ok(None),
     };
-    let (files, _) = files_out(&st, &path, &l);
-    Ok(Some(PeekOut { path, dirs: l.dirs.clone(), files, read: was_read }))
+    let (files, _) = files_out(st, path, &l);
+    Ok(Some(PeekOut { path: path.to_string(), dirs: l.dirs.clone(), files, read: was_read }))
 }
 
 /// After the background size check (`full`, same names as `shown`): did any file
@@ -266,6 +289,9 @@ async fn open_folder(app: AppHandle, path: String) -> Result<OpenOut, String> {
         let current = names;
         if prev.as_ref().is_some_and(|p| p.same_names(&current)) {
             // Same names as last time: just confirm.
+            if prev.as_ref().is_some_and(|p| !p.complete()) {
+                st.ops.still(then, || st.cache.put_listing(&path2, &current));
+            }
             let _ = app2.emit("listing-confirmed", serde_json::json!({ "gen": gen, "list_ms": list_ms }));
         } else {
             // (Changed just now: the UI has got the new list from that already.)
@@ -373,7 +399,7 @@ async fn list_subdirs(app: AppHandle, path: String) -> Result<Vec<String>, Strin
             let st = app2.state::<AppState>();
             let then = st.ops.changes();
             if let Ok(fresh) = listing::list_names_cancellable(Path::new(&p), &AtomicBool::new(false)) {
-                if !fresh.same_names(&l) {
+                if !fresh.same_names(&l) || !l.complete() {
                     let fresh = fresh.with_known_from(Some(&l));
                     st.ops.still(then, || st.cache.put_listing(&p, &fresh));
                     if fresh.dirs != l.dirs {
@@ -636,8 +662,8 @@ async fn plan_move(app: AppHandle, photo: Seen, dest: String) -> Result<PlanOut,
 
 /// What deleting `photo` would do. Changes nothing.
 #[tauri::command]
-async fn plan_delete(app: AppHandle, photo: Seen) -> Result<PlanOut, Trouble> {
-    on_own_thread(move || app.state::<AppState>().ops.plan_delete(Path::new(&photo.path), (photo.size, photo.mtime))).await.map_err(crashed)?
+async fn plan_delete(app: AppHandle, photo: Seen, again: bool) -> Result<PlanOut, Trouble> {
+    on_own_thread(move || app.state::<AppState>().ops.plan_delete(Path::new(&photo.path), (photo.size, photo.mtime), again)).await.map_err(crashed)?
 }
 
 #[derive(Serialize)]
@@ -943,6 +969,45 @@ pub fn run() {
 mod tests {
     use super::*;
 
+    /// Folders seen by version 0.5.0: their listings in the cache lack the RAW files.
+    #[test]
+    fn listings_of_an_older_version_are_read_again() {
+        let d = std::env::temp_dir().join(format!("pv-lib-old-{}", std::process::id()));
+        std::fs::remove_dir_all(&d).ok();
+        let (raws, both, away) = (d.join("raws"), d.join("both"), d.join("away"));
+        for p in [&raws, &both] {
+            std::fs::create_dir_all(p).unwrap();
+            for n in ["1.CR3", "2.CR3"] {
+                std::fs::write(p.join(n), b"raw").unwrap();
+            }
+        }
+        std::fs::write(both.join("1.JPG"), b"jpeg").unwrap();
+        let cache = Arc::new(Cache::open(&d.join("cache")).unwrap());
+        let sched = Scheduler::new(cache.clone(), |_| {});
+        let st = AppState { cache, sched, views: Default::default(), taken: Default::default(), filling: Default::default(), ops: Ops::new(&d.join("app")) };
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        st.cache.put_json(&s(&raws), r#"{"dirs":[],"files":[]}"#);
+        st.cache.put_json(&s(&both), r#"{"dirs":[],"files":[{"name":"1.JPG","size":4,"mtime":5}]}"#);
+        st.cache.put_json(&s(&away), r#"{"dirs":[],"files":[{"name":"9.JPG","size":4,"mtime":5}]}"#);
+        // Not "no photos here", without a look at the drive.
+        assert!(peek(&st, &s(&raws), false).unwrap().is_none());
+        assert_ne!(st.cache.folder_status(&s(&raws), true), cache::FolderStatus::Empty);
+        let names = |p: &Path| peek(&st, &s(p), true).unwrap().unwrap().files.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&raws), ["1.CR3", "2.CR3"]);
+        assert_eq!(names(&both), ["1.CR3", "1.JPG", "2.CR3"]);
+        // Read once only, with what was known already.
+        let l = peek(&st, &s(&both), false).unwrap().expect("kept in the cache");
+        assert!(!l.read && l.files[1].size == Some(4));
+        // The drive is away: what was seen last, as before.
+        assert_eq!(names(&away), ["9.JPG"]);
+        // A file moved into such a folder does not make its listing a new one.
+        st.cache.put_json(&s(&both), r#"{"dirs":[],"files":[]}"#);
+        let to = s(&both.join("1.JPG"));
+        after(&st, &Outcome { moved: vec![(s(&raws.join("x.JPG")), to)], stamps: vec![(fsmove::stamp(&both.join("1.JPG")).unwrap(), fsmove::stamp(&both.join("1.JPG")).unwrap())], ..Default::default() });
+        assert_eq!(names(&both).len(), 3);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
     /// After a move the lists and the cache are right without reading a folder again.
     #[test]
     fn lists_follow_a_move_and_a_deletion() {
@@ -1085,6 +1150,7 @@ mod tests {
         Listing {
             dirs: vec![],
             files: files.iter().map(|&(n, s)| FileEntry { name: n.into(), size: s, mtime: s.map(|s| s as i64) }).collect(),
+            ..Default::default()
         }
     }
 

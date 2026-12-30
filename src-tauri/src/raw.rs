@@ -140,6 +140,9 @@ fn bx(src: &mut Source, pos: u64, end: u64) -> io::Result<Option<Bx>> {
         1 if h.len() == 16 => (16, u64::from_be_bytes(h[8..].try_into().unwrap())),
         n => (8, n),
     };
+    if pos + head > end {
+        return Ok(None); // (its head alone is longer than what it is in)
+    }
     let stop = pos.checked_add(size).filter(|&e| size >= head && e <= end);
     // (the last one may be cut off: what is there of it)
     Ok(Some(Bx { typ, body: pos + head, end: stop.unwrap_or(end) }))
@@ -695,6 +698,25 @@ pub(crate) mod tests {
             let mut s = Source::open(&e.path(), Arc::default()).unwrap();
             let t = thumb::fast(&mut s, Kind::Raw).unwrap();
             println!("{n}: {:?}, {} KB read", t.map(|t| (t.w, t.h, t.taken)), s.bytes_read / 1024);
+        }
+    }
+
+    /// Sizes that lie: Canon's box shorter than its own head (the head may be 8 or 16
+    /// bytes long), and boxes inside that end before they begin.
+    #[test]
+    fn boxes_shorter_than_their_heads() {
+        let b = |typ: &[u8; 4], size: u32, body: &[u8]| [&size.to_be_bytes()[..], typ, body].concat();
+        for big in [0u64, 8, 15, 16, 17, u64::MAX] {
+            for inner in [b"CMT1", b"CMT2", b"THMB"] {
+                let c = [&b(inner, 1, &big.to_be_bytes())[..], &[0; 24]].concat();
+                for cut in [8, 12, 15, 16, 20, 40] {
+                    let c = &c[..cut.min(c.len())];
+                    let uuid = b(b"uuid", 24 + c.len() as u32, &[&CANON[..], c].concat());
+                    let moov = b(b"moov", 8 + uuid.len() as u32, &uuid);
+                    // (more of the file after them)
+                    let _ = info(&mut open(&file(&[&b(b"ftyp", 24, b"crx \0\0\0\x01crx isom")[..], &moov, &[0; 64]].concat())));
+                }
+            }
         }
     }
 }

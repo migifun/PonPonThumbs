@@ -6,6 +6,9 @@
 // plain at once from the texts around the picture; if it takes longer than `BUSY_MS`, a
 // small note in a corner says so, with the photo's thumbnail in it.
 // The photos before and after are read ahead (one at a time, after the one wanted).
+//
+// While the picture before is still there, nothing may be done with "the photo seen":
+// `face` first puts the one meant on screen (its thumbnail, if the picture is not there).
 
 export type Photo = { path: string; size: number | null; mtime: number | null; state: number; video: boolean }
 
@@ -19,6 +22,8 @@ export type PictureEnv<F extends Photo> = {
   busy(): Promise<void> | null
   /** the photos to read ahead now, the likeliest first */
   ahead(f: F): F[]
+  /** its name in the note (where it is not beside the picture anyway) */
+  name?(f: F): string
   /** said when it cannot be shown */
   failed(f: F): string
   /** shown on top of the picture (the mark of a video) */
@@ -45,8 +50,9 @@ export const keyOf = (f: Photo) => `${f.path}|${f.size}|${f.mtime}`
 export class PictureBox<F extends Photo> {
   /** wanted now */
   f: F | null = null
-  /** on screen: the photo and the size it was made for (0: a text or a small picture instead) */
-  private on: { key: string; max: number; read: Read | null } | null = null
+  /** on screen: the photo and the size it was made for (0: a text or a small picture
+   *  instead; `face`: only until its picture comes) */
+  private on: { key: string; max: number; read: Read | null; face?: boolean } | null = null
   private reading: Read | null = null
   private near = new Map<string, Read>()
   private token = 0
@@ -78,11 +84,43 @@ export class PictureBox<F extends Photo> {
 
   /** Is the photo wanted the one on screen (sharp, or the text that it cannot be shown)? */
   get settled() {
+    return this.faced && !this.on!.face
+  }
+
+  /** Is it this photo that is seen, sharp or not? */
+  private get faced() {
     return !!this.f && this.on?.key === keyOf(this.f)
   }
 
-  /** Shows this photo as soon as it is ready. Also for new data of the same photo. */
-  show(f: F) {
+  /** Something is about to be done with the photo seen, or the one before is gone: the
+   *  one wanted has to be on screen now, if not sharp then small, or a text. */
+  async face(): Promise<void> {
+    const f = this.f
+    if (!f || this.faced) return
+    const key = keyOf(f)
+    let el: HTMLElement | null = null
+    if (f.state === 1) {
+      const img = new Image()
+      img.draggable = false
+      img.decoding = 'sync'
+      img.src = this.env.thumb(f)
+      const late = new Promise<boolean>((r) => setTimeout(() => r(false), DECODE_MS))
+      if (await Promise.race([img.decode().then(() => true, () => false), late])) el = img
+      if (!this.f || keyOf(this.f) !== key) return this.face()
+      if (this.faced) return
+    }
+    this.on = { key, max: 0, read: null, face: true }
+    this.put([el ?? this.text('読み込み中…')])
+  }
+
+  /** Shows this photo as soon as it is ready. Also for new data of the same photo.
+   *  gone: the one on screen does not exist any more. */
+  show(f: F, gone = false) {
+    this.want(f)
+    if (gone) this.face()
+  }
+
+  private want(f: F) {
     const same = !!this.f && keyOf(this.f) === keyOf(f)
     this.f = f
     if (same && (this.settled || this.reading || this.timer)) {
@@ -106,7 +144,7 @@ export class PictureBox<F extends Photo> {
     if (!this.f) return
     const have = this.reading?.max ?? (this.settled ? this.on!.max : 0)
     if (!have || this.env.need() <= have) return
-    this.cancel()
+    // (No `cancel`: its "stop", sent just before the new request, could arrive after it.)
     this.start()
   }
 
@@ -147,7 +185,7 @@ export class PictureBox<F extends Photo> {
     this.asked = now
     this.since = now
     // Back to the one on screen.
-    if (this.on?.key === key && (this.on.max >= max || !this.on.max)) {
+    if (this.settled && (this.on!.max >= max || !this.on!.max)) {
       if (before && !before.ready) this.drop(before, true)
       this.arrived()
       return
@@ -164,12 +202,14 @@ export class PictureBox<F extends Photo> {
     if (near && !near.ready && !near.failed) this.drop(near, true)
     this.tellBusy()
     if (f.size === null) {
-      // Names only so far: the size comes with its thumbnail (`show` again then).
       if (before && !before.ready) this.drop(before, true)
+      // Names only so far: the size comes with its thumbnail (`show` again then). None
+      // will come for one that could not even be opened.
+      if (f.state === 2) this.instead(f, this.token)
       return
     }
     // (The new request stops the older one's read by itself.)
-    if (before && !before.ready) this.drop(before, this.settle && quick)
+    if (before && !before.ready) this.drop(before, before.ch !== this.ch || (this.settle && quick))
     if (this.settle && quick) this.timer = window.setTimeout(() => ((this.timer = 0), this.load()), SETTLE_MS)
     else this.load()
   }
@@ -239,10 +279,14 @@ export class PictureBox<F extends Photo> {
       if (t !== this.token) return
       if (ok) return this.change({ key: keyOf(f), max: 0, read: null }, img)
     }
+    this.change({ key: keyOf(f), max: 0, read: null }, this.text(this.env.failed(f)))
+  }
+
+  private text(t: string) {
     const el = document.createElement('div')
     el.className = 'pic-text'
-    el.textContent = this.env.failed(f)
-    this.change({ key: keyOf(f), max: 0, read: null }, el)
+    el.textContent = t
+    return el
   }
 
   private swap(r: Read) {
@@ -276,6 +320,7 @@ export class PictureBox<F extends Photo> {
   /** The note: only once nothing has come for a while (not anew for each photo passed). */
   private tellBusy() {
     if (this.settled) return
+    this.note.lastElementChild!.textContent = `読み込み中… ${this.env.name?.(this.f!) ?? ''}`.trim()
     const pic = this.note.firstElementChild as HTMLElement
     const src = this.f!.state === 1 ? `url("${this.env.thumb(this.f!)}")` : ''
     if (pic.dataset.src !== src) {
@@ -294,13 +339,21 @@ export class PictureBox<F extends Photo> {
     const max = this.env.need()
     const list = this.env.ahead(this.f)
     const keep = new Set(list.map(keyOf))
+    let stop = false
     for (const [k, r] of this.near) {
       if (keep.has(k) && (r.failed || r.max >= max)) continue
-      if (!r.ready) this.drop(r, true)
+      if (!r.ready) {
+        this.drop(r, false)
+        stop = true
+      }
       this.near.delete(k)
     }
-    const next = list.find((f) => f.size !== null && !this.near.has(keyOf(f)))
-    if (!next || this.env.busy()) return
+    const moving = this.env.busy()
+    const next = moving ? undefined : list.find((f) => f.size !== null && !this.near.has(keyOf(f)))
+    // (Not said before a new request: it could arrive after it, and stop that one.)
+    if (stop && !next) this.env.stop('n')
+    moving?.then(() => t === this.token && this.readAhead())
+    if (!next) return
     const r = this.read(next, max, 'n')
     this.near.set(r.key, r)
     r.done.then((ok) => {

@@ -2,6 +2,7 @@
 // the same name when it is moved or deleted. Run by mouse.mjs (stand-in: review.js).
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const j = JSON.stringify
+const base = (n) => n.split('/').pop()
 const isRaw = (n) => n.endsWith('.CR3')
 const at = (p, rel) => p.ev(`__rv.at(${j(rel.split('/').pop())})`)
 const y = (p, rel) => p.ev(`__rv.yOf(${j(rel)})`)
@@ -143,7 +144,6 @@ export const rawCases = {
     const out = []
     const check = (name, ok, detail) => out.push({ name: `raw: ${name}`, ok: !!ok, detail: typeof detail === 'string' ? detail : j(detail) })
     await sleep(700)
-    const base = (n) => n.split('/').pop()
     const rawOf = (n) => n.replace('.jpg', '.CR3')
     const d = await p.ev('__rv.treeAt("d")')
     let s = await p.state()
@@ -217,6 +217,31 @@ export const rawCases = {
     check('the trash refuses: the tick is asked for again', q?.forever && q.choice && !q.choice.on, q)
     await press(p)
     check('...not ticked: the RAW file stays', j((await ran(p)).at(-1)) === j(['forever', [base(n)], null]) && (await p.ev(`__rv.has(${j(rawOf(n))})`)), (await ran(p)).at(-1))
+    return out
+  },
+
+  // The trash takes the JPEG and refuses only the RAW file ticked with it.
+  async rawbinraw(p) {
+    const out = []
+    const check = (name, ok, detail) => out.push({ name: `raw: ${name}`, ok: !!ok, detail: j(detail) })
+    await sleep(700)
+    const n = paired(await p.state())[1]
+    const raw = n.replace('.jpg', '.CR3')
+    const del = async (x) => {
+      await p.rightClick(await at(p, x))
+      await p.click(await p.ev('__rv.menuAt("削除")'))
+      await sleep(250)
+    }
+    await del(n)
+    await tick(p)
+    await press(p)
+    let q = await ask(p)
+    const t = await p.ev('__rv.toast()')
+    check('only the RAW file refused by the trash: no question about deleting the JPEG for good', q === null && !(await ran(p)).some((x) => x[0] === 'forever'), q)
+    check('...the JPEG is in the trash, the RAW file stays, and both are said', !(await p.ev(`__rv.has(${j(n)})`)) && (await p.ev(`__rv.has(${j(raw)})`)) && t?.includes(`「${base(n)}」はゴミ箱に入れました`) && t.includes(`「${base(raw)}」は残っています`) && !t.includes('完全に'), t)
+    await del((await p.state()).visibleNames.filter((x) => !isRaw(x))[2])
+    q = await ask(p)
+    check('...the next JPEG: the trash, as always', q && !q.forever && q.ok === 'ゴミ箱に入れる', q)
     return out
   },
 }

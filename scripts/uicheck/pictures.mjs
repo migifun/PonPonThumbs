@@ -82,9 +82,7 @@ export const pictureCases = {
     const opened = await seen(p)
     const t1 = opened.find((x) => x[1] === 'MARK open')[0]
     let v = after(opened, 'open').map((x) => [x[0] - t1, x[2]])
-    out.push({ name: 'pictures: large view: the list, then the photo (nothing black or coarse in between)', // (Black only if the picture took longer than the app waits for it, 150 ms: this one
-      // takes 120, and a little more on a busy computer.)
-      ok: v.at(-1)[1] === `sharp ${nm(f, 20)}` && v.every(([ms, x]) => x === 'closed' || x === `sharp ${nm(f, 20)}` || (x === 'nothing' && ms >= 150)), detail: j(v) })
+    out.push({ name: 'pictures: large view: the list, then the photo (nothing black or coarse in between)', ok: v.at(-1)[1] === `sharp ${nm(f, 20)}` && v.every((x) => x[1] === 'closed' || x[1] === `sharp ${nm(f, 20)}`), detail: j(v) })
     await mark(p, 'next')
     await p.key('ArrowRight')
     await sleep(100) // (less than it takes to read one)
@@ -155,6 +153,169 @@ export const pictureCases = {
     const n = await p.ev('performance.getEntriesByType("resource").filter((r) => r.name.includes("/view/")).length')
     out.push({ name: 'pictures: ...and not every photo passed was read', ok: n < 12, detail: String(n) })
     return out
+  },
+
+  // A photo that could never be opened (its size is not known, nor will it be): said so.
+  // What is done with "the photo seen" is never done with another one.
+  async picunread(p) {
+    const out = []
+    await sleep(500)
+    await watch(p)
+    await p.click(await at(p, 0))
+    await settle(p, nm('pic50', 0))
+    await p.click(await at(p, 1))
+    await sleep(700)
+    let s = (await seen(p)).at(-1)
+    out.push({ name: 'pictures: preview: one that could never be opened: said so, not the photo before', ok: s[1] === 'text' && s[3] === `${nm('pic50', 1)}.jpg`, detail: j(s) })
+    await p.click(await at(p, 0), 2)
+    await settle(p, nm('pic50', 0), 'vw-stage')
+    await p.key('ArrowRight')
+    await sleep(700)
+    s = (await seen(p)).at(-1)
+    out.push({ name: 'pictures: ...the large view too', ok: s[2] === 'text' && s[4] === `${nm('pic50', 1)}.jpg`, detail: j(s) })
+    return out
+  },
+
+  // A slow drive: the photo before is still there when something is to be done.
+  async picwho(p) {
+    const out = []
+    const f = 'pic1500'
+    const middle = (id) => p.ev(`(() => { const r = document.getElementById('${id}').getBoundingClientRect(); return { x: Math.round(r.left + r.width / 3), y: Math.round(r.top + r.height / 2) } })()`)
+    const face = `(() => { const v = document.getElementById('viewer').hidden ? 'pv-box' : 'vw-stage'; return decodeURIComponent([...document.querySelectorAll('#' + v + ' img')].at(-1)?.src ?? '') })()`
+    const menu = `(() => { const m = document.getElementById('menu'); return m.hidden ? null : { text: m.innerText, img: decodeURIComponent(m.querySelector('.menu-head i')?.style.backgroundImage ?? '') } })()`
+    await sleep(500)
+    await p.click(await at(p, 0))
+    await settle(p, nm(f, 0))
+    await p.click(await at(p, 7))
+    await sleep(60)
+    const before = await p.ev(face)
+    await p.rightClick(await middle('pv-box'))
+    await sleep(250)
+    let [m, img] = [await p.ev(menu), await p.ev(face)]
+    await p.shot('pictures-menu')
+    out.push({ name: 'pictures: slow drive: a right click on the photo before: the one meant is shown first, and named in the menu', ok: before.includes(nm(f, 0)) && img.includes(nm(f, 7)) && m?.text.includes(nm(f, 7)) && m.img.includes(nm(f, 7)), detail: j({ before, img, m }) })
+    await p.click(await p.ev('__rv.menuAt("削除")'))
+    await sleep(200)
+    const q = await p.ev(`[document.getElementById('ask-files').innerText, decodeURIComponent(document.querySelector('#ask-pic i')?.style.backgroundImage ?? '')]`)
+    await p.shot('pictures-ask')
+    out.push({ name: 'pictures: ...and the question about deleting it shows it', ok: q[0].includes(nm(f, 7)) && q[1].includes(nm(f, 7)), detail: j(q) })
+    await p.key('Escape')
+    const came = await settle(p, nm(f, 7))
+    out.push({ name: 'pictures: ...the sharp one comes all the same', ok: came, detail: '' })
+    // The large view.
+    await p.click(await at(p, 7), 2)
+    await settle(p, nm(f, 7), 'vw-stage')
+    await p.key('ArrowRight')
+    await p.key('ArrowRight')
+    await p.key('ArrowRight')
+    await sleep(60)
+    await p.rightClick(await middle('vw-stage'))
+    await sleep(250)
+    ;[m, img] = [await p.ev(menu), await p.ev(face)]
+    out.push({ name: 'pictures: ...the same in the large view', ok: img.includes(nm(f, 10)) && m?.text.includes(nm(f, 10)), detail: j({ img, m }) })
+    return out
+  },
+
+  // The large view opened where a picture takes longer: the list stays, nothing black.
+  async picopen(p) {
+    const out = []
+    const f = 'pic700'
+    await sleep(500)
+    await watch(p)
+    await mark(p, 'open')
+    await p.click(await at(p, 5), 2)
+    await sleep(550)
+    const note = await p.ev(`(() => { const n = document.querySelector('#vw-stage .pic-note'); return !n.hidden && getComputedStyle(n).visibility === 'visible' && n.innerText })()`)
+    await p.shot('pictures-opening')
+    await settle(p, nm(f, 5), 'vw-stage')
+    const v = after(await seen(p), 'open').map((x) => [x[0], x[2]])
+    out.push({ name: 'pictures: large view, slow: the list until the photo is there, never black', ok: v.at(-1)[1] === `sharp ${nm(f, 5)}` && v.every((x) => x[1] === 'closed' || x[1] === `sharp ${nm(f, 5)}`), detail: j(v) })
+    out.push({ name: 'pictures: ...and it is said that it is coming, and which', ok: !!note && note.includes('読み込み中') && note.includes(nm(f, 5)), detail: j(note) })
+    // Another photo clicked meanwhile: that one, and no large view of the first later.
+    await p.key('Escape')
+    await sleep(200)
+    await p.click(await at(p, 12), 2)
+    await sleep(100)
+    await p.click(await at(p, 14))
+    await sleep(1200)
+    const s = [(await seen(p)).at(-1), await p.ev(`document.querySelector('.tile.sel')?.dataset.i`), await p.ev(`document.getElementById('viewer').hidden`)]
+    out.push({ name: 'pictures: ...another one clicked before it came: it does not open any more', ok: s[2] && s[1] === '14' && s[0][1] === `sharp ${nm(f, 14)}`, detail: j(s) })
+    await p.click(await at(p, 16), 2)
+    await sleep(100)
+    await p.key('Escape')
+    await sleep(1000)
+    out.push({ name: 'pictures: ...nor after Esc', ok: await p.ev(`document.getElementById('viewer').hidden`), detail: '' })
+    return out
+  },
+
+  // From one folder into the next: the photo before stays, as within a folder.
+  async piccross(p) {
+    const out = []
+    await sleep(500)
+    await p.click(await at(p, 5))
+    await settle(p, nm('pic300', 5))
+    await watch(p)
+    await mark(p, 'cross')
+    await p.key('ArrowRight')
+    let came = await settle(p, nm('pic301', 0))
+    let s = after(await seen(p), 'cross')
+    out.push({ name: 'pictures: into the next folder: the photo before, then the new one, nothing in between', ok: came && s.every((x) => x[1].startsWith('sharp')) && s.at(-1)[1] === `sharp ${nm('pic301', 0)}`, detail: j(s) })
+    await sleep(700)
+    await mark(p, 'back')
+    await p.key('ArrowLeft')
+    came = await settle(p, nm('pic300', 5))
+    s = after(await seen(p), 'back')
+    out.push({ name: 'pictures: ...and back', ok: came && s.every((x) => x[1].startsWith('sharp')), detail: j(s) })
+    return out
+  },
+
+  // The photo selected is deleted: the next one is there at once, never an empty box, nor
+  // the one that is gone.
+  async picdel(p) {
+    const out = []
+    const f = 'pic400'
+    const del = async (k) => {
+      await p.rightClick(await at(p, k))
+      await p.click(await p.ev('__rv.menuAt("削除")'))
+      for (let n = 0; n < 100 && (await p.ev('document.getElementById("ask").classList.contains("wait")')); n++) await sleep(50)
+      await mark(p, `del${k}`)
+      await p.click(await p.ev('__rv.btnAt("ask-ok")'))
+      await sleep(900)
+      return after(await seen(p), `del${k}`)
+    }
+    await sleep(500)
+    await watch(p)
+    await p.click(await at(p, 8))
+    await sleep(700)
+    let s = await del(8)
+    const who = async () => p.ev(`document.querySelector('.tile.sel')?.dataset.path.split('/').pop()`)
+    let sel = await who()
+    out.push({ name: 'pictures: after deleting: the next photo at once, nothing empty or coarse', ok: s.every((x) => x[1].startsWith('sharp')) && !!sel && s.at(-1)[1] === `sharp ${sel.replace('.jpg', '')}`, detail: j({ sel, s }) })
+    // A Live Photo (photo and video go together): the one after both.
+    const live = await p.ev(`[...document.querySelectorAll('.tile')].find((t) => t.dataset.path?.endsWith('-p010.jpg')).dataset.i`)
+    await p.click(await at(p, live))
+    await sleep(700)
+    s = await del(live)
+    sel = await who()
+    out.push({ name: 'pictures: ...a Live Photo too', ok: s.every((x) => x[1].startsWith('sharp')) && sel === `${nm(f, 11)}.jpg` && s.at(-1)[1] === `sharp ${nm(f, 11)}`, detail: j({ sel, s }) })
+    return out
+  },
+
+  // The window made bigger while a picture is read: asked for anew, and nothing sent
+  // that could stop the new request.
+  async picsize(p) {
+    await sleep(500)
+    await p.click(await at(p, 5), 2)
+    await settle(p, nm('pic400', 5), 'vw-stage')
+    await sleep(900)
+    for (let k = 0; k < 3; k++) await p.key('ArrowRight')
+    await sleep(60)
+    const n = (await p.ev('__rv.calls.length')) ?? 0
+    await p.ev(`(() => { const s = document.getElementById('vw-stage'); s.style.flex = 'none'; s.style.width = '3000px'; s.style.height = '2600px'; dispatchEvent(new Event('resize')); return 0 })()`)
+    await sleep(320)
+    const stops = (await p.ev('__rv.calls')).slice(n).filter((c) => c[0] === 'cancel_view' && c[1].ch === 'v')
+    const came = await settle(p, nm('pic400', 8), 'vw-stage')
+    return [{ name: 'pictures: bigger window while one is read: the new request is not followed by a stop', ok: came && !stops.length, detail: j({ came, stops }) }]
   },
 
   // Pictures that cannot be made: the small one if there is one, said so if not.
