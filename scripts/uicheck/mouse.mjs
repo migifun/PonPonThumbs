@@ -256,6 +256,7 @@ export const cases = {
     }
     const small = () => p.ev(`(() => { const i = [...document.querySelectorAll('#pv-box img')].at(-1); return { src: decodeURIComponent(i?.src ?? ''), ok: !!i && i.complete && i.naturalWidth > 0 } })()`)
     await p.click(await p.ev('__rv.at("a-p011.jpg")'), 2)
+    await p.ev('__rv.viewerUp()')
     await sleep(400)
     for (const [n, keys, want] of [[2, 'ArrowRight', 'b-p001.jpg'], [3, 'ArrowLeft', 'a-p010.jpg']]) {
       for (let k = 0; k < n; k++) await p.key(keys)

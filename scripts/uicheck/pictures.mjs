@@ -343,12 +343,15 @@ export const pictureCases = {
   // Pictures that cannot be made: the small one if there is one, said so if not.
   async picbad(p) {
     await sleep(500)
+    const until = async (expr) => {
+      let v = ''
+      for (let k = 0; k < 200 && !v; k++, await sleep(50)) v = await p.ev(expr)
+      return v
+    }
     await p.click(await at(p, 0))
-    await sleep(400)
-    const a = await p.ev(`document.querySelector('#pv-box').textContent`)
+    const a = await until(`document.querySelector('#pv-box .pic-text')?.textContent ?? ''`)
     await p.click(await at(p, 1))
-    await sleep(400)
-    const b = await p.ev(`decodeURIComponent(document.querySelector('#pv-box img')?.src ?? '')`)
+    const b = await until(`decodeURIComponent(document.querySelector('#pv-box img')?.src ?? '')`)
     return [{ name: 'pictures: one that cannot be shown: said so, or its small picture', ok: a.includes('この写真は表示できません') && b.includes('/thumb/'), detail: j({ a, b }) }]
   },
 }
