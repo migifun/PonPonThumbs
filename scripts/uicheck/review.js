@@ -441,6 +441,12 @@
     toast: () => (document.getElementById('toast').hidden ? null : document.getElementById('toast-text').textContent),
     lit: () => [...document.querySelectorAll('.node.drop')].map((e) => e.title.slice(LIB.length + 1)),
     ghost: () => document.querySelector('#ghost span')?.textContent ?? null,
+    /** The large view is there (it takes the place of the list once its picture has come). */
+    async viewerUp() {
+      const v = document.getElementById('viewer')
+      for (let k = 0; k < 500 && (v.hidden || v.classList.contains('opening')); k++) await new Promise((f) => setTimeout(f, 20))
+      return !v.hidden && !v.classList.contains('opening')
+    },
     /** (The menu comes once the photo it is about is on screen, see `withFace`.) */
     async menuAt(text) {
       for (let k = 0; k < 100; k++) {

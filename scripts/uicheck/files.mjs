@@ -407,7 +407,8 @@ export const fileCases = {
     const s = await p.state()
     // In the large view: deleted there, the next one is shown.
     await p.click(await at(p, s.visibleNames[3]), 2)
-    await sleep(500)
+    await p.ev('__rv.viewerUp()')
+    await sleep(200)
     const stage = { x: 600, y: 350 }
     await p.rightClick(stage)
     await p.click(await p.ev('__rv.menuAt("削除")'))
