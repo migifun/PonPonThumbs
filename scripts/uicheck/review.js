@@ -128,6 +128,7 @@
     rawday: { folders: { c: 60, d: 12 }, start: 'c', made: 'all', raws: ['c'], group: 'day', dates: (f, i) => day(8, 1 + (Math.floor(i / 7) % 5)) },
     rawoff: { folders: { a: 30, 'b-raw': 6, c: 60 }, start: 'c', made: ['a'], raws: ['a', 'c'], onlyRaw: ['b-raw'], hideRaw: true },
     rawbin: { folders: { c: 40, d: 30 }, start: 'c', made: 'all', raws: ['c'], bin: 'refuses' },
+    rawbinraw: { folders: { c: 40, d: 30 }, start: 'c', made: 'all', raws: ['c'], bin: 'notraw' },
   })
   const c = cases[which]
   const file = (dir, name, made) => ({ path: `${dir}/${name}`, name, size: 1000, mtime: Date.UTC(2025, 0, 15), state: made ? 1 : 0, video: name.endsWith('.mov'), raw: name.endsWith('.CR3'), dur: null, taken: made ? taken : null })
@@ -203,7 +204,7 @@
     const raws = path.endsWith('.CR3') ? [] : [path.replace(/\.\w+$/, '.CR3')].filter(has)
     const rawsTaken = dest ? raws.filter((p) => has(`${dest}/${name(p)}`) || taken2.has(`${dest}/${name(p)}`)).map(name) : []
     plan = { id: ++planId, files, raws, what, dest }
-    return { id: planId, files: files.map((p) => ({ name: name(p), role: p.endsWith('.mov') ? 'video' : p.endsWith('.CR3') ? 'raw' : 'photo' })), left: [], raws: raws.map(name), raws_taken: rawsTaken, forever: what === 'forever' }
+    return { id: planId, files: files.map((p) => ({ name: name(p), role: p.endsWith('.mov') ? 'video' : p.endsWith('.CR3') ? 'raw' : 'photo' })), left: [], raws: raws.map(name), raws_taken: rawsTaken, forever: what === 'forever', refused: what === 'forever' && c.bin !== 'no' ? [name(files[0])] : [] }
   }
   const shift = (pairs) => {
     for (const [from, to] of pairs) {
@@ -220,7 +221,7 @@
     const touched = [...new Set([...(o.moved || []).flat(), ...(o.removed || [])].map(parent))]
     // (a folder without photos was never stored in the cache)
     const knows = touched.filter((d) => d !== `${LIB}/b-empty`)
-    return { trouble: null, moved: [], both: [], removed: [], kept: [], undo: false, ...o, touched, folders: knows.map(folderOut) }
+    return { trouble: null, moved: [], both: [], removed: [], trashed: [], kept: [], undo: false, ...o, touched, folders: knows.map(folderOut) }
   }
 
   const pressed = []
@@ -355,7 +356,7 @@
         case 'plan_move':
           return makePlan(args.photo.path, 'move', args.dest)
         case 'plan_delete':
-          return makePlan(args.photo.path, c.bin === 'no' || refusedOnce ? 'forever' : 'trash')
+          return makePlan(args.photo.path, c.bin === 'no' || (args.again && refusedOnce) ? 'forever' : 'trash')
         case 'run_plan': {
           const pl = plan
           plan = null
@@ -392,10 +393,19 @@
             refusedOnce = true
             const [video, rest] = [pl.files.filter((p) => p.endsWith('.mov')), pl.files.filter((p) => !p.endsWith('.mov'))]
             drop(video)
-            return outcome({ trouble: fail('no-bin', name(rest[0])), removed: video, kept: rest })
+            return outcome({ trouble: fail('no-bin', name(rest[0])), removed: video, trashed: video, kept: rest })
+          }
+          // (Only the RAW file is refused.)
+          if (pl.what === 'trash' && c.bin === 'notraw') {
+            const [raw, rest] = [pl.files.filter((p) => /\.cr3$/i.test(p)), pl.files.filter((p) => !/\.cr3$/i.test(p))]
+            if (raw.length) {
+              refusedOnce = true
+              drop(rest)
+              return outcome({ trouble: fail('no-bin', name(raw[0])), removed: rest, trashed: rest, kept: raw })
+            }
           }
           drop(pl.files)
-          return outcome({ removed: pl.files })
+          return outcome({ removed: pl.files, trashed: pl.what === 'trash' ? pl.files : [] })
         }
         case 'undo_move': {
           if (!last) throw fail('nothing')

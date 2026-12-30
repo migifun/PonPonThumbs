@@ -2547,12 +2547,12 @@ function deletePhoto(f: FileInfo) {
     for (let again = false; ; again = true) {
       let plan: Plan
       try {
-        plan = await invoke<Plan>('plan_delete', { photo: seen(f) })
+        plan = await invoke<Plan>('plan_delete', { photo: seen(f), again })
       } catch (e) {
         say(notDone('delete', asTrouble(e)), true)
         return stale(asTrouble(e), f)
       }
-      const yes = await askUser(deleteQuestion(plan, again, trashed), plan.forever)
+      const yes = await askUser(deleteQuestion(plan, trashed), plan.forever)
       if (!yes) {
         if (trashed.length) say(stayText(plan), true)
         return
@@ -2561,7 +2561,8 @@ function deletePhoto(f: FileInfo) {
       try {
         const done = await running('削除しています', 'run_plan', { id: plan.id, raws: yes.ticked })
         finished(done)
-        if (done.trouble?.code === 'no-bin' && !again) {
+        // (The photo itself is still there. A RAW file refused by itself stays, and is named.)
+        if (done.trouble?.code === 'no-bin' && !again && done.kept.some((p) => baseName(p) === f.name)) {
           trashed = done.removed.map(baseName)
           continue
         }

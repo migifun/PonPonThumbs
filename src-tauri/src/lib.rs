@@ -636,8 +636,8 @@ async fn plan_move(app: AppHandle, photo: Seen, dest: String) -> Result<PlanOut,
 
 /// What deleting `photo` would do. Changes nothing.
 #[tauri::command]
-async fn plan_delete(app: AppHandle, photo: Seen) -> Result<PlanOut, Trouble> {
-    on_own_thread(move || app.state::<AppState>().ops.plan_delete(Path::new(&photo.path), (photo.size, photo.mtime))).await.map_err(crashed)?
+async fn plan_delete(app: AppHandle, photo: Seen, again: bool) -> Result<PlanOut, Trouble> {
+    on_own_thread(move || app.state::<AppState>().ops.plan_delete(Path::new(&photo.path), (photo.size, photo.mtime), again)).await.map_err(crashed)?
 }
 
 #[derive(Serialize)]

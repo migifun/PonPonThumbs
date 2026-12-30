@@ -13,6 +13,8 @@ export type Plan = {
   raws_taken: string[]
   /** deleting: for good, there is no trash here */
   forever: boolean
+  /** ...because the trash has just refused these; the others go there if it takes them */
+  refused: string[]
 }
 export type Trouble = { code: string; names: string[]; detail: string }
 export type Outcome = {
@@ -20,6 +22,8 @@ export type Outcome = {
   moved: [string, string][]
   both: [string, string][]
   removed: string[]
+  /** ...those of them that are in the trash */
+  trashed: string[]
   kept: string[]
   undo: boolean
 }
@@ -87,14 +91,16 @@ export function moveQuestion(p: Plan, dest: string, place: string): Question {
 export const halfText = (trashed: string[]) => (trashed.length ? `${listed(trashed)}はゴミ箱に入れました。` : '')
 export const stayText = (p: Plan) => `${listed(p.files.map((f) => f.name))}は消さずに残しました。`
 
-export function deleteQuestion(p: Plan, refused = false, trashed: string[] = []): Question {
+export function deleteQuestion(p: Plan, trashed: string[] = []): Question {
   const { files, extra } = common(p)
   if (!p.forever) return { title: 'ゴミ箱に入れますか？', lines: [`${countText(p.files)}をゴミ箱に入れます。`, ...extra], files, ok: 'ゴミ箱に入れる', danger: true, ...rawChoice(p, '一緒にゴミ箱に入れる') }
+  const others = p.refused.length > 0 && (p.raws.length > 0 || p.files.some((f) => !p.refused.includes(f.name)))
   return {
     title: '完全に消えて、元に戻せません',
     lines: [
-      refused ? `${halfText(trashed)}${trashed.length ? `${listed(p.files.map((f) => f.name))}は` : ''}ゴミ箱に入れられませんでした。` : 'この場所（ルーターにつないだHDDなど）ではゴミ箱が使えません。',
+      p.refused.length ? `${halfText(trashed)}${listed(p.refused)}はゴミ箱に入れられませんでした。` : 'この場所（ルーターにつないだHDDなど）ではゴミ箱が使えません。',
       `「完全に消す」を押すと、${countText(p.files)}のファイルそのものが消えます。元に戻す方法はありません。`,
+      ...(others ? ['ゴミ箱に入れられるファイルがあれば、それは消さずにゴミ箱に入れます。'] : []),
       ...extra,
     ],
     files,
@@ -131,7 +137,7 @@ export function troubleText(t: Trouble): string {
     case 'expired':
       return '確認した内容が古くなりました。もう一度やり直してください。'
     case 'no-bin':
-      return 'ここではゴミ箱が使えません。'
+      return `${n || 'このファイル'}はゴミ箱に入れられませんでした。`
     case 'nothing':
       return '元に戻せる移動はありません。'
     default:
@@ -148,10 +154,13 @@ export function outcomeText(what: 'move' | 'undo' | 'delete', o: Outcome, plan: 
   const files = plan ? countText(plan.files) : `${o.moved.length}ファイル`
   const t = o.trouble
   if (what === 'delete') {
-    const gone = listed(o.removed.map(base))
-    if (!t) return plan?.forever ? `${files}を完全に消しました。` : `${files}をゴミ箱に入れました。`
-    if (!o.removed.length) return notDone(what, t)
-    return `一部だけ${plan?.forever ? '消しました' : 'ゴミ箱に入れました'}：${gone}。${listed(o.kept.map(base))}は残っています。${troubleText(t)}`
+    // By what became of each file, not by what was planned.
+    const erased = o.removed.filter((x) => !o.trashed.includes(x)).map(base)
+    if (!t && !erased.length) return `${files}をゴミ箱に入れました。`
+    if (!t && !o.trashed.length) return `${files}を完全に消しました。`
+    if (t && !o.removed.length) return notDone(what, t)
+    const did = `${erased.length ? `${listed(erased)}を完全に消しました。` : ''}${halfText(o.trashed.map(base))}`
+    return t ? `一部だけ終わりました：${did}${listed(o.kept.map(base))}は残っています。${troubleText(t)}` : did
   }
   if (!t) return what === 'undo' ? '移動を元に戻しました。' : `${files}を「${dest}」へ移動しました。`
   if (o.both.length) {

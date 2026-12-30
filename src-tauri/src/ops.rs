@@ -4,7 +4,8 @@
 //! would be done (shown to the user); `run` does exactly that, once, by the plan's
 //! number, and only if the files are still the ones planned. The UI never names
 //! files to `run`, nor can it ask for "delete for good": that is planned only where
-//! there is no trash (or where the trash has just refused that very file).
+//! there is no trash (or where the trash has just refused that very file; what goes with
+//! it is still offered to the trash first).
 //!
 //! Everything has to be inside the folder at the top of the folder list, links
 //! followed. One operation at a time.
@@ -70,13 +71,16 @@ pub struct PlanOut {
     pub raws_taken: Vec<String>,
     /// Deleting: true = for good, there is no trash here.
     pub forever: bool,
+    /// ...because the trash has just refused these. The others go there if it takes them.
+    pub refused: Vec<String>,
 }
 
 #[derive(Clone)]
 enum What {
     Move(PathBuf),
     Trash,
-    Forever,
+    /// The names the trash has just refused; none: there is no trash here.
+    Forever(Vec<String>),
 }
 struct Plan {
     id: u64,
@@ -104,6 +108,8 @@ pub struct Outcome {
     pub both: Vec<(String, String)>,
     /// deleted or in the trash
     pub removed: Vec<String>,
+    /// ...those of them that are in the trash
+    pub trashed: Vec<String>,
     /// not deleted / not moved, still in place
     pub kept: Vec<String>,
     /// can be undone now
@@ -250,9 +256,18 @@ impl Ops {
         if seen.0.is_some_and(|s| s != now.size) || seen.1.is_some_and(|m| m != now.mtime) {
             return Err(Fail::Changed(path.to_path_buf()).into());
         }
-        let u = live::unit_of(path)?;
+        let mut u = live::unit_of(path)?;
         let files = u.files.into_iter().map(|(p, r)| fsmove::stamp(&p).map(|s| (p, r, s))).collect::<Result<Vec<_>, _>>()?;
-        let raws = u.raws.iter().map(|n| dir.join(n)).map(|p| fsmove::stamp(&p).map(|s| (p, Role::Raw, s))).collect::<Result<Vec<_>, _>>()?;
+        // (Never taken along unasked, so one that cannot be read does not stop the photo.)
+        let mut raws = Vec::new();
+        for n in u.raws {
+            let p = dir.join(&n);
+            match fsmove::stamp(&p) {
+                Ok(s) => raws.push((p, Role::Raw, s)),
+                Err(Fail::Gone(_)) => {}
+                Err(_) => u.left.push(n),
+            }
+        }
         Ok(Unit { files, left: u.left, raws })
     }
 
@@ -264,7 +279,8 @@ impl Ops {
             left,
             raws: raws.iter().map(|r| name_of(&r.0)).collect(),
             raws_taken,
-            forever: matches!(what, What::Forever),
+            forever: matches!(what, What::Forever(_)),
+            refused: if let What::Forever(r) = &what { r.clone() } else { vec![] },
         };
         *self.plan.lock().unwrap() = Some(Plan { id, what, files, raws });
         out
@@ -294,14 +310,26 @@ impl Ops {
         Ok(self.keep(What::Move(dest.to_path_buf()), unit, raws_taken))
     }
 
-    pub fn plan_delete(&self, path: &Path, seen: (Option<u64>, Option<i64>)) -> Result<PlanOut, Trouble> {
+    /// `again`: the trash has just refused it (and only then is that remembered).
+    pub fn plan_delete(&self, path: &Path, seen: (Option<u64>, Option<i64>), again: bool) -> Result<PlanOut, Trouble> {
+        if !again {
+            self.refused.lock().unwrap().clear();
+        }
         self.plan_delete_with(path, seen, trash::bin_for)
     }
     fn plan_delete_with(&self, path: &Path, seen: (Option<u64>, Option<i64>), bin_for: impl Fn(&Path) -> Bin) -> Result<PlanOut, Trouble> {
         let unit = self.unit(path, seen)?;
-        let refused = self.refused.lock().unwrap().clone();
-        let no_bin = bin_for(&unit.files[0].0) == Bin::No || unit.files.iter().chain(&unit.raws).any(|(p, _, s)| refused.contains(&(p.clone(), *s)));
-        Ok(self.keep(if no_bin { What::Forever } else { What::Trash }, unit, vec![]))
+        // (A RAW file beside it that was refused says nothing about the photo.)
+        let refused: Vec<String> = unit.files.iter().filter(|(p, _, s)| self.was_refused(p, *s)).map(|f| name_of(&f.0)).collect();
+        let what = match bin_for(&unit.files[0].0) {
+            Bin::No => What::Forever(vec![]),
+            _ if !refused.is_empty() => What::Forever(refused),
+            _ => What::Trash,
+        };
+        Ok(self.keep(what, unit, vec![]))
+    }
+    fn was_refused(&self, p: &Path, s: Stamp) -> bool {
+        self.refused.lock().unwrap().iter().any(|r| r.0 == p && r.1 == s)
     }
 
     /// Does what was planned. A plan works once. `raws`: the RAW files of the same name
@@ -319,6 +347,12 @@ impl Ops {
         for (p, _, _) in &plan.files {
             self.inside(p.parent().unwrap_or(Path::new("")))?;
         }
+        let put = |p: &Path| match bin(p) {
+            Err(Refused::NoBin) => Err(Trouble { names: vec![name_of(p)], ..trouble("no-bin") }),
+            Err(Refused::Failed(e)) => Err(Fail::Io(p.to_path_buf(), e).into()),
+            Ok(()) => Ok(()),
+        };
+        let erase = |p: &Path| std::fs::remove_file(p).map_err(|e| Fail::Io(p.to_path_buf(), e.to_string()).into());
         match plan.what {
             What::Move(dest) => {
                 self.inside(&dest)?;
@@ -326,12 +360,39 @@ impl Ops {
                 let real = Real { cancel: &self.cancel, sizes: items.iter().map(|i| i.stamp.size).collect(), progress };
                 Ok(self.moved(&items, watch.unwrap_or(&real), true))
             }
-            What::Trash => Ok(self.delete(&plan.files, &|p| match bin(p) {
-                Err(Refused::NoBin) => Err(Trouble { names: vec![name_of(p)], ..trouble("no-bin") }),
-                Err(Refused::Failed(e)) => Err(Fail::Io(p.to_path_buf(), e).into()),
-                Ok(()) => Ok(()),
-            })),
-            What::Forever => Ok(self.delete(&plan.files, &|p| std::fs::remove_file(p).map_err(|e| Fail::Io(p.to_path_buf(), e.to_string()).into()))),
+            What::Trash => {
+                let mut out = self.delete(&plan.files, &put);
+                out.trashed = out.removed.clone();
+                Ok(out)
+            }
+            What::Forever(refused) if refused.is_empty() => Ok(self.delete(&plan.files, &erase)),
+            What::Forever(_) => {
+                // First whatever the trash does take, and only then the rest for good.
+                let mut out = Outcome::default();
+                let mut rest = Vec::new();
+                in_order(&mut plan.files);
+                let mut stop: Option<Trouble> = plan.files.iter().find_map(|(p, _, s)| fsmove::same(p, *s).err()).map(Into::into);
+                for f in plan.files {
+                    if stop.is_none() && !self.was_refused(&f.0, f.2) {
+                        let mut one = self.delete(std::slice::from_ref(&f), &put);
+                        if one.trouble.is_none() {
+                            out.removed.append(&mut one.removed);
+                            continue;
+                        }
+                        stop = one.trouble.filter(|t| t.code != "no-bin");
+                    }
+                    rest.push(f);
+                }
+                out.trashed = out.removed.clone();
+                if stop.is_some() {
+                    out.kept = rest.iter().map(|f| f.0.to_string_lossy().into_owned()).collect();
+                    out.trouble = stop;
+                    return Ok(out);
+                }
+                let mut gone = self.delete(&rest, &erase);
+                out.removed.append(&mut gone.removed);
+                Ok(Outcome { trouble: gone.trouble, kept: gone.kept, ..out })
+            }
         }
     }
 
@@ -401,16 +462,12 @@ impl Ops {
         Ok(out)
     }
 
-    /// The photo last: if one of the others fails, the photo has not been touched.
+    /// The photo after its video and edits: if one of these fails, the photo has not been
+    /// touched. The RAW file after it: refused by itself, it stays, a photo of its own.
     fn delete(&self, files: &[(PathBuf, Role, Stamp)], gone: &dyn Fn(&Path) -> Result<(), Trouble>) -> Outcome {
         let mut out = Outcome::default();
-        let mut order: Vec<_> = files.iter().collect();
-        order.sort_by_key(|f| match f.1 {
-            Role::Video => 0,
-            Role::Edits => 1,
-            Role::Raw => 2,
-            Role::Photo => 3,
-        });
+        let mut order = files.to_vec();
+        in_order(&mut order);
         // All must still be what was asked about before the first one goes.
         let mut stop: Option<Trouble> = order.iter().find_map(|(p, _, s)| fsmove::same(p, *s).err()).map(Into::into);
         for (p, _, s) in &order {
@@ -430,12 +487,21 @@ impl Ops {
         }
         if let Some(t) = stop {
             if t.code == "no-bin" {
-                *self.refused.lock().unwrap() = files.iter().filter(|f| t.names.contains(&name_of(&f.0))).map(|f| (f.0.clone(), f.2)).collect();
+                self.refused.lock().unwrap().extend(files.iter().filter(|f| t.names.contains(&name_of(&f.0))).map(|f| (f.0.clone(), f.2)));
             }
             out.trouble = Some(t);
         }
         out
     }
+}
+
+fn in_order(files: &mut Files) {
+    files.sort_by_key(|f| match f.1 {
+        Role::Video => 0,
+        Role::Edits => 1,
+        Role::Photo => 2,
+        Role::Raw => 3,
+    });
 }
 
 /// A listing after files left it and came into it.
