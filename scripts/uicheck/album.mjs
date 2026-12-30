@@ -240,7 +240,7 @@ export const albumCases = {
     const check = maker(out)
     await sleep(500)
     await p.click(await at(p, 'pic20-p001.jpg'), 2)
-    await sleep(400)
+    await p.ev('__rv.viewerUp()')
     await btn(p, 'vw-pick')
     await sleep(100)
     const on = await p.ev('document.getElementById("vw-pick").getAttribute("aria-pressed")')
