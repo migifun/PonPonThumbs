@@ -25,6 +25,8 @@ pub enum Kind {
     Other, // png / gif / webp / bmp / tiff …
     /// mov / mp4 / m4v (incl. the .MOV half of a Live Photo): duration + one frame.
     Video,
+    /// camera RAW: the pictures embedded in it (see `crate::raw`).
+    Raw,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -39,6 +41,11 @@ pub struct FileEntry {
 }
 
 impl Listing {
+    /// Not by an older version, which left out files that are shown now?
+    pub fn complete(&self) -> bool {
+        self.kinds >= KINDS
+    }
+
     /// Same folders and same file names (sizes/times ignored).
     pub fn same_names(&self, other: &Listing) -> bool {
         self.dirs == other.dirs
@@ -62,10 +69,23 @@ impl Listing {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Listing {
     pub dirs: Vec<String>,
     pub files: Vec<FileEntry>, // image files only
+    /// Which files were looked for (`KINDS` when it was listed). In the cache of an older
+    /// version: 0, and the kinds this one knows more are missing.
+    #[serde(default)]
+    pub kinds: u32,
+}
+
+/// Goes up when more kinds of files are listed. 1: camera RAW files.
+pub const KINDS: u32 = 1;
+
+impl Default for Listing {
+    fn default() -> Self {
+        Listing { dirs: vec![], files: vec![], kinds: KINDS }
+    }
 }
 
 pub fn image_kind(name: &str) -> Option<Kind> {
@@ -75,6 +95,7 @@ pub fn image_kind(name: &str) -> Option<Kind> {
         "heic" | "heif" | "hif" => Some(Kind::Heic),
         "png" | "gif" | "webp" | "bmp" | "tif" | "tiff" => Some(Kind::Other),
         "mov" | "mp4" | "m4v" => Some(Kind::Video),
+        e if crate::raw::EXTENSIONS.contains(&e) => Some(Kind::Raw),
         _ => None,
     }
 }
@@ -547,8 +568,8 @@ mod tests {
     #[test]
     fn known_sizes_are_kept_for_same_names() {
         let e = |n: &str, s: Option<u64>| FileEntry { name: n.into(), size: s, mtime: s.map(|s| s as i64) };
-        let prev = Listing { dirs: vec![], files: vec![e("a.jpg", Some(1)), e("b.jpg", Some(2))] };
-        let names = Listing { dirs: vec![], files: vec![e("a.jpg", None), e("c.jpg", None)] };
+        let prev = Listing { dirs: vec![], files: vec![e("a.jpg", Some(1)), e("b.jpg", Some(2))], ..Default::default() };
+        let names = Listing { dirs: vec![], files: vec![e("a.jpg", None), e("c.jpg", None)], ..Default::default() };
         assert!(!names.same_names(&prev));
         let m = names.with_known_from(Some(&prev));
         assert_eq!(m.files, vec![e("a.jpg", Some(1)), e("c.jpg", None)]);

@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 const BLOCK: u64 = 16 * 1024;
@@ -29,27 +29,45 @@ pub struct Source {
 pub struct Held {
     pub size: u64,
     pub mtime: i64,
-    /// from the start of the file, without gaps
-    data: Mutex<Vec<u8>>,
+    /// where in the file they start, and the bytes, without gaps
+    data: Mutex<(u64, Vec<u8>)>,
+    /// what it takes at most when all is read
+    want: AtomicU64,
 }
 
 impl Held {
     pub fn new(size: u64, mtime: i64) -> Self {
-        Self { size, mtime, data: Default::default() }
+        Self { size, mtime, data: Default::default(), want: AtomicU64::new(size) }
     }
     pub fn len(&self) -> usize {
-        self.data.lock().unwrap().len()
+        self.data.lock().unwrap().1.len()
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
     /// Bytes just read at `off`: kept if they follow what is there.
-    pub(crate) fn add(&self, off: usize, bytes: &[u8]) {
-        let mut d = self.data.lock().unwrap();
-        if off <= d.len() && off + bytes.len() > d.len() {
-            let from = d.len() - off;
-            d.extend_from_slice(&bytes[from..]);
+    pub(crate) fn add(&self, off: u64, bytes: &[u8]) {
+        let (from, d) = &mut *self.data.lock().unwrap();
+        let end = *from + d.len() as u64;
+        if (*from..=end).contains(&off) && off + bytes.len() as u64 > end {
+            d.extend_from_slice(&bytes[(end - off) as usize..]);
         }
+    }
+    /// What is there of the `len` bytes at `off`. Bytes of another part are let go.
+    fn part(&self, off: u64, len: usize) -> Vec<u8> {
+        self.want.store(len as u64, Ordering::Relaxed);
+        let (from, d) = &mut *self.data.lock().unwrap();
+        if *from != off {
+            (*from, *d) = (off, Vec::new());
+        }
+        d[..d.len().min(len)].to_vec()
+    }
+    pub fn want(&self) -> u64 {
+        self.want.load(Ordering::Relaxed)
+    }
+    /// Only a part of the file will be read, of about this size.
+    pub fn expect(&self, len: u64) {
+        self.want.store(len, Ordering::Relaxed);
     }
 }
 
@@ -170,6 +188,27 @@ impl Source {
         Ok(out)
     }
 
+    /// Reads a large part of the file (a picture embedded in a RAW file) in chunks,
+    /// checking for cancellation between them. Fewer bytes if the file ends before.
+    pub fn read_part(&mut self, off: u64, len: usize) -> io::Result<Vec<u8>> {
+        const CHUNK: usize = 1024 * 1024;
+        let len = len.min(self.size.saturating_sub(off) as usize);
+        let mut out = self.held.as_ref().map(|h| h.part(off, len)).unwrap_or_default();
+        while out.len() < len {
+            let at = out.len();
+            out.resize((at + CHUNK).min(len), 0);
+            let n = self.raw_read(off + at as u64, &mut out[at..])?;
+            out.truncate(at + n);
+            if n == 0 {
+                break;
+            }
+            if let Some(h) = &self.held {
+                h.add(off + at as u64, &out[at..]);
+            }
+        }
+        Ok(out)
+    }
+
     /// Reads the whole file in large chunks, checking for cancellation between chunks.
     /// Gives up (`FileTooLarge`) past `MAX_FULL_READ`, even if the file grew since opening.
     pub fn read_all(&mut self) -> io::Result<Vec<u8>> {
@@ -180,9 +219,9 @@ impl Source {
         let mut out = vec![0u8; self.size as usize];
         let mut off = 0usize;
         if let Some(h) = &self.held {
-            let d = h.data.lock().unwrap();
-            off = d.len().min(out.len());
-            out[..off].copy_from_slice(&d[..off]);
+            let d = h.part(0, out.len());
+            off = d.len();
+            out[..off].copy_from_slice(&d);
             if off == out.len() {
                 return Ok(out); // (all of it: nothing to ask the drive for)
             }
@@ -195,7 +234,7 @@ impl Source {
                 break;
             }
             if let Some(h) = &self.held {
-                h.add(off, &out[off..off + n]);
+                h.add(off as u64, &out[off..off + n]);
             }
             off += n;
         }

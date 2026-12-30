@@ -390,10 +390,14 @@ export const fileCases = {
     await sleep(150)
     const kept = [await p.ev('__rv.inFolder("c")'), (await ran(p)).length]
     out.push({ name: 'files: ...no: it stays', ok: j(kept) === j([48, 1]) && (await p.state()).visibleNames.includes(x), detail: j(kept) })
-    // Yes: gone, the next photo is selected and shown.
+    // Asked later: the trash first again. Then yes: gone, the next photo is selected and shown.
     await p.rightClick(await at(p, x))
     await p.click(await p.ev('__rv.menuAt("削除")'))
     await sleep(200)
+    q = await p.ev('__rv.ask()')
+    out.push({ name: 'files: ...deleting it later: the trash is asked first again', ok: !q?.forever && q?.ok === 'ゴミ箱に入れる', detail: j(q) })
+    await press(p)
+    await sleep(300)
     await press(p)
     await sleep(500)
     s = await p.state()

@@ -129,8 +129,17 @@
     picsize: { folders: { pic400: 20 }, start: 'pic400', made: 'all' },
     picbad: { folders: { picbad: 2 }, start: 'picbad', made: 'all', states: [2, 1] },
   })
+  // Camera RAW files (raw.mjs). raws: every 3rd photo of the folder has a RAW file of the
+  // same name beside it; onlyRaw: folders with nothing else.
+  Object.assign(cases, {
+    raw: { folders: { a: 30, 'b-raw': 6, c: 60, d: 12, 'z-raw': 4 }, start: 'c', made: 'all', raws: ['a', 'c'], onlyRaw: ['b-raw', 'z-raw'], unusable: 'c/c-p006.CR3', bin: 'yes' },
+    rawday: { folders: { c: 60, d: 12 }, start: 'c', made: 'all', raws: ['c'], group: 'day', dates: (f, i) => day(8, 1 + (Math.floor(i / 7) % 5)) },
+    rawoff: { folders: { a: 30, 'b-raw': 6, c: 60 }, start: 'c', made: ['a'], raws: ['a', 'c'], onlyRaw: ['b-raw'], hideRaw: true },
+    rawbin: { folders: { c: 40, d: 30 }, start: 'c', made: 'all', raws: ['c'], bin: 'refuses' },
+    rawbinraw: { folders: { c: 40, d: 30 }, start: 'c', made: 'all', raws: ['c'], bin: 'notraw' },
+  })
   const c = cases[which]
-  const file = (dir, name, made) => ({ path: `${dir}/${name}`, name, size: 1000, mtime: Date.UTC(2025, 0, 15), state: made ? 1 : 0, video: name.endsWith('.mov'), dur: null, taken: made ? taken : null })
+  const file = (dir, name, made) => ({ path: `${dir}/${name}`, name, size: 1000, mtime: Date.UTC(2025, 0, 15), state: made ? 1 : 0, video: name.endsWith('.mov'), raw: name.endsWith('.CR3'), dur: null, taken: made ? taken : null })
   /** capture time of a photo by its path */
   const takenBy = new Map()
   const takenOf = (p) => takenBy.get(p) ?? taken
@@ -153,6 +162,8 @@
     const ext = (c.videos || []).includes(rel) ? 'mov' : 'jpg'
     listings[dir] = { dirs: listings[dir]?.dirs || [], files: Array.from({ length: n }, (_, i) => file(dir, `${short}-p${String(i).padStart(3, '0')}.${ext}`, made)) }
     if ((c.pairs || []).includes(rel)) listings[dir].files = listings[dir].files.flatMap((f, i) => (i % 5 ? [f] : [f, file(dir, f.name.replace('.jpg', '.mov'), made)]))
+    if ((c.raws || []).includes(rel)) listings[dir].files = listings[dir].files.flatMap((f, i) => (i % 3 ? [f] : [file(dir, f.name.replace('.jpg', '.CR3'), made), f]))
+    if ((c.onlyRaw || []).includes(rel)) listings[dir].files = listings[dir].files.map((f) => file(dir, f.name.replace('.jpg', '.CR3'), made))
     if (made) for (const f of listings[dir].files) madeSet.add(f.path)
     if (c.dates) listings[dir].files.forEach((f, i) => takenBy.set(f.path, c.dates(rel, i)))
   }
@@ -169,7 +180,7 @@
   const isBroken = (path) => !!c.broken && path === `${LIB}/${c.broken}`
   const copy = (dir) => {
     const l = listings[dir] || { dirs: [], files: [] }
-    return { dirs: [...l.dirs], files: l.files.map((f, i) => ({ ...f, state: isBroken(f.path) ? 2 : c.states ? c.states[i] : madeSet.has(f.path) ? 1 : 0, size: c.sizes ? c.sizes[i] : f.size, taken: madeSet.has(f.path) && !c.noTaken && !(c.oldIn && !filled.has(f.path) && f.path.startsWith(`${LIB}/${c.oldIn}/`)) && !isBroken(f.path) ? takenOf(f.path) : null })) }
+    return { dirs: [...l.dirs], files: l.files.map((f, i) => ({ ...f, state: isBroken(f.path) || f.path === `${LIB}/${c.unusable}` ? 2 : c.states ? c.states[i] : madeSet.has(f.path) ? 1 : 0, size: c.sizes ? c.sizes[i] : f.size, taken: madeSet.has(f.path) && !c.noTaken && !(c.oldIn && !filled.has(f.path) && f.path.startsWith(`${LIB}/${c.oldIn}/`)) && !isBroken(f.path) ? takenOf(f.path) : null })) }
   }
 
   // The drive as the backend sees it when files are moved or deleted (ops.rs): it
@@ -189,6 +200,7 @@
   let cancelled = false
   const ran = []
   const unitOf = (p) => {
+    if (p.endsWith('.CR3')) return [p]
     const stem = p.replace(/\.\w+$/, '')
     return [`${stem}.jpg`, `${stem}.mov`].filter(has)
   }
@@ -197,8 +209,10 @@
     const files = unitOf(path)
     const hit = dest ? files.map((p) => `${dest}/${name(p)}`).filter((p) => has(p) || taken2.has(p)) : []
     if (hit.length) throw fail('exists', ...hit.map(name))
-    plan = { id: ++planId, files, what, dest }
-    return { id: planId, files: files.map((p) => ({ name: name(p), role: p.endsWith('.mov') ? 'video' : 'photo' })), left: [], forever: what === 'forever' }
+    const raws = path.endsWith('.CR3') ? [] : [path.replace(/\.\w+$/, '.CR3')].filter(has)
+    const rawsTaken = dest ? raws.filter((p) => has(`${dest}/${name(p)}`) || taken2.has(`${dest}/${name(p)}`)).map(name) : []
+    plan = { id: ++planId, files, raws, what, dest }
+    return { id: planId, files: files.map((p) => ({ name: name(p), role: p.endsWith('.mov') ? 'video' : p.endsWith('.CR3') ? 'raw' : 'photo' })), left: [], raws: raws.map(name), raws_taken: rawsTaken, forever: what === 'forever', refused: what === 'forever' && c.bin !== 'no' ? [name(files[0])] : [] }
   }
   const shift = (pairs) => {
     for (const [from, to] of pairs) {
@@ -215,7 +229,7 @@
     const touched = [...new Set([...(o.moved || []).flat(), ...(o.removed || [])].map(parent))]
     // (a folder without photos was never stored in the cache)
     const knows = touched.filter((d) => d !== `${LIB}/b-empty`)
-    return { trouble: null, moved: [], both: [], removed: [], kept: [], undo: false, ...o, touched, folders: knows.map(folderOut) }
+    return { trouble: null, moved: [], both: [], removed: [], trashed: [], kept: [], undo: false, ...o, touched, folders: knows.map(folderOut) }
   }
 
   const pressed = []
@@ -233,6 +247,8 @@
   const emit = (event, payload) => (handlers[event] || []).forEach((h) => cbs[h]({ event, payload, id: 0 }))
   // (hold: nothing is made until the driver says so)
   let held = !!c.hold
+  /** RAW files are shown (else nothing is made for them) */
+  let rawOn = true
   setInterval(() => {
     if (!session || held) return
     const out = []
@@ -244,7 +260,7 @@
       if (!p) {
         const fs = listings[session.dir]?.files || []
         const order = [...fs.slice(session.vis[0]), ...fs.slice(0, session.vis[0])]
-        p = order.find((f) => !madeSet.has(f.path))?.path
+        p = order.find((f) => !madeSet.has(f.path) && (rawOn || !f.raw))?.path
       }
       if (!p) break
       madeSet.add(p)
@@ -258,6 +274,7 @@
   localStorage.setItem('root', LIB)
   localStorage.setItem('last', `${LIB}/${c.start}`)
   localStorage.setItem('label', 'name')
+  if (c.hideRaw) localStorage.setItem('raw', 'hide')
   if (c.group) localStorage.setItem('group', c.group)
   const wait = (ms) => new Promise((r) => setTimeout(r, ms))
   window.__TAURI_INTERNALS__ = {
@@ -298,6 +315,9 @@
           if (c.openMs && gen > 1) await wait(c.openMs) // (the answer takes a moment: the page still has the old number)
           return res
         }
+        case 'set_raw':
+          rawOn = args.show
+          return null
         case 'set_visible':
           if (session && args.gen === session.gen) session.vis = [args.first, args.last]
           return null
@@ -346,11 +366,12 @@
         case 'plan_move':
           return makePlan(args.photo.path, 'move', args.dest)
         case 'plan_delete':
-          return makePlan(args.photo.path, c.bin === 'no' || refusedOnce ? 'forever' : 'trash')
+          return makePlan(args.photo.path, c.bin === 'no' || (args.again && refusedOnce) ? 'forever' : 'trash')
         case 'run_plan': {
           const pl = plan
           plan = null
           if (!pl || pl.id !== args.id) throw fail('expired')
+          if (args.raws) pl.files = [...pl.files, ...pl.raws]
           ran.push(pl)
           if (pl.what === 'move') {
             const pairs = pl.files.map((p) => [p, `${pl.dest}/${name(p)}`])
@@ -382,10 +403,19 @@
             refusedOnce = true
             const [video, rest] = [pl.files.filter((p) => p.endsWith('.mov')), pl.files.filter((p) => !p.endsWith('.mov'))]
             drop(video)
-            return outcome({ trouble: fail('no-bin', name(rest[0])), removed: video, kept: rest })
+            return outcome({ trouble: fail('no-bin', name(rest[0])), removed: video, trashed: video, kept: rest })
+          }
+          // (Only the RAW file is refused.)
+          if (pl.what === 'trash' && c.bin === 'notraw') {
+            const [raw, rest] = [pl.files.filter((p) => /\.cr3$/i.test(p)), pl.files.filter((p) => !/\.cr3$/i.test(p))]
+            if (raw.length) {
+              refusedOnce = true
+              drop(rest)
+              return outcome({ trouble: fail('no-bin', name(raw[0])), removed: rest, trashed: rest, kept: raw })
+            }
           }
           drop(pl.files)
-          return outcome({ removed: pl.files })
+          return outcome({ removed: pl.files, trashed: pl.what === 'trash' ? pl.files : [] })
         }
         case 'undo_move': {
           if (!last) throw fail('nothing')
@@ -430,12 +460,13 @@
     again: () => (refusedOnce = false),
     lose: (rel) => lost.add(`${LIB}/${rel}`),
     take: (rel) => taken2.add(`${LIB}/${rel}`),
+    has: (rel) => has(`${LIB}/${rel}`),
     inFolder: (rel) => listings[`${LIB}/${rel}`].files.length,
     ask() {
       const el = document.getElementById('ask')
       if (el.hidden) return null
       const t = (id) => document.getElementById(id).textContent
-      return { title: t('ask-title'), lines: t('ask-lines'), files: [...document.querySelectorAll('#ask-files li')].map((e) => e.textContent), ok: t('ask-ok'), focus: document.activeElement?.id, forever: el.classList.contains('forever') }
+      return { title: t('ask-title'), lines: t('ask-lines'), files: [...document.querySelectorAll('#ask-files li')].map((e) => e.textContent), ok: t('ask-ok'), focus: document.activeElement?.id, forever: el.classList.contains('forever'), choice: document.getElementById('ask-choice').hidden ? null : { text: t('ask-tick-text'), note: t('ask-note'), on: document.getElementById('ask-tick').checked, off: document.getElementById('ask-tick').disabled } }
     },
     rectOf(id) {
       const r = document.getElementById(id).getBoundingClientRect()

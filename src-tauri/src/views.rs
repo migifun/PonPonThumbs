@@ -34,6 +34,8 @@ const SLOT_WAIT: Duration = Duration::from_secs(3);
 /// Bytes of files kept for the next picture of the same photo, and how many files.
 const RECENT_BYTES: u64 = 96 * 1024 * 1024;
 const RECENT_FILES: usize = 6;
+/// About what the large picture in a RAW file takes, until its size is known.
+const RAW_PICTURE: u64 = 4 * 1024 * 1024;
 
 #[derive(Default)]
 pub struct Views {
@@ -48,18 +50,26 @@ struct Recent(Mutex<Vec<(String, Arc<Held>)>>);
 
 impl Recent {
     /// The place for the bytes of this version of the file. None: too big to keep.
+    /// (Of a RAW file only the picture shown is read, see `raw`.)
     fn of(&self, path: &str, size: u64, mtime: i64) -> Option<Arc<Held>> {
+        let raw = listing::image_kind(path) == Some(listing::Kind::Raw);
         let mut l = self.0.lock().unwrap();
         let old = l.iter().position(|(p, _)| p == path).map(|k| l.remove(k).1);
-        if size > RECENT_BYTES {
+        if size > RECENT_BYTES && !raw {
             return None;
         }
-        let h = old.filter(|h| (h.size, h.mtime) == (size, mtime)).unwrap_or_else(|| Arc::new(Held::new(size, mtime)));
+        let h = old.filter(|h| (h.size, h.mtime) == (size, mtime)).unwrap_or_else(|| {
+            let h = Held::new(size, mtime);
+            if raw {
+                h.expect(size.min(RAW_PICTURE));
+            }
+            Arc::new(h)
+        });
         l.insert(0, (path.to_string(), h.clone()));
         // (Counted by their full size: they may still be growing.)
         let mut sum = 0;
         l.retain(|(_, h)| {
-            sum += h.size;
+            sum += h.want();
             sum <= RECENT_BYTES
         });
         l.truncate(RECENT_FILES);

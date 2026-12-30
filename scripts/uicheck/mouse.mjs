@@ -10,6 +10,7 @@ import { availableParallelism } from 'node:os'
 import { dateCases } from './dates.mjs'
 import { fileCases } from './files.mjs'
 import { pictureCases } from './pictures.mjs'
+import { rawCases } from './raw.mjs'
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
@@ -551,7 +552,7 @@ Object.assign(cases, {
     return [{ name: 'mouse u5: a listing that never comes back does not hold up another folder opened', ok: seen.includes('c/day-3') && seen.includes('c/day-4'), detail: seen.join(' > ') }]
   },
 })
-Object.assign(cases, dateCases, fileCases, pictureCases)
+Object.assign(cases, dateCases, fileCases, pictureCases, rawCases)
 const flagsFor = { lastnew: ['--hide-scrollbars'], wiggle: ['--disable-smooth-scrolling'] }
 
 /** Cases timed against the app's own short waits: run on their own, after the
