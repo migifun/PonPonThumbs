@@ -557,7 +557,7 @@ const flagsFor = { lastnew: ['--hide-scrollbars'], wiggle: ['--disable-smooth-sc
 
 /** Cases timed against the app's own short waits: run on their own, after the
  * others (a busy machine draws frames late and hides what they look for). */
-export const alone = ['wiggle', 'pics', 'picslow']
+export const alone = ['wiggle', 'pics', 'picslow', 'picwho', 'picopen', 'picdel']
 
 /** which: 'parallel' (all but `alone`, at the same time) or 'alone' (those, one by one) */
 export async function runMouse(chrome, port, profileBase, which = 'parallel') {
