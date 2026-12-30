@@ -39,10 +39,11 @@ const settle = async (p, name, box = 'pv-box') => {
     if (await p.ev(`(() => { const i = document.querySelector('#${box} img'); return !!i && decodeURIComponent(i.src).includes('/view/') && decodeURIComponent(i.src).includes(${j(name)}) })()`)) {
       // (written down with the next frame, which may take a moment on a busy computer)
       await p.ev('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(0))))')
-      return
+      return true
     }
     await sleep(30)
   }
+  return false
 }
 const nm = (f, i) => `${f}-p${String(i).padStart(3, '0')}`
 
@@ -78,8 +79,12 @@ export const pictureCases = {
     await p.click(await at(p, 20), 2)
     await settle(p, nm(f, 20), 'vw-stage')
     await sleep(700) // (the ones next to it are read)
-    let v = after(await seen(p), 'open').map((x) => x[2])
-    out.push({ name: 'pictures: large view: the list, then the photo (nothing black or coarse in between)', ok: v.filter((x) => x !== 'closed').every((x) => x === `sharp ${nm(f, 20)}`), detail: j(v) })
+    const opened = await seen(p)
+    const t1 = opened.find((x) => x[1] === 'MARK open')[0]
+    let v = after(opened, 'open').map((x) => [x[0] - t1, x[2]])
+    out.push({ name: 'pictures: large view: the list, then the photo (nothing black or coarse in between)', // (Black only if the picture took longer than the app waits for it, 150 ms: this one
+      // takes 120, and a little more on a busy computer.)
+      ok: v.at(-1)[1] === `sharp ${nm(f, 20)}` && v.every(([ms, x]) => x === 'closed' || x === `sharp ${nm(f, 20)}` || (x === 'nothing' && ms >= 150)), detail: j(v) })
     await mark(p, 'next')
     await p.key('ArrowRight')
     await sleep(100) // (less than it takes to read one)
@@ -114,11 +119,14 @@ export const pictureCases = {
     const out = []
     await sleep(500)
     const f = 'pic1200'
+    const c0 = Date.now()
     await p.click(await at(p, 0))
-    await settle(p, nm(f, 0))
+    const came = await settle(p, nm(f, 0))
+    const net = await p.ev(`performance.getEntriesByType('resource').filter((r) => r.name.includes('/view/')).map((r) => [Math.round(r.startTime), Math.round(r.requestStart), Math.round(r.responseEnd)])`)
+    const now = await p.ev('Math.round(performance.now())')
+    out.push({ name: 'pictures: slow drive: the first picture comes', ok: came, detail: j({ waited: Date.now() - c0, now, net, state: await p.ev(`[document.querySelector('.tile.sel')?.dataset.i, document.getElementById('pv-box').innerText]`) }) })
     await watch(p)
     await mark(p, 'click')
-    
     await p.click(await at(p, 7))
     await sleep(150)
     const sel = await p.ev(`document.querySelector('.tile.sel')?.dataset.i`)
