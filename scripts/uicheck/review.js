@@ -138,6 +138,12 @@
     rawbin: { folders: { c: 40, d: 30 }, start: 'c', made: 'all', raws: ['c'], bin: 'refuses' },
     rawbinraw: { folders: { c: 40, d: 30 }, start: 'c', made: 'all', raws: ['c'], bin: 'notraw' },
   })
+  // The album at the bottom (album.mjs): photos ticked, copied together.
+  Object.assign(cases, {
+    album: { folders: { a: 12, c: 60, d: 30 }, start: 'c', made: 'all', pairs: ['c'], bin: 'yes' },
+    albumcopy: { folders: { a: 12, c: 60, d: 30 }, start: 'c', made: 'all', raws: ['c'], bin: 'yes', copyMs: 1500 },
+    albumview: { folders: { pic20: 30 }, start: 'pic20', made: 'all' },
+  })
   const c = cases[which]
   const file = (dir, name, made) => ({ path: `${dir}/${name}`, name, size: 1000, mtime: Date.UTC(2025, 0, 15), state: made ? 1 : 0, video: name.endsWith('.mov'), raw: name.endsWith('.CR3'), dur: null, taken: made ? taken : null })
   /** capture time of a photo by its path */
@@ -231,6 +237,19 @@
     const knows = touched.filter((d) => d !== `${LIB}/b-empty`)
     return { trouble: null, moved: [], both: [], removed: [], trashed: [], kept: [], undo: false, ...o, touched, folders: knows.map(folderOut) }
   }
+
+  // The album: what was looked at, and copies made (names, by folder copied to).
+  const looked = new Map()
+  const copies = {}
+  let copyTo = '/copies/trip'
+  let free = 1e12
+  /** `album_look` waits until it is let go */
+  let hold = null
+  /** these are at the destination already, by size and date; the number that is not the same */
+  let allThere = null
+  let copyPlan = null
+  const copied = []
+  const numbered = (n, k) => (k < 2 ? n : n.replace(/(\.\w+)$/, ` (${k})$1`))
 
   const pressed = []
   for (const t of ['pointerdown', 'keydown']) addEventListener(t, () => pressed.push(performance.now()), true)
@@ -424,6 +443,51 @@
           shift(pairs)
           return outcome({ moved: pairs })
         }
+        case 'plugin:dialog|open':
+          return copyTo
+        case 'album_look': {
+          await wait(5)
+          while (hold) await hold.p
+          if (lost.has(args.path) || !has(args.path)) throw fail('gone', name(args.path))
+          const id = ++planId
+          looked.set(id, unitOf(args.path))
+          return { id, files: unitOf(args.path).map((p) => ({ path: p, name: name(p), role: 'photo', size: 1024 * 1024 })), left: [] }
+        }
+        case 'plan_copy': {
+          const there = (copies[args.dest] ||= [])
+          const items = args.ids.map((id) => ({ id, files: looked.get(id), k: 1 }))
+          for (const i of items) while (i.files.some((p) => there.includes(numbered(name(p), i.k)))) i.k++
+          const all = items.flatMap((i) => i.files)
+          const raws = all.filter((p) => p.endsWith('.jpg')).map((p) => p.replace('.jpg', '.CR3')).filter((p) => has(p) && !all.includes(p))
+          copyPlan = { id: ++planId, items, raws, dest: args.dest, allThere }
+          if (allThere) return { id: planId, photos: 0, files: 0, bytes: 0, renamed: [], already: items.length, raws: [], raw_bytes: 0, free }
+          return { id: planId, photos: items.length, files: all.length, bytes: all.length * 1024 * 1024, renamed: items.flatMap((i) => (i.k > 1 ? i.files.map((p) => [name(p), numbered(name(p), i.k)]) : [])), already: 0, raws: raws.map(name), raw_bytes: raws.length * 1024 * 1024, free }
+        }
+        case 'run_copy': {
+          const pl = copyPlan
+          copyPlan = null
+          if (!pl || pl.id !== args.id) throw fail('expired')
+          cancelled = false
+          const items = []
+          let files = 0
+          for (const [n, i] of pl.items.entries()) {
+            for (let k = 0; k < 4 && !cancelled; k++) {
+              emit('copy-progress', { done: n * 4 + k, total: pl.items.length * 4, n: n + 1, of: pl.items.length })
+              await wait((c.copyMs || 100) / 4 / pl.items.length)
+            }
+            const list = [...i.files, ...(args.raws ? pl.raws.filter((r) => i.files.some((p) => p.replace('.jpg', '.CR3') === r)) : [])]
+            const names = list.map((p) => [name(p), numbered(name(p), i.k)])
+            const gone = list.find((p) => lost.has(p))
+            const state = cancelled ? 'left' : gone ? 'failed' : pl.allThere && n >= pl.allThere.other ? 'already' : 'copied'
+            if (state === 'copied') {
+              copies[pl.dest].push(...names.map((x) => x[1]))
+              files += list.length
+            }
+            items.push({ id: i.id, state, names, trouble: gone ? fail('gone', name(gone)) : null, stays: [], notes: [] })
+          }
+          copied.push([pl.dest, items.filter((i) => i.state === 'copied').flatMap((i) => i.names.map((x) => x[1]))])
+          return { trouble: cancelled ? fail('cancelled') : null, items, files }
+        }
         case 'cancel_op':
           cancelled = true
           return null
@@ -457,8 +521,44 @@
       const t = pressed.splice(0)
       return Math.max(0, ...t.slice(1).map((x, k) => x - t[k]))
     },
+    /** the album: [name shown, mark] of each, the count, what was copied */
+    album: () => ({
+      items: [...document.querySelectorAll('.al-item')].map((e) => name(e.dataset.path)),
+      marks: [...document.querySelectorAll('.al-item')].map((e) => e.querySelector('.vbadge, .rawbadge')?.textContent ?? ''),
+      bad: [...document.querySelectorAll('.al-item.bad')].map((e) => name(e.dataset.path)),
+      count: document.getElementById('al-count').textContent,
+      empty: document.getElementById('album').classList.contains('none'),
+      busy: document.getElementById('al-run').hidden ? null : document.getElementById('al-text').textContent,
+      picked: [...document.querySelectorAll('.tile.picked')].map((e) => e.dataset.path.slice(LIB.length + 1)).sort(),
+      height: document.getElementById('album').offsetHeight,
+    }),
+    copied: () => copied,
+    holdLooks(on) {
+      if (on) {
+        hold = {}
+        hold.p = new Promise((r) => (hold.go = r))
+      } else {
+        const h = hold
+        hold = null
+        h?.go()
+      }
+    },
+    /** all there already, but the first `other` differ when they are compared */
+    setThere: (other) => (allThere = other === null ? null : { other }),
+    setCopy: (to, room = 1e12) => ([copyTo, free] = [to, room]),
+    /** the tick of a tile, by file name; the × of a photo in the album */
+    tickAt(n) {
+      const r = [...document.querySelectorAll('.tile')].find((e) => e.dataset.path?.endsWith('/' + n))?.querySelector('.chk').getBoundingClientRect()
+      return r ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } : null
+    },
+    itemAt(n, part = '') {
+      const e = [...document.querySelectorAll('.al-item')].find((e) => e.dataset.path.endsWith('/' + n))
+      const r = (part ? e?.querySelector(part) : e)?.getBoundingClientRect()
+      return r ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height * (part ? 0.5 : 0.75)) } : null
+    },
     again: () => (refusedOnce = false),
     lose: (rel) => lost.add(`${LIB}/${rel}`),
+    back: (rel) => lost.delete(`${LIB}/${rel}`),
     take: (rel) => taken2.add(`${LIB}/${rel}`),
     has: (rel) => has(`${LIB}/${rel}`),
     inFolder: (rel) => listings[`${LIB}/${rel}`].files.length,

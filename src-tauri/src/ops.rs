@@ -20,11 +20,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
+mod album;
+pub use album::{CopyOutcome, CopyPlanOut, Looked};
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Trouble {
     /// gone, changed, exists, differs, cancelled, io, away (folder not reachable),
     /// outside, same (already in that folder), kind (not a photo or video), busy,
-    /// expired, no-bin (nothing deleted), nothing (nothing to undo)
+    /// expired, no-bin (nothing deleted), nothing (nothing to undo), full (no space),
+    /// too-big (for that drive), dest-away (the folder copied to)
     pub code: &'static str,
     pub names: Vec<String>,
     pub detail: String,
@@ -39,13 +43,20 @@ fn trouble(code: &'static str) -> Trouble {
 
 impl From<Fail> for Trouble {
     fn from(f: Fail) -> Self {
+        let folder = |p: PathBuf| p.parent().map(Path::to_path_buf).unwrap_or(p);
         let (code, p, detail) = match f {
             // The whole folder is away (drive unplugged): not "the photo is gone".
-            Fail::Gone(p) | Fail::Io(p, _) if !p.parent().is_some_and(Path::is_dir) => ("away", p, String::new()),
+            Fail::Gone(p) | Fail::Io(p, _) if !p.parent().is_some_and(Path::is_dir) => ("away", folder(p), String::new()),
+            // (A temporary file means nothing to the user: the folder it was in.)
+            Fail::Gone(p) if fsmove::is_temp(&p) => ("away", folder(p), String::new()),
+            Fail::Io(p, e) if fsmove::is_temp(&p) => ("io", folder(p), e),
             Fail::Gone(p) => ("gone", p, String::new()),
             Fail::Changed(p) => ("changed", p, String::new()),
             Fail::Exists(p) => ("exists", p, String::new()),
             Fail::Differs(p) => ("differs", p, String::new()),
+            Fail::Full(p) => ("full", p, String::new()),
+            Fail::TooBig(p) => ("too-big", p, String::new()),
+            Fail::Date(p) => ("date", p, String::new()),
             Fail::Cancelled => return trouble("cancelled"),
             Fail::Io(p, e) => ("io", p, e),
         };
@@ -133,6 +144,7 @@ pub struct Ops {
     told: AtomicBool,
     /// Counts the changes made here, see `still`.
     changes: Mutex<u64>,
+    album: album::Album,
 }
 
 struct Busy<'a>(&'a AtomicBool, #[allow(dead_code)] Option<fsmove::Alone>);
@@ -179,6 +191,7 @@ impl Ops {
             cancel: Default::default(),
             told: Default::default(),
             changes: Default::default(),
+            album: Default::default(),
         }
     }
 
@@ -249,6 +262,11 @@ impl Ops {
             return Err(trouble("outside"));
         }
         self.inside(dir)?;
+        self.gather(path, seen)
+    }
+    /// (`path` was found to be inside the folder opened.)
+    fn gather(&self, path: &Path, seen: (Option<u64>, Option<i64>)) -> Result<Unit, Trouble> {
+        let dir = path.parent().unwrap_or(Path::new(""));
         if image_kind(&name_of(path)).is_none() {
             return Err(trouble("kind"));
         }
@@ -439,6 +457,8 @@ impl Ops {
                 *self.last.lock().unwrap() = None;
             }
         }
+        let moved: Vec<_> = out.moved.iter().zip(&out.stamps).map(|((a, b), s)| (PathBuf::from(a), PathBuf::from(b), s.1)).collect();
+        self.album_follows(&moved);
         out
     }
 
@@ -513,5 +533,7 @@ pub fn edit_listing(l: &mut Listing, gone: &[String], new: &[(String, Stamp)]) {
     l.files.sort_by(|a, b| crate::listing::natural_cmp(&a.name, &b.name));
 }
 
+#[cfg(test)]
+mod album_tests;
 #[cfg(test)]
 mod tests;

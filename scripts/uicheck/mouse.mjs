@@ -11,6 +11,7 @@ import { dateCases } from './dates.mjs'
 import { fileCases } from './files.mjs'
 import { pictureCases } from './pictures.mjs'
 import { rawCases } from './raw.mjs'
+import { albumCases } from './album.mjs'
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
@@ -552,7 +553,7 @@ Object.assign(cases, {
     return [{ name: 'mouse u5: a listing that never comes back does not hold up another folder opened', ok: seen.includes('c/day-3') && seen.includes('c/day-4'), detail: seen.join(' > ') }]
   },
 })
-Object.assign(cases, dateCases, fileCases, pictureCases, rawCases)
+Object.assign(cases, dateCases, fileCases, pictureCases, rawCases, albumCases)
 const flagsFor = { lastnew: ['--hide-scrollbars'], wiggle: ['--disable-smooth-scrolling'] }
 
 /** Cases timed against the app's own short waits: run on their own, after the
@@ -567,7 +568,7 @@ export async function runMouse(chrome, port, profileBase, which = 'parallel') {
         p = await openPage(chrome, `${profileBase}-mouse-${k}`, `http://127.0.0.1:${port}/?review=${k}`, flagsFor[k])
         return await f(p)
       } catch (e) {
-        return [{ name: `mouse ${k}`, ok: false, detail: String(e) }]
+        return [{ name: `mouse ${k}`, ok: false, detail: String(e?.stack ?? e) }]
       } finally {
         p?.close()
       }

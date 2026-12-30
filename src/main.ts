@@ -13,6 +13,7 @@ import { groupByDate, settled, type Group, type GroupMode } from './dategroups.t
 import { CacheStatusStore, type CacheStatus } from './cachestatus.ts'
 import { baseName, isUnder, join, looksLikeMediaFile, parentOf } from './paths.ts'
 import { deleteQuestion, halfText, moveQuestion, placeText, stayText, notDone, outcomeText, troubleText, withRaws, type Outcome, type Plan, type Question, type Trouble } from './fileops.ts'
+import { copyQuestion, copyResult, notCopied, notPicked, sizeText, tooFull, type CopyDone, type CopyPlan } from './albumtext.ts'
 import { PictureBox } from './picture.ts'
 import { heicNotice, storeFailedText, storeLabel, type HeicSupport } from './heicnotice.ts'
 
@@ -886,6 +887,12 @@ function makeTile(s: Section, cell: number): HTMLDivElement {
     fillLabel(el, lbl, f)
     fillBox(el, box, f)
     if (f.path === sel) el.classList.add('sel')
+    const chk = document.createElement('div')
+    chk.className = 'chk'
+    chk.textContent = '✓'
+    chk.setAttribute('role', 'checkbox')
+    lbl.before(chk)
+    markPicked(el)
   }
   return el
 }
@@ -1097,6 +1104,11 @@ const clicks = new ClickPairs()
 scroller.addEventListener('click', (e) => {
   const r = shownAt(e)
   const f = r && fileOfShown(r)
+  if (f && (e.target as HTMLElement).closest('.chk')) {
+    clicks.click(null) // (nor is it half of a double click)
+    album.toggle(f)
+    return
+  }
   if (!f) clicks.click(null)
   if (!r) return
   if (!f) openFolder(r.sec.dirs[r.cell])
@@ -1442,6 +1454,7 @@ function handleThumbs(t: ThumbsOut) {
   const touched = new Set<Section>()
   for (const item of t.items) {
     lateStates.set(item[0], item)
+    album.thumb(item)
     // (also photos of other folders on screen, see tellShown)
     const at = findFile(item[0])
     if (!at) {
@@ -2267,6 +2280,7 @@ const viewer = new (class {
     $<HTMLButtonElement>('vw-next').disabled = k < 0 || (k >= list.length - 1 && !this.more(1))
     $('vw-name').textContent = f.name
     $('vw-name').title = f.path
+    this.refreshPick()
     this.refreshMeta()
     if (at.sec !== curSec || switching) {
       // On into the next folder: the backend moves there first (pictures are only
@@ -2305,6 +2319,14 @@ const viewer = new (class {
     })
   }
 
+  /** The button that puts the photo into the album. */
+  refreshPick() {
+    if (!this.isOpen() || !this.path) return
+    const on = album.has(this.path)
+    $('vw-pick').textContent = on ? '✓ 一時アルバムに入っています' : '一時アルバムに入れる'
+    $('vw-pick').setAttribute('aria-pressed', String(on))
+  }
+
   /** reselect: the last photo seen becomes the selection (and is scrolled to). */
   close(reselect = true) {
     if (!this.isOpen()) return
@@ -2327,6 +2349,9 @@ const viewer = new (class {
 $('vw-close').addEventListener('click', () => viewer.close())
 $('vw-prev').addEventListener('click', () => viewer.step(-1))
 $('vw-next').addEventListener('click', () => viewer.step(1))
+$('vw-pick').addEventListener('click', () => {
+  withFace(viewer.pic, (f) => album.toggle(f))
+})
 $('vw-os').addEventListener('click', () => {
   withFace(viewer.pic, openInOs)
 })
@@ -2372,15 +2397,15 @@ const NO_AFTER = 400
 const QUIET = 700
 
 /** A question on top of everything. Resolves with something only by its button: what was
- *  ticked. */
+ *  ticked. `harmless` (nothing is moved or deleted): answered sooner, yes is chosen. */
 let question: { key(e: KeyboardEvent): void } | null = null
-function askUser(q: Question, f: FileInfo, forever = false): Promise<{ ticked: boolean } | null> {
+function askUser(q: Question, f: FileInfo | null, forever = false, harmless = false): Promise<{ ticked: boolean } | null> {
   hideMenu()
   const el = $<HTMLDivElement>('ask')
   const ok = $<HTMLButtonElement>('ask-ok')
   const no = $<HTMLButtonElement>('ask-no')
   $('ask-title').textContent = q.title
-  $('ask-pic').replaceChildren(faceOf(f))
+  $('ask-pic').replaceChildren(...(f ? [faceOf(f)] : []))
   $('ask-lines').replaceChildren(
     ...q.lines.map((t) => {
       const p = document.createElement('p')
@@ -2415,6 +2440,8 @@ function askUser(q: Question, f: FileInfo, forever = false): Promise<{ ticked: b
     )
   }
   ok.textContent = q.ok
+  ok.hidden = !!q.only
+  no.textContent = q.only ?? 'やめる'
   el.classList.toggle('danger', q.danger)
   el.classList.toggle('forever', forever)
   el.classList.add('wait')
@@ -2429,7 +2456,7 @@ function askUser(q: Question, f: FileInfo, forever = false): Promise<{ ticked: b
   el.classList.toggle('left', forever)
   if (under()) el.classList.toggle('left')
   // Enter does what the focused button says: "no", until another one is chosen.
-  no.focus()
+  ;(harmless && !q.only ? ok : no).focus()
   return new Promise((resolve) => {
     let [yesOk, noOk] = [false, false]
     let shown = 0
@@ -2440,7 +2467,7 @@ function askUser(q: Question, f: FileInfo, forever = false): Promise<{ ticked: b
       last = now
       if (press.down || now - press.t < QUIET) return
       noOk ||= shown >= NO_AFTER
-      if (yesOk || shown < YES_AFTER) return
+      if (yesOk || shown < (harmless ? NO_AFTER : YES_AFTER)) return
       yesOk = true
       el.classList.remove('wait')
       ok.removeAttribute('aria-disabled')
@@ -2462,7 +2489,7 @@ function askUser(q: Question, f: FileInfo, forever = false): Promise<{ ticked: b
           end(false)
         } else if (e.key === 'Tab' || e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
           e.preventDefault()
-          const stops: HTMLElement[] = tick.disabled ? [no, ok] : [no, ok, tick]
+          const stops: HTMLElement[] = q.only ? [no] : tick.disabled ? [no, ok] : [no, ok, tick]
           const back = e.shiftKey || e.key === 'ArrowLeft'
           stops[(stops.indexOf(document.activeElement as HTMLElement) + (back ? stops.length - 1 : 1)) % stops.length].focus()
         } else if (e.key === ' ' && !e.repeat && document.activeElement === tick) {
@@ -2544,7 +2571,7 @@ async function running(text: string, cmd: string, args: Record<string, unknown>)
 }
 let progress: ((p: { done: number; total: number }) => void) | null = null
 listen<{ done: number; total: number }>('op-progress', (e) => progress?.(e.payload))
-listen('op-closing', () => toast('写真の移動か削除が終わっていません。もう一度閉じると、途中でも終わります（元の写真は残ります）。', { bad: true }))
+listen('op-closing', () => toast('写真の移動・削除・コピーが終わっていません。もう一度閉じると、途中でも終わります（元の写真は残ります）。', { bad: true }))
 
 function movePhoto(f: FileInfo, dest: string) {
   if (!isShown(f)) return Promise.resolve()
@@ -2662,6 +2689,7 @@ function finished(done: OpDone) {
   }
   const inView = viewer.isOpen() ? next(viewer.photos(), viewer.path) : undefined
   const selected = next(sectionOf(sel === null ? null : parentOf(sel))?.files ?? [], sel)
+  album.follow(done)
   nextComes = !!selected && inView === undefined
   for (const l of done.folders) folderNow(l)
   nextComes = false
@@ -2711,7 +2739,7 @@ let edgeTimer = 0
 const DRAG_FROM = 6
 
 scroller.addEventListener('pointerdown', (e) => {
-  if (e.button !== 0 || e.ctrlKey || question || drag) return
+  if (e.button !== 0 || e.ctrlKey || question || drag || (e.target as HTMLElement).closest('.chk')) return
   const r = shownAt(e)
   const f = r && fileOfShown(r)
   if (f) drag = { f, el: r.el, x: e.clientX, y: e.clientY, id: e.pointerId, on: false }
@@ -2818,6 +2846,299 @@ function endDrag(drop: boolean) {
   if (drop && to !== null) movePhoto(d.f, to)
 }
 
+// ------------------------------------------------------------------ the album
+//
+// Photos ticked in any folders wait at the bottom of the window, to be copied together
+// to a folder the user chooses (backend: ops/album.rs). A tick is not the selection:
+// it does not select, open or drag, and the originals are only ever read.
+
+type AlbumItem = {
+  /** the photo as shown when it was ticked (a copy: its folder may be gone from the list) */
+  f: FileInfo
+  /** what belongs to it (a Live Photo: both files). Until the backend has looked: itself */
+  files: { path: string; name: string; size: number }[]
+  /** the backend's number for it; null: not looked at yet */
+  id: number | null
+  el: HTMLDivElement
+}
+type Looked = { id: number; files: { path: string; name: string; role: string; size: number }[]; left: string[] }
+
+const album = new (class {
+  items: AlbumItem[] = []
+  /** looked at one after another (it reads a little from the drive) */
+  private queue: Promise<unknown> = Promise.resolve()
+  private strip = $('al-strip')
+  private busy = false
+
+  private find(path: string) {
+    return this.items.find((x) => x.files.some((f) => f.path === path))
+  }
+  has(path: string) {
+    return !!this.find(path)
+  }
+
+  toggle(f: FileInfo) {
+    const x = this.find(f.path)
+    if (x) this.remove(x)
+    else this.add(f)
+  }
+
+  private add(f: FileInfo) {
+    const x: AlbumItem = { f: { ...f }, files: [{ path: f.path, name: f.name, size: f.size ?? 0 }], id: null, el: document.createElement('div') }
+    this.items.push(x)
+    this.draw(x)
+    this.strip.append(x.el)
+    this.strip.scrollLeft = this.strip.scrollWidth
+    this.changed()
+    this.queue = this.queue.then(() => this.look(x))
+  }
+
+  private async look(x: AlbumItem) {
+    if (!this.items.includes(x)) return // (taken out again)
+    try {
+      await rootSet
+      const r = await invoke<Looked>('album_look', { path: x.f.path })
+      if (!this.items.includes(x)) return
+      // Its other half is in already (both ticked quickly): once is enough.
+      if (this.items.some((y) => y !== x && y.id !== null && r.files.some((f) => y.files.some((g) => g.path === f.path)))) return this.remove(x)
+      x.id = r.id
+      x.files = r.files
+      // Of a Live Photo, the photo is shown.
+      const main = r.files[0].path === x.f.path ? undefined : fileOf(r.files[0].path)
+      if (main) x.f = { ...main }
+      this.draw(x)
+    } catch (e) {
+      if (!this.items.includes(x)) return
+      this.remove(x)
+      const t = asTrouble(e)
+      toast(notPicked(x.f.name, t), { bad: true })
+      stale(t, x.f)
+    }
+    this.changed()
+  }
+
+  private remove(x: AlbumItem) {
+    this.items = this.items.filter((y) => y !== x)
+    x.el.remove()
+    this.changed()
+  }
+
+  /** Empty, by the user only. The one thing that takes many out at once: can be taken back. */
+  clear() {
+    const was = this.items
+    this.items = []
+    this.strip.replaceChildren()
+    this.changed()
+    toast(`一時アルバムを空にしました（${was.length}枚。写真のファイルはそのままです）。`, {
+      button: '元に戻す',
+      run: () => {
+        hideToast()
+        this.items = [...was.filter((x) => !x.files.some((f) => this.has(f.path))), ...this.items]
+        this.strip.replaceChildren(...this.items.map((x) => x.el))
+        this.changed()
+        for (const x of this.items) if (x.id === null) this.queue = this.queue.then(() => this.look(x))
+      },
+    })
+  }
+
+  private draw(x: AlbumItem) {
+    const { f, el } = x
+    el.className = 'al-item'
+    el.dataset.path = f.path
+    el.title = `${f.path}\n${x.files.map((g) => g.name).join('、')}\nクリックで一覧に出す`
+    const kind = document.createElement('span')
+    kind.textContent = f.video ? '動画' : (f.name.split('.').pop() || '?').toUpperCase()
+    el.replaceChildren(kind)
+    if (f.state === 1) {
+      const img = new Image()
+      img.draggable = false
+      img.decoding = 'async'
+      img.onerror = () => img.replaceWith(kind)
+      img.src = thumbUrl(f)
+      kind.replaceWith(img)
+    }
+    if (f.raw) el.append(rawBadge())
+    const live = !f.video && x.files.some((g) => g.path !== f.path && looksLikeVideo(g.name))
+    if (f.video || live) {
+      const b = document.createElement('div')
+      b.className = 'vbadge'
+      b.textContent = live ? 'LIVE' : '▶'
+      el.append(b)
+    }
+    const out = document.createElement('button')
+    out.className = 'x'
+    out.textContent = '×'
+    out.title = '一時アルバムから外す（写真のファイルはそのまま）'
+    out.setAttribute('aria-label', `${f.name}を外す`)
+    out.addEventListener('click', (e) => {
+      e.stopPropagation()
+      this.remove(x)
+    })
+    el.append(out)
+    el.onclick = () => showInList(x.f)
+  }
+
+  /** What depends on the album, everywhere on screen. */
+  changed() {
+    const n = this.items.length
+    const box = $('album')
+    const was = box.classList.contains('none')
+    box.classList.toggle('none', !n && !this.busy)
+    if (was !== box.classList.contains('none')) queueRender()
+    scroller.classList.toggle('picking', n > 0)
+    const bytes = this.items.reduce((a, x) => a + x.files.reduce((b, f) => b + f.size, 0), 0)
+    $('al-count').textContent = n ? `${n}枚・${sizeText(bytes)}${this.items.some((x) => x.id === null) ? '…' : ''}` : ''
+    $<HTMLButtonElement>('al-save').disabled = $<HTMLButtonElement>('al-clear').disabled = !n
+    for (const r of rendered.values()) if (r.cell >= 0) markPicked(r.el)
+    viewer.refreshPick()
+  }
+
+  /** A thumbnail was made. */
+  thumb(item: ThumbItem) {
+    const x = this.items.find((y) => y.f.path === item[0])
+    if (!x) return
+    applyResult(x.f, item)
+    this.draw(x)
+  }
+
+  /** Photos were moved (still in the album) or deleted here (not any more). */
+  follow(done: OpDone) {
+    const to = new Map(done.moved)
+    const gone = new Set(done.removed)
+    for (const x of [...this.items]) {
+      if (gone.has(x.f.path)) {
+        this.remove(x)
+        continue
+      }
+      x.files = x.files.filter((f) => !gone.has(f.path)).map((f) => (to.has(f.path) ? { ...f, path: to.get(f.path)! } : f))
+      const now = to.get(x.f.path)
+      if (now) {
+        x.f = { ...x.f, path: now }
+        this.draw(x)
+      }
+    }
+    if (this.items.length) this.changed()
+  }
+
+  /** "Download": asks where to, what is to be done, and does it. The album stays. */
+  save() {
+    return oneOp(async () => {
+      const last = localStorage.getItem('copyTo')
+      const dest = await openDialog({ directory: true, multiple: false, title: 'コピー先のフォルダを選ぶ', defaultPath: last ?? undefined })
+      if (typeof dest === 'string') await this.copyTo(dest)
+    })
+  }
+
+  async copyTo(dest: string) {
+    if (!(await this.looked())) return
+    const ids = this.items.flatMap((x) => (x.id === null ? [] : [x.id]))
+    if (!ids.length) return
+    const place = baseName(dest) || dest
+    for (const x of this.items) x.el.classList.remove('bad')
+    let done: CopyDone
+    try {
+      const plan = await invoke<CopyPlan>('plan_copy', { ids, dest })
+      save('copyTo', dest)
+      const full = tooFull(plan, place)
+      if (full) return toast(full, { bad: true })
+      const yes = await askUser(copyQuestion(plan, dest, place), null, false, true)
+      if (!yes) return
+      done = await this.run(plan.id, yes.ticked, place, plan.files || yes.ticked ? 'コピー中' : '確かめています')
+    } catch (e) {
+      return toast(notCopied(asTrouble(e)), { bad: true })
+    }
+    for (const i of done.items) if (i.state === 'failed') this.items.find((x) => x.id === i.id)?.el.classList.add('bad')
+    // Copied into a folder of the list: it shows them.
+    if (tree.root && isUnder(dest, tree.root) && done.files) await refreshFolder(dest)
+    const r = copyResult(done, place)
+    if (!r.files.length) return toast(r.text, { bad: r.bad })
+    await askUser({ title: r.title, lines: [r.text], files: r.files, ok: '', danger: false, only: '閉じる' }, null, false, true)
+  }
+
+  /** The last ones ticked are still being looked at: waited for, but not without end (a
+   *  drive that does not answer). False: the user gave up. */
+  private async looked(): Promise<boolean> {
+    const queue = this.queue.then(() => true)
+    let timer = 0
+    const given = new Promise<boolean>((r) => {
+      timer = window.setTimeout(() => toast('アルバムに入れた写真を確かめています…', { stay: true, button: 'やめる', run: () => r(false) }), 400)
+    })
+    const ok = await Promise.race([queue, given])
+    clearTimeout(timer)
+    hideToast()
+    return ok
+  }
+
+  private async run(id: number, raws: boolean, place: string, doing: string) {
+    this.busy = true
+    $('album').classList.add('busy')
+    $('al-run').hidden = false
+    const stop = $<HTMLButtonElement>('al-stop')
+    stop.disabled = false
+    const bar = $('al-bar').firstElementChild as HTMLElement
+    copying = (p) => {
+      const part = Math.floor((p.done / Math.max(1, p.total)) * 100)
+      $('al-text').textContent = stop.disabled ? 'やめています…' : `${doing} ${p.n} / ${p.of}枚・${part}%`
+      $('al-text').title = `「${place}」へコピーして、中身を確かめています`
+      bar.style.width = `${part}%`
+    }
+    copying({ done: 0, total: 1, n: 1, of: this.items.length })
+    stop.onclick = () => {
+      stop.disabled = true
+      $('al-text').textContent = 'やめています…'
+      invoke('cancel_op')
+    }
+    try {
+      return await invoke<CopyDone>('run_copy', { id, raws })
+    } finally {
+      copying = null
+      this.busy = false
+      $('al-run').hidden = true
+      $('album').classList.remove('busy')
+      this.changed()
+    }
+  }
+})()
+let copying: ((p: { done: number; total: number; n: number; of: number }) => void) | null = null
+listen<{ done: number; total: number; n: number; of: number }>('copy-progress', (e) => copying?.(e.payload))
+const looksLikeVideo = (name: string) => /\.(mov|mp4|m4v)$/i.test(name)
+
+function markPicked(el: HTMLElement) {
+  const c = el.querySelector<HTMLElement>('.chk')
+  if (!c) return
+  const on = album.has(el.dataset.path!)
+  el.classList.toggle('picked', on)
+  c.setAttribute('aria-checked', String(on))
+  c.title = on ? '一時アルバムから外す' : '一時アルバムに入れる'
+}
+
+$('al-save').addEventListener('click', () => album.save())
+$('al-clear').addEventListener('click', () => album.clear())
+// (The web page's own menu has "reload", which would empty the album.)
+document.addEventListener('contextmenu', (e) => e.preventDefault())
+$('al-strip').addEventListener(
+  'wheel',
+  (e) => {
+    if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return
+    e.preventDefault()
+    $('al-strip').scrollLeft += e.deltaY
+  },
+  { passive: false },
+)
+
+/** A photo of the album in the list: its folder, and there the photo, selected. */
+async function showInList(f: FileInfo) {
+  const dir = parentOf(f.path)
+  if (!dir || !tree.root || !isUnder(dir, tree.root)) return toast('この写真のフォルダは、いま開いているフォルダの外にあります。')
+  if (!isShown(f)) return toast('RAWを隠しています。上の「RAW」のボタンで表示すると、一覧に出ます。')
+  if (!findFile(f.path)) {
+    await openFolder(dir)
+    for (const t = performance.now(); !findFile(f.path) && cur === dir && performance.now() - t < 5000; ) await new Promise((r) => setTimeout(r, 50))
+    if (cur !== dir) return
+  }
+  if (findFile(f.path)) select(f.path, true)
+}
+
 // ------------------------------------------------------------------ right-click menu
 
 /** A photo's small picture, for the menu and the questions (or its kind of file). */
@@ -2849,6 +3170,7 @@ function showMenu(x: number, y: number, f: FileInfo, inViewer = false) {
   }
   if (!f.video && !inViewer) item('大きく表示', () => viewer.open(f.path))
   item(f.video ? 'OSのアプリで再生' : 'OSのアプリで開く', () => openInOs(f))
+  item(album.has(f.path) ? '一時アルバムから外す' : '一時アルバムに入れる', () => album.toggle(f))
   if (canUndo) item('直前の移動を元に戻す', () => undoMove())
   item('削除…', () => deletePhoto(f))
   m.lastElementChild!.classList.add('danger')
@@ -2889,6 +3211,8 @@ async function selftest() {
   window.addEventListener('error', (e) => log(`JS error: ${e.message}`))
   window.addEventListener('unhandledrejection', (e) => log(`JS rejection: ${e.reason}`))
   log('selftest started')
+  // (The folder may still be on its way.)
+  for (let k = 0; k < 250 && !tree.root; k++) await new Promise((r) => setTimeout(r, 20))
   if (tree.root && baseName(tree.root).startsWith('ponponthumbs-selftest')) return filesTest(tree.root, log)
   const report = (label: string) => {
     const imgs = [...scroller.querySelectorAll('img')] as HTMLImageElement[]
@@ -2995,7 +3319,7 @@ async function filesTest(root: string, log: (m: string) => Promise<unknown>) {
       if (question && !$('ask').classList.contains('wait')) {
         log(`${what}: asked "${$('ask-title').textContent}" / ${$('ask-lines').textContent} / ${[...document.querySelectorAll('#ask-files li')].map((e) => e.textContent).join(', ')} / [${$('ask-ok').textContent}] focus=${document.activeElement?.id}${$('ask-choice').hidden ? '' : ` choice="${$('ask-tick-text').textContent}" ${$<HTMLInputElement>('ask-tick').checked}`}`)
         if (tick) $('ask-tick').click()
-        $(yes ? 'ask-ok' : 'ask-no').click()
+        $(yes && !$('ask-ok').hidden ? 'ask-ok' : 'ask-no').click()
       }
       await wait(30)
     }
@@ -3003,6 +3327,8 @@ async function filesTest(root: string, log: (m: string) => Promise<unknown>) {
     log(`${what}: said "${$('toast').hidden ? '' : $('toast-text').textContent}" a=${await names(a)} b=${await names(b)} shown=${sections.map((s) => `${baseName(s.path)}:${s.files.length}(${s.files.filter((f) => f.state === 0).length} waiting)`).join(' ')} sel=${sel ? baseName(sel) : '-'}`)
   }
   const pick = (n: string) => files.find((f) => f.name === n)!
+  if (await names(join(root, 'pictures')).then(() => true, () => false)) await picturesTest(log, wait, until, answer)
+  log(`folders: ${sections.map((s) => `${baseName(s.path)}:${s.files.length}`).join(' ')}`)
   await answer('move, no', movePhoto(files[0], b), false)
   await answer('move', movePhoto(files[0], b), true)
   await answer('undo', undoMove(), true)
@@ -3031,7 +3357,80 @@ async function filesTest(root: string, log: (m: string) => Promise<unknown>) {
     await answer('delete, no', deletePhoto(f), false)
     await answer('delete', deletePhoto(pick(f.name)), true)
   }
+  // The album: all photos of a, copied to the folder "copies" (if there is one), twice.
+  const copies = join(root, 'copies')
+  if (await names(copies).then(() => true, () => false)) {
+    await openFolder(a, { reroot: false })
+    await until(() => files.length > 0 && files.every((f) => f.state !== 0))
+    files.forEach((f) => album.has(f.path) || album.toggle(f))
+    await openFolder(b, { reroot: false })
+    await until(() => album.items.every((x) => x.id !== null))
+    log(`album: ${$('al-count').textContent} / ${album.items.map((x) => x.files.map((f) => f.name).join('+')).join(', ')}`)
+    for (const what of ['copy', 'copy again']) {
+      const t = performance.now()
+      await answer(what, oneOp(() => album.copyTo(copies)), true)
+      log(`${what}: ${Math.round(performance.now() - t)} ms, copies=${await names(copies).catch(String)} album=${album.items.length}`)
+    }
+  }
   log('files done')
+}
+
+/** What the preview and the large view show, one after another, each with its time:
+ * nothing empty or coarse may come between two photos. In the folder open now. */
+async function picturesTest(
+  log: (m: string) => Promise<unknown>,
+  wait: (ms: number) => Promise<unknown>,
+  until: (ok: () => boolean, ms?: number) => Promise<boolean>,
+  answer: (what: string, run: Promise<unknown>, yes: boolean) => Promise<void>,
+) {
+  let seen: string[] = []
+  let [last, t0] = ['', 0]
+  const look = (box: HTMLElement) => {
+    const i = [...box.querySelectorAll('img')].at(-1)
+    if (!i) return box.querySelector('.pic-text')?.textContent ?? 'EMPTY'
+    const src = decodeURIComponent(i.src)
+    return `${src.includes('view') ? '' : 'small '}${src.split('?')[0].split('/').pop()}${i.complete && i.naturalWidth ? '' : ' NOT READY'}`
+  }
+  const note = () => {
+    const now = `${look(preview.box)} [${preview.nameEl.textContent}]${viewer.isOpen() ? ` | ${viewer.opening() ? 'list' : look(viewer.stage)}` : ''}`
+    if (now !== last) seen.push(`${Math.round(performance.now() - t0)}ms ${now}`)
+    last = now
+  }
+  const watch = new MutationObserver(note)
+  for (const e of [$('preview'), $('viewer')]) watch.observe(e, { subtree: true, childList: true, attributes: true, characterData: true })
+  const step = async (what: string, run: () => unknown, settled: () => boolean) => {
+    ;[seen, last, t0] = [[], '', performance.now()]
+    note()
+    run()
+    const ok = await until(settled, 15000)
+    await wait(300)
+    log(`pictures, ${what}: ${ok ? '' : 'DID NOT SETTLE '}${seen.join(' -> ')}`)
+  }
+  const shown = () => preview.pic.settled && preview.f?.path === sel
+  const list = files.filter((f) => !f.video)
+  await step('first', () => select(list[0].path), shown)
+  await step('next', () => moveSelection('ArrowRight'), shown)
+  await step('large view', () => viewer.open(list[2].path), () => viewer.pic.settled)
+  await step('large view, next', () => viewer.step(1), () => viewer.pic.settled)
+  viewer.close()
+  await until(shown)
+  await until(() => sections.length > 1)
+  await step('last of the folder', () => select(files[files.length - 1].path), shown)
+  await step('into the next folder', () => moveSelection('ArrowRight'), shown)
+  await step('back', () => moveSelection('ArrowLeft'), shown)
+  const broken = list.find((f) => f.name.startsWith('unread'))
+  if (broken) {
+    await step('one that cannot be opened', () => select(broken.path), shown)
+    log(`pictures, not opened: state=${broken.state} size=${broken.size}`)
+  }
+  const doomed = files.find((f) => f.name.startsWith('gone'))
+  if (doomed) {
+    await step('to be deleted', () => select(doomed.path), shown)
+    ;[seen, last, t0] = [[], '', performance.now()]
+    await answer('delete, looked at', deletePhoto(doomed), true)
+    log(`pictures, deleted: ${seen.join(' -> ')}`)
+  }
+  watch.disconnect()
 }
 
 async function selectionTest(log: (m: string) => Promise<unknown>, wait: (ms: number) => Promise<unknown>) {

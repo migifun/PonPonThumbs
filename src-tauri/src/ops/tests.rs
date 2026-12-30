@@ -6,10 +6,10 @@ use std::cell::Cell;
 
 const ID: &str = "6F1E8F2C-0000-4000-8000-0123456789AB";
 
-struct D {
-    base: PathBuf,
-    root: PathBuf,
-    ops: Ops,
+pub(super) struct D {
+    pub base: PathBuf,
+    pub root: PathBuf,
+    pub ops: Ops,
 }
 impl Drop for D {
     fn drop(&mut self) {
@@ -17,10 +17,10 @@ impl Drop for D {
     }
 }
 impl D {
-    fn p(&self, s: &str) -> PathBuf {
+    pub fn p(&self, s: &str) -> PathBuf {
         s.split('/').fold(self.root.clone(), |p, x| p.join(x))
     }
-    fn has(&self, s: &str) -> bool {
+    pub fn has(&self, s: &str) -> bool {
         self.p(s).exists()
     }
     fn plan_move(&self, a: &str, b: &str) -> Result<PlanOut, Trouble> {
@@ -31,7 +31,7 @@ impl D {
     }
 }
 /// root/{a,b}: a/L.JPG + L.MOV + L.AAE (a Live Photo), a/one.jpg. Next to root: "out".
-fn setup() -> D {
+pub(super) fn setup() -> D {
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let base = std::env::temp_dir().join(format!("ppt-ops-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
     let root = base.join("photos");
@@ -47,7 +47,7 @@ fn setup() -> D {
     ops.set_root(&root);
     D { base, root, ops }
 }
-fn code<T: std::fmt::Debug>(r: Result<T, Trouble>) -> &'static str {
+pub(super) fn code<T: std::fmt::Debug>(r: Result<T, Trouble>) -> &'static str {
     r.unwrap_err().code
 }
 
@@ -483,4 +483,44 @@ fn for_good_stops_if_the_trash_fails_otherwise() {
     assert!(p.exists() && d.has("a/L.MOV") && d.has("a/L.AAE"));
     d.ops.plan_delete(&p, (None, None), false).unwrap();
     assert!(d.ops.refused.lock().unwrap().is_empty());
+}
+
+/// The disk is pulled out in the middle of a move to it, at every step: nothing is moved,
+/// and what is said is that it is not there (not, say, that it cannot keep the date).
+#[cfg(target_os = "macos")]
+#[test]
+fn the_disk_goes_away_during_a_move() {
+    struct Pull<'a>(Step, &'a dyn Fn());
+    impl Watch for Pull<'_> {
+        fn at(&self, s: Step) -> io::Result<()> {
+            if s == self.0 {
+                self.1();
+            }
+            Ok(())
+        }
+    }
+    let run = |args: &[&std::ffi::OsStr]| assert!(std::process::Command::new("hdiutil").args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().unwrap().success(), "{args:?}");
+    let d = setup();
+    let img = d.base.join("disk.dmg");
+    run(&["create".as_ref(), "-size".as_ref(), "8m".as_ref(), "-fs".as_ref(), "HFS+".as_ref(), "-volname".as_ref(), "ppt-pulled".as_ref(), img.as_os_str()]);
+    let at = d.p("disk");
+    let size = d.p("a/L.JPG").metadata().unwrap().len();
+    // (Copy(0, size): the last thing before the date is set.)
+    for step in [Step::Copy(0, 0), Step::Copy(0, size), Step::Compare(0, 0), Step::Copy(1, 0), Step::Publish(0), Step::Publish(1)] {
+        for sub in ["disk", "disk/sub"] {
+            std::fs::create_dir_all(&at).unwrap();
+            run(&["attach".as_ref(), "-nobrowse".as_ref(), "-mountpoint".as_ref(), at.as_os_str(), img.as_os_str()]);
+            std::fs::create_dir_all(d.p(sub)).unwrap();
+            let pull = || {
+                run(&["detach".as_ref(), "-force".as_ref(), at.as_os_str()]);
+                std::fs::remove_dir(&at).ok(); // (as in /Volumes)
+            };
+            let plan = d.plan_move("a/L.JPG", sub).unwrap();
+            let o = d.ops.run_with(plan.id, false, Some(&Pull(step, &pull)), &trash::put, &|_, _| {}).unwrap();
+            assert_eq!((o.kept.len(), o.moved.len()), (3, 0));
+            let t = o.trouble.unwrap();
+            assert_eq!((t.code, &t.names[..]), ("away", &[sub.rsplit('/').next().unwrap().to_string()][..]), "{step:?}");
+            assert!(d.has("a/L.JPG") && d.has("a/L.MOV") && d.has("a/L.AAE"));
+        }
+    }
 }

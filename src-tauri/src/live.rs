@@ -39,11 +39,11 @@ pub struct Unit {
 }
 
 /// To compare names: "が" is one letter or two (か and the dots), whoever wrote it.
-fn plain(name: &str) -> String {
+pub fn plain(name: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
     name.nfc().collect::<String>().to_lowercase()
 }
-fn stem(name: &str) -> String {
+pub fn stem(name: &str) -> String {
     plain(name.rsplit_once('.').map_or(name, |x| x.0))
 }
 
