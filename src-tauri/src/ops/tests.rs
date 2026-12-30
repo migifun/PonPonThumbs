@@ -330,7 +330,7 @@ fn a_copy_can_be_cancelled() {
 #[test]
 fn a_listing_follows() {
     let f = |n: &str| FileEntry { name: n.into(), size: Some(1), mtime: Some(1) };
-    let mut l = Listing { dirs: vec!["d".into()], files: vec![f("IMG_1.jpg"), f("IMG_2.jpg"), f("IMG_10.jpg")] };
+    let mut l = Listing { dirs: vec!["d".into()], files: vec![f("IMG_1.jpg"), f("IMG_2.jpg"), f("IMG_10.jpg")], ..Default::default() };
     let s = Stamp { size: 5, mtime: 6 };
     edit_listing(&mut l, &["IMG_2.jpg".into()], &[("IMG_3.jpg".into(), s), ("IMG_3.AAE".into(), s), ("IMG_1.jpg".into(), s)]);
     assert_eq!(l.files.iter().map(|f| (f.name.as_str(), f.size)).collect::<Vec<_>>(), [("IMG_1.jpg", Some(5)), ("IMG_3.jpg", Some(5)), ("IMG_10.jpg", Some(1))]);
