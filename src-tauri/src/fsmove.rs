@@ -432,6 +432,11 @@ pub fn same_time(a: Stamp, b: Stamp) -> bool {
     (a.mtime - b.mtime).abs() <= TIME_STEP_MS
 }
 
+/// One that every drive can keep.
+fn ordinary_date() -> std::time::SystemTime {
+    std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)
+}
+
 /// Copies `it` to `temp`, compares, and gives the copy the original's times.
 fn copy_checked(k: usize, it: &Item, temp: &Path, w: &dyn Watch) -> Result<Stamp, Fail> {
     let src_err = |e| io_fail(&it.from, e);
@@ -462,8 +467,12 @@ fn copy_checked(k: usize, it: &Item, temp: &Path, w: &dyn Watch) -> Result<Stamp
         n += got as u64;
     }
     sys::extras(&src, &dst);
-    // (Some dates cannot be kept everywhere, e.g. before 1980 on FAT: this file's trouble.)
-    sys::set_times(&dst, &meta).map_err(|_| Fail::Date(it.from.clone()))?;
+    // (Some dates cannot be kept everywhere, e.g. before 1980 on FAT: this file's trouble.
+    // If an ordinary date fails as well, it is not the date: the drive went away, say.)
+    sys::set_times(&dst, &meta).map_err(|e| match dst.set_modified(ordinary_date()) {
+        Ok(()) => Fail::Date(it.from.clone()),
+        Err(_) => io_fail(temp, e),
+    })?;
     sys::sync(&dst).map_err(dst_err)?;
     drop(dst);
     drop(src);
@@ -695,14 +704,13 @@ fn copies(items: &[Item], j: &Journal, w: &dyn Watch) -> Result<Vec<Stamp>, Move
 pub fn can_write(dir: &Path, j: &Journal) -> bool {
     let p = temp_path(dir);
     let l = Left::Temp(p.clone());
-    let then = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
     if j.add(l.clone()).is_err() {
         return false;
     }
     let ok = (|| {
         let mut f = OpenOptions::new().write(true).create_new(true).open(&p)?;
         f.write_all(b"PonPonThumbs")?;
-        f.set_modified(then)?;
+        f.set_modified(ordinary_date())?;
         sys::sync(&f)
     })()
     .is_ok()

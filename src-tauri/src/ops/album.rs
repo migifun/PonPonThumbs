@@ -376,8 +376,6 @@ impl Ops {
         // Folders that could not be reached: not asked again for each photo (each time
         // that may take long).
         let mut away: HashSet<PathBuf> = HashSet::new();
-        // Photos in a row that failed while writing.
-        let mut unwritten = 0;
         for (k, i) in items.iter().enumerate() {
             let real = Real { cancel: &self.cancel, sizes: Default::default(), told: &told, before, total, at: (k + 1, of), progress };
             let w = watch.unwrap_or(&real);
@@ -390,7 +388,6 @@ impl Ops {
             }
             if out.trouble.is_none() {
                 let r = if away.contains(&dir) { Err((vec![], Fail::Gone(i.files[0].0.clone()))) } else { self.copy_one(i, k, &mut job, w, &|s| *real.sizes.borrow_mut() = s, &mut one.notes) };
-                unwritten = if matches!(&r, Err((_, e)) if at_dest(e, &dest)) { unwritten + 1 } else { 0 };
                 match r {
                     Ok((names, copied)) => {
                         one.state = if copied > 0 { State::Copied } else { State::Already };
@@ -400,7 +397,7 @@ impl Ops {
                     Err((_, Fail::Cancelled)) => out.trouble = Some(trouble("cancelled")),
                     // Not this photo's fault: the next ones would fail as well.
                     // (Or was it only this one? Then the place itself still takes a file.)
-                    Err((_, e)) if matches!(e, Fail::Full(_)) || !dest.is_dir() || ((at_dest(&e, &dest) || matches!(e, Fail::Date(_))) && (unwritten > 2 || !fsmove::can_write(&dest, &self.journal))) => {
+                    Err((_, e)) if matches!(e, Fail::Full(_)) || !dest.is_dir() || ((at_dest(&e, &dest) || matches!(e, Fail::Date(_))) && !fsmove::can_write(&dest, &self.journal)) => {
                         one.state = State::Failed;
                         // (The temporary file means nothing to the user.)
                         let t = if dest.is_dir() { Trouble::from(e) } else { trouble("dest-away") };
@@ -476,6 +473,13 @@ impl Ops {
                             n += 1;
                             continue 'name;
                         }
+                        // (A part of it that went: what is left of it, as below.)
+                        Err(Fail::Gone(_)) if again => {
+                            again = false;
+                            files = job.now(self, i, true, notes).map_err(|e| (vec![], e))?;
+                            n = i.number;
+                            continue 'name;
+                        }
                         Err(e) => return Err((vec![], e)),
                     },
                 }
@@ -547,8 +551,10 @@ impl CopyJob<'_> {
             Err(_) if !anew => return Ok(planned),
             Err(_) => return Err(fsmove::stamp(main).err().unwrap_or(Fail::Changed(main.clone()))),
         };
+        // (Looked at a second time: what is said is as it is now.)
+        notes.clear();
         let mut note = |code: &'static str, names: Vec<String>| {
-            if !names.is_empty() && !notes.iter().any(|n| n.code == code) {
+            if !names.is_empty() {
                 notes.push(Note { code, names });
             }
         };
@@ -563,6 +569,10 @@ impl CopyJob<'_> {
         } else {
             note("raw", new_raws);
         }
+        // Ticked with it, but not copied: deleted, or something else by now.
+        let (apart, gone): (Vec<_>, Vec<_>) = i.files.iter().filter(|x| !files.iter().any(|f| f.0 == x.0)).partition(|x| !matches!(fsmove::stamp(&x.0), Err(Fail::Gone(_))));
+        note("gone", gone.iter().map(|x| name_of(&x.0)).collect());
+        note("apart", apart.iter().map(|x| name_of(&x.0)).collect());
         note("changed", files.iter().filter(|f| was(f).is_some_and(|x| x.2 != f.2)).map(|f| name_of(&f.0)).collect());
         note("added", files.iter().filter(|f| was(f).is_none()).map(|f| name_of(&f.0)).collect());
         Ok(files)

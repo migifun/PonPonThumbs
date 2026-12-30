@@ -43,9 +43,13 @@ fn trouble(code: &'static str) -> Trouble {
 
 impl From<Fail> for Trouble {
     fn from(f: Fail) -> Self {
+        let folder = |p: PathBuf| p.parent().map(Path::to_path_buf).unwrap_or(p);
         let (code, p, detail) = match f {
             // The whole folder is away (drive unplugged): not "the photo is gone".
-            Fail::Gone(p) | Fail::Io(p, _) if !p.parent().is_some_and(Path::is_dir) => ("away", p, String::new()),
+            Fail::Gone(p) | Fail::Io(p, _) if !p.parent().is_some_and(Path::is_dir) => ("away", folder(p), String::new()),
+            // (A temporary file means nothing to the user: the folder it was in.)
+            Fail::Gone(p) if fsmove::is_temp(&p) => ("away", folder(p), String::new()),
+            Fail::Io(p, e) if fsmove::is_temp(&p) => ("io", folder(p), e),
             Fail::Gone(p) => ("gone", p, String::new()),
             Fail::Changed(p) => ("changed", p, String::new()),
             Fail::Exists(p) => ("exists", p, String::new()),

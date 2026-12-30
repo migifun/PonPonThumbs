@@ -102,8 +102,9 @@ function why(t: Trouble): string {
 }
 const list = (names: string[]) => names.map((n) => `「${n}」`).join('、')
 /** What was different from when it was ticked. */
-function noted(n: { code: string; names: string[] }): string {
+function noted(n: { code: string; names: string[] }, copied: boolean): string {
   const what = list(n.names)
+  const rest = copied ? '残りをコピーしました' : '残りは、もうコピー先にあります'
   switch (n.code) {
     case 'changed':
       return `${what}は、アルバムに入れた後で変わっていました。今の物をコピーしました`
@@ -111,8 +112,12 @@ function noted(n: { code: string; names: string[] }): string {
       return `${what}が、アルバムに入れた後で増えていました。一緒にコピーしました`
     case 'raw':
       return `RAWの${what}が、アルバムに入れた後で増えていました。RAWはコピーしていません`
+    case 'apart':
+      return `${what}は、アルバムに入れた後で変わり、写真と組ではなくなっていたので、コピーしていません`
+    case 'gone':
+      return `${what}は、アルバムに入れた後でなくなっていました。${rest}`
     default:
-      return `RAWの${what}は、もうありませんでした。残りをコピーしました`
+      return `RAWの${what}は、もうありませんでした。${rest}`
   }
 }
 const stopped = (t: Trouble, place: string): string => {
@@ -145,8 +150,8 @@ export function copyResult(d: CopyDone, place: string): { text: string; files: s
   const files = [
     ...failed.map((i) => `✕ ${i.names.map((n) => n[0]).join('、')}：${why(i.trouble!)}`),
     ...left.map((i) => `－ ${i.names.map((n) => n[0]).join('、')}：まだです`),
-    ...copied.flatMap((i) => i.notes.map((n) => `！ ${noted(n)}`)),
-    ...already.flatMap((i) => i.notes.filter((n) => n.code === 'raw').map((n) => `！ ${noted(n)}`)),
+    ...copied.flatMap((i) => i.notes.map((n) => `！ ${noted(n, true)}`)),
+    ...already.flatMap((i) => i.notes.filter((n) => n.code !== 'changed' && n.code !== 'added').map((n) => `！ ${noted(n, false)}`)),
     ...copied.flatMap((i) => i.names.filter(([a, b]) => a !== b).map(([a, b]) => `${a} → ${b}`)),
   ]
   // ("nothing is left" cannot be said of a drive that is not there)

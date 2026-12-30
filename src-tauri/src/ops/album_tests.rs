@@ -474,3 +474,70 @@ fn many_names_taken() {
     let o = copy_with(&d, &ids, &out, false, None);
     assert_eq!(o.items[0].names[0].1, "one (301).jpg");
 }
+
+/// A part of the photo that was ticked goes, or is another one now: the rest is copied,
+/// and what is not there is named.
+#[test]
+fn a_part_that_went_after_picking_is_named() {
+    // The video deleted. (Also when a copy of all of it is there from before.)
+    for before in [false, true] {
+        let (d, out) = album();
+        let ids = pick(&d, &["a/L.MOV", "a/one.jpg"]);
+        if before {
+            copy_with(&d, &ids, &out, false, None);
+        }
+        std::fs::remove_file(d.p("a/L.MOV")).unwrap();
+        let o = copy_with(&d, &ids, &out, false, None);
+        assert_eq!((&o.trouble, states(&o)), (&None, vec![if before { Already } else { Copied }; 2]));
+        assert_eq!((note(&o, 0), note(&o, 1)), (vec![("gone", "L.MOV")], vec![]));
+        assert_eq!(out.join("L.MOV").exists(), before);
+    }
+    // Another video under its name, or the photo itself another one; the video stays beside.
+    for (what, with) in [("a/L.MOV", crate::live::tests::mov(Some("00000000-0000-4000-8000-000000000000"))), ("a/L.MOV", b"no video".to_vec()), ("a/L.JPG", jpeg(None))] {
+        let (d, out) = album();
+        let ids = pick(&d, &["a/L.JPG"]);
+        std::fs::write(d.p(what), &with).unwrap();
+        let o = copy_with(&d, &ids, &out, false, None);
+        assert_eq!(states(&o), [Copied]);
+        assert!(note(&o, 0).contains(&("apart", "L.MOV")), "{what} {:?}", o.items[0].notes);
+        assert_eq!(names(&out), ["L.AAE", "L.JPG"]);
+    }
+    // The edits deleted, and something new beside it (so it is looked at before the copy).
+    let (d, out) = album();
+    let ids = pick(&d, &["a/L.JPG"]);
+    std::fs::remove_file(d.p("a/L.AAE")).unwrap();
+    std::fs::write(d.p("a/L.CR3"), b"new raw").unwrap();
+    // ... and the video while it is copied: both are named.
+    let w = At(&|s| {
+        if s == Step::Copy(0, 0) {
+            std::fs::remove_file(d.p("a/L.MOV")).ok();
+        }
+        Ok(())
+    });
+    let plan = d.ops.plan_copy(&ids, &out).unwrap();
+    let o = d.ops.run_copy_with(plan.id, false, Some(&w), &|_, _, _, _| {}).unwrap();
+    assert_eq!(states(&o), [Copied]);
+    let gone = o.items[0].notes.iter().find(|n| n.code == "gone").unwrap();
+    assert_eq!(gone.names, ["L.MOV", "L.AAE"]);
+    assert_eq!(names(&out), ["L.JPG"]);
+}
+
+/// However many fail one after another: as long as the place takes files, the rest is tried.
+#[test]
+fn many_that_fail_do_not_stop_the_others() {
+    let (d, out) = album();
+    for k in 0..6 {
+        std::fs::write(d.p(&format!("a/p{k}.jpg")), [jpeg(None), vec![k; 5]].concat()).unwrap();
+    }
+    let ids = pick(&d, &["a/p0.jpg", "a/p1.jpg", "a/p2.jpg", "a/p3.jpg", "a/p4.jpg", "a/p5.jpg"]);
+    let n = Cell::new(0);
+    let w = At(&|s| {
+        if s == Step::Copy(0, 0) && n.replace(n.get() + 1) < 4 {
+            return Err(io::Error::other("not this name"));
+        }
+        Ok(())
+    });
+    let o = copy_with(&d, &ids, &out, false, Some(&w));
+    assert_eq!((&o.trouble, states(&o)), (&None, vec![Failed, Failed, Failed, Failed, Copied, Copied]));
+    assert_eq!(names(&out), ["p4.jpg", "p5.jpg"]);
+}

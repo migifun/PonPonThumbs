@@ -65,6 +65,15 @@ test('what had changed since it was ticked, and a half that stays there', () => 
   assert.equal(r.files.length, 2)
   assert.match(r.files[0], /「a\.jpg」は、アルバムに入れた後で変わっていました/)
   assert.match(r.files[1], /RAWの「a\.CR3」が.*コピーしていません/)
+  // A part that is not there any more: also said if the rest was there already.
+  const notes = [{ code: 'gone', names: ['L.MOV'] }, { code: 'apart', names: ['L.AAE'] }, { code: 'raw-gone', names: ['L.CR3'] }]
+  for (const [state, rest] of [['copied', '残りをコピーしました'], ['already', '残りは、もうコピー先にあります']] as const) {
+    const f = copyResult({ trouble: null, files: 1, items: [{ ...item(state, [['L.JPG', 'L.JPG']]), notes }] }, 'x').files
+    assert.equal(f.length, 3)
+    assert.ok(f[0].includes('「L.MOV」は、アルバムに入れた後でなくなっていました') && f[0].endsWith(rest), f[0])
+    assert.match(f[1], /「L\.AAE」は.*組ではなくなっていたので、コピーしていません/)
+    assert.ok(f[2].startsWith('！ RAWの「L.CR3」は、もうありませんでした') && f[2].endsWith(rest), f[2])
+  }
   const half = copyResult({ trouble: null, files: 0, items: [{ ...item('failed', [['L.JPG', 'L.JPG'], ['L.MOV', 'L.MOV']], 'gone'), stays: ['L.JPG'] }] }, 'x')
   assert.match(half.text, /「L\.JPG」は、コピーの途中で元のファイルがなくなったので、コピーした物をコピー先に残しました.*ほかに作りかけ/)
 })
