@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import { availableParallelism } from 'node:os'
 import { dateCases } from './dates.mjs'
 import { fileCases } from './files.mjs'
+import { pictureCases } from './pictures.mjs'
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
@@ -241,7 +242,7 @@ export const cases = {
   async quick(p) {
     await sleep(500)
     const out = []
-    const view = () => p.ev(`(() => { const i = document.querySelector('#vw-stage img:not(.vw-thumb)'); return { name: document.getElementById('vw-name').textContent, sharp: !!i && i.complete && i.naturalWidth > 0, msg: document.getElementById('vw-msg').textContent } })()`)
+    const view = () => p.ev(`(() => { const i = document.querySelector('#vw-stage img'); return { name: document.getElementById('vw-name').textContent, sharp: !!i && i.complete && i.naturalWidth > 0, msg: document.querySelector('#vw-stage .pic-text')?.textContent ?? '' } })()`)
     /** what `get` gives once it is `good` (a picture may take a while on a busy machine; one refused never comes) */
     const settle = async (get, good) => {
       let v = await get()
@@ -253,6 +254,7 @@ export const cases = {
     }
     const small = () => p.ev(`(() => { const i = [...document.querySelectorAll('#pv-box img')].at(-1); return { src: decodeURIComponent(i?.src ?? ''), ok: !!i && i.complete && i.naturalWidth > 0 } })()`)
     await p.click(await p.ev('__rv.at("a-p011.jpg")'), 2)
+    await p.ev('__rv.viewerUp()')
     await sleep(400)
     for (const [n, keys, want] of [[2, 'ArrowRight', 'b-p001.jpg'], [3, 'ArrowLeft', 'a-p010.jpg']]) {
       for (let k = 0; k < n; k++) await p.key(keys)
@@ -549,12 +551,12 @@ Object.assign(cases, {
     return [{ name: 'mouse u5: a listing that never comes back does not hold up another folder opened', ok: seen.includes('c/day-3') && seen.includes('c/day-4'), detail: seen.join(' > ') }]
   },
 })
-Object.assign(cases, dateCases, fileCases)
+Object.assign(cases, dateCases, fileCases, pictureCases)
 const flagsFor = { lastnew: ['--hide-scrollbars'], wiggle: ['--disable-smooth-scrolling'] }
 
 /** Cases timed against the app's own short waits: run on their own, after the
  * others (a busy machine draws frames late and hides what they look for). */
-export const alone = ['wiggle']
+export const alone = ['wiggle', 'pics', 'picslow', 'picwho', 'picopen', 'picdel']
 
 /** which: 'parallel' (all but `alone`, at the same time) or 'alone' (those, one by one) */
 export async function runMouse(chrome, port, profileBase, which = 'parallel') {

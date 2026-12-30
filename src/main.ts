@@ -13,6 +13,7 @@ import { groupByDate, settled, type Group, type GroupMode } from './dategroups.t
 import { CacheStatusStore, type CacheStatus } from './cachestatus.ts'
 import { baseName, isUnder, join, looksLikeMediaFile, parentOf } from './paths.ts'
 import { deleteQuestion, halfText, moveQuestion, placeText, stayText, notDone, outcomeText, troubleText, type Outcome, type Plan, type Question, type Trouble } from './fileops.ts'
+import { PictureBox } from './picture.ts'
 import { heicNotice, storeFailedText, storeLabel, type HeicSupport } from './heicnotice.ts'
 
 /** size/mtime are null while not known yet (the folder was read by names only) */
@@ -772,6 +773,8 @@ function dateOf(f: FileInfo): DateLabel {
 /** the photo whose capture time is to be read or being read (only one: the latest) */
 let takenWanted: string | null = null
 let takenTicket = 0
+/** the `gen` it was asked with: once another folder is open, that answer does not count */
+let takenGen = 0
 let takenTimer = 0
 
 /** The capture time of one photo shown in the preview or large view, when it is
@@ -780,19 +783,19 @@ let takenTimer = 0
  * are not, and a newer request replaces the older one (also in the backend, so a
  * read that never returns does not pile up). */
 function readTaken(f: FileInfo) {
-  if (f.taken !== null || f.state === 0 || takenWanted === f.path) return
+  if (f.taken !== null || f.state === 0 || (takenWanted === f.path && takenGen === gen)) return
   stopTaken()
   takenWanted = f.path
   takenReading.add(f.path)
   const t = ++takenTicket
-  const g = gen
+  const g = (takenGen = gen)
   const done = (taken: string | null) => {
-    if (g !== gen) return
-    if (taken !== null) f.taken = taken
     if (t === takenTicket) {
       takenWanted = null
       takenReading.delete(f.path)
     }
+    if (g !== gen) return
+    if (taken !== null) f.taken = taken
     const s = sectionOf(parentOf(f.path))
     if (taken !== null && s) datesCame(s)
     refreshLabels()
@@ -1093,7 +1096,8 @@ function openItem(f: FileInfo) {
   else viewer.open(f.path)
 }
 
-function select(path: string | null, scroll = false) {
+/** gone: the photo selected before does not exist any more (its picture must not stay). */
+function select(path: string | null, scroll = false, gone = false) {
   if (path === sel) {
     if (scroll && path) ensureVisible(path)
     return
@@ -1109,14 +1113,16 @@ function select(path: string | null, scroll = false) {
   if (scroll) ensureVisible(path!)
   if (at.sec !== curSec) {
     // A photo of a folder before or after: the backend moves to that folder first
-    // (pictures are only read from the current folder).
-    preview.show(null)
-    switchCurrent(at.sec, { pin: true }).then(() => {
+    // (pictures are only read from the current folder). The picture before stays
+    // meanwhile, like within a folder.
+    const moved = switchCurrent(at.sec, { pin: true })
+    preview.show(at.sec.files[at.i], gone)
+    moved.then(() => {
       if (sel === path && curSec === at.sec) preview.show(fileOf(path) ?? null)
     })
     return
   }
-  preview.show(at.sec.files[at.i])
+  preview.show(at.sec.files[at.i], gone)
 }
 
 /** Scrolls just enough for the selected tile to be fully on screen (below the heading on top). */
@@ -1302,7 +1308,8 @@ function applyListing(l: ListingOut) {
     if (index.has(sel)) preview.show(fileOf(sel)!)
     else {
       sel = null
-      preview.show(null)
+      // (Deleted or moved: the one after it is selected next, without an empty box between.)
+      if (!nextComes) preview.show(null)
     }
   }
   maybeFillDates()
@@ -1717,6 +1724,7 @@ document.addEventListener('keydown', (e) => {
     hideMenu()
     return
   }
+  if (e.key.startsWith('Arrow')) hideMenu() // (it is about the photo it was opened for)
   if (viewer.isOpen()) {
     viewer.key(e)
     return
@@ -1785,8 +1793,9 @@ refreshCacheInfo()
 // ------------------------------------------------------------------ preview (bottom left)
 
 /** URL of a picture for viewing, made from the whole file (see view_response).
- * `ch`: "p" preview / "v" large view; a newer request on a channel cancels the older. */
-function viewUrl(f: FileInfo, max: number, ch: 'p' | 'v') {
+ * `ch`: "p" preview / "v" large view / "n" read ahead; a newer request on a channel
+ * cancels the older. */
+function viewUrl(f: FileInfo, max: number, ch: string) {
   return convertFileSrc(f.path, 'view') + `?max=${max}&ch=${ch}&g=${gen}&v=${f.size}-${f.mtime}`
 }
 
@@ -1796,19 +1805,6 @@ function neededPx(w: number, h: number, limit: number) {
   return Math.min(limit, Math.max(256, Math.ceil(px / 256) * 256))
 }
 
-function placeholderFor(f: FileInfo): HTMLElement {
-  if (f.state === 0) {
-    const s = document.createElement('div')
-    s.className = 'spin'
-    return s
-  }
-  if (f.video) return videoPlaceholder(f)
-  const ph = document.createElement('div')
-  ph.className = 'ph'
-  ph.textContent = (f.name.split('.').pop() || '?').toUpperCase()
-  return ph
-}
-
 /** The date line of the preview and the large view: the date only (capture date,
  * else the file's); which one it is is said under the mouse. */
 function dateText(f: FileInfo): { text: string; about: string } {
@@ -1816,78 +1812,72 @@ function dateText(f: FileInfo): { text: string; about: string } {
   return { text: d.long, about: d.about }
 }
 
+/** What both picture boxes need (see picture.ts). */
+const pictureEnv = {
+  url: viewUrl,
+  thumb: thumbUrl,
+  busy: () => switching?.p ?? null,
+  stop: (ch: string) => void invoke('cancel_view', { ch }).catch(() => {}),
+}
+/** The photos next to this one in `list`, the likeliest first (the way last gone),
+ * of the current folder: pictures are only read from there. */
+function neighbours(list: FileInfo[], f: FileInfo, way: number): FileInfo[] {
+  if (parentOf(f.path) !== cur) return []
+  const i = list.findIndex((x) => x.path === f.path)
+  if (i < 0) return []
+  const near = [list[i + way], list[i - way]]
+  // It may be deleted or moved now, with what has the same name: the one after these too.
+  const stem = (x: FileInfo) => x.name.replace(/\.[^.]*$/, '')
+  if (opBusy) near.unshift(list.slice(i + 1).find((x) => stem(x) !== stem(f))!)
+  return [...new Set(near.filter((x) => !!x))]
+}
+
 const preview = new (class {
   box = $<HTMLDivElement>('pv-box')
   nameEl = $<HTMLDivElement>('pv-name')
   dateEl = $<HTMLDivElement>('pv-date')
   f: FileInfo | null = null
-  /** what is on screen: path + version + thumbnail state */
-  key = ''
-  token = 0
-  timer = 0
-  loading: HTMLImageElement | null = null
-  /** size of the whole-file picture shown (0 = none yet) */
-  shownMax = 0
-  /** size of the one being read */
-  loadingMax = 0
+  /** the way the selection last went in its folder */
+  way = 1
+  pic = new PictureBox<FileInfo>(
+    this.box,
+    'p',
+    {
+      ...pictureEnv,
+      need: () => neededPx(this.box.clientWidth, this.box.clientHeight, 2048),
+      // (Only once the folder's thumbnails are done: they come first.)
+      ahead: (f) => (viewer.isOpen() || (!opBusy && files.some((x) => x.state === 0)) ? [] : neighbours(files, f, this.way)),
+      failed: (f) => (f.video ? '▶ この動画の絵は出せません' : 'この写真は表示できません'),
+      mark: (f) => {
+        if (!f.video) return null
+        const badge = document.createElement('div')
+        badge.className = 'vbadge'
+        badge.textContent = f.dur !== null ? `▶ ${formatDuration(f.dur)}` : '▶'
+        return badge
+      },
+    },
+    true,
+  )
 
-  show(f: FileInfo | null) {
-    const key = f ? `${f.path}|${f.size}|${f.mtime}|${f.state}` : ''
-    const sameFile = !!f && !!this.f && f.path === this.f.path && f.size === this.f.size && f.mtime === this.f.mtime
-    this.f = f
-    if (key === this.key || sameFile) {
-      // Same picture, e.g. its thumbnail just arrived: the sharp one keeps loading
-      // (or stays); the thumbnail only replaces a placeholder.
-      this.key = key
-      if (f && !this.shownMax && !this.box.querySelector('img')) {
-        // The thumbnail arrived, or the file turned out unreadable: no more spinner.
-        this.box.querySelectorAll('.ph, .spin').forEach((e) => e.remove())
-        if (f.state === 1) {
-          const img = new Image()
-          img.draggable = false
-          img.src = thumbUrl(f)
-          this.box.prepend(img)
-        } else {
-          this.box.prepend(placeholderFor(f))
-        }
-      }
-      if (f) readTaken(f)
-      this.refreshMeta()
-      return
+  show(f: FileInfo | null, gone = false) {
+    if (f && this.f && f.path !== this.f.path) {
+      const [a, b] = [findFile(this.f.path), findFile(f.path)]
+      if (a && b) this.way = (sections.indexOf(b.sec) - sections.indexOf(a.sec) || b.i - a.i) < 0 ? -1 : 1
     }
-    this.key = key
-    this.cancel()
-    this.shownMax = 0
-    this.box.replaceChildren()
+    this.f = f
     // Before the text: an unread capture time shows "reading", not "could not read".
     if (f) readTaken(f)
     this.refreshMeta()
     if (!f) {
-      invoke('cancel_view', { ch: 'p' }).catch(() => {})
       const e = document.createElement('div')
       e.id = 'pv-empty'
       e.textContent = '写真を選ぶとここに表示します'
-      this.box.append(e)
-      return
+      this.pic.clear(e)
+    } else if (!viewer.isOpen()) this.pic.show(f, gone)
+    else {
+      this.pic.f = f // (read when the large view is closed)
+      if (gone) this.pic.face()
     }
-    // The thumbnail at once (already on this computer)...
-    if (f.state === 1) {
-      const img = new Image()
-      img.draggable = false
-      img.src = thumbUrl(f)
-      this.box.append(img)
-    } else {
-      this.box.append(placeholderFor(f))
-    }
-    if (f.video) {
-      const badge = document.createElement('div')
-      badge.className = 'vbadge'
-      badge.textContent = f.dur !== null ? `▶ ${formatDuration(f.dur)}` : '▶'
-      this.box.append(badge)
-    }
-    // ...then the sharp one from the file, once the selection has settled (holding
-    // an arrow key must not start a read for every photo passed).
-    this.timer = window.setTimeout(() => this.load(), 150)
   }
 
   /** The selected file's data changed (thumbnail made, size learned). */
@@ -1895,75 +1885,17 @@ const preview = new (class {
     this.show(f)
   }
 
-  cancel() {
-    this.token++
-    clearTimeout(this.timer)
-    if (this.loading) {
-      this.loading.onload = this.loading.onerror = null
-      this.loading.src = ''
-      this.loading = null
-      // Dropping the image does not stop the read behind it: say so.
-      invoke('cancel_view', { ch: 'p' }).catch(() => {})
-    }
+  /** The large view opens (it reads now) / was closed. */
+  pause() {
+    this.pic.cancel()
+    this.pic.dropNear()
   }
-
-  /** After the large view (which stops the preview's read): finish the picture. */
   resume() {
-    if (this.f && !this.shownMax && !this.loading) {
-      clearTimeout(this.timer)
-      this.timer = window.setTimeout(() => this.load(), 150)
-    }
+    if (this.f) this.pic.show(this.f)
+    this.pic.resume()
   }
-
-  load() {
-    const f = this.f
-    if (!f || f.size === null) return // names only: wait for the size (comes with the thumbnail)
-    if (switching) {
-      // (the backend is on its way to another folder: asked for now, it would be refused)
-      const now = this.token
-      switching.p.then(() => now === this.token && this.f?.path === f.path && this.load())
-      return
-    }
-    const t = ++this.token
-    const max = neededPx(this.box.clientWidth, this.box.clientHeight, 2048)
-    const img = new Image()
-    img.draggable = false
-    img.decoding = 'async'
-    this.loading = img
-    this.loadingMax = max
-    img.onload = () => {
-      if (t !== this.token) return
-      this.loading = null
-      this.shownMax = max
-      // On top of the thumbnail (the badge stays above both).
-      const badge = this.box.querySelector('.vbadge')
-      this.box.querySelectorAll('img, .ph, .spin').forEach((e) => e.remove())
-      this.box.prepend(img)
-      if (badge) this.box.append(badge)
-    }
-    img.onerror = () => {
-      if (t !== this.token) return
-      this.loading = null
-      // Keep the thumbnail if there is one; otherwise say so.
-      if (!this.box.querySelector('img')) {
-        this.box.querySelectorAll('.ph, .spin').forEach((e) => e.remove())
-        const ph = document.createElement('div')
-        ph.className = 'ph'
-        ph.textContent = f.video ? '▶ この動画の絵は出せません' : 'この写真は表示できません'
-        this.box.prepend(ph)
-      }
-    }
-    img.src = viewUrl(f, max, 'p')
-  }
-
-  /** Bigger box after resizing: fetch a sharper picture if needed. */
   resized() {
-    // Also while a picture is still coming: one made for the smaller box is not enough.
-    const have = this.loading ? this.loadingMax : this.shownMax
-    if (this.f && have && neededPx(this.box.clientWidth, this.box.clientHeight, 2048) > have) {
-      this.cancel()
-      this.timer = window.setTimeout(() => this.load(), 150)
-    }
+    if (!viewer.isOpen()) this.pic.resized()
   }
 
   refreshMeta() {
@@ -2139,13 +2071,20 @@ const preview = new (class {
     t = window.setTimeout(() => preview.resized(), 300)
   })
 }
+/** Something is done with the photo seen in the preview or the large view: on a slow
+ * drive that may still be the one before. The one meant is put on screen first. */
+async function withFace(pic: PictureBox<FileInfo>, run: (f: FileInfo) => void) {
+  const f = pic.f
+  if (!f) return
+  await pic.face()
+  if (pic.f?.path === f.path) run(pic.f)
+}
 $('preview').addEventListener('dblclick', () => {
-  const f = preview.f
-  if (f) openItem(f)
+  withFace(preview.pic, openItem)
 })
 $('preview').addEventListener('contextmenu', (e) => {
   e.preventDefault()
-  if (preview.f) showMenu(e.clientX, e.clientY, preview.f)
+  withFace(preview.pic, (f) => showMenu(e.clientX, e.clientY, f))
 })
 
 // ------------------------------------------------------------------ large view
@@ -2153,19 +2092,35 @@ $('preview').addEventListener('contextmenu', (e) => {
 const viewer = new (class {
   el = $<HTMLDivElement>('viewer')
   stage = $<HTMLDivElement>('vw-stage')
-  msg = $<HTMLDivElement>('vw-msg')
   path: string | null = null
-  token = 0
-  loading: HTMLImageElement | null = null
-  /** ms from asking to showing the last picture (self test) */
-  loadMs = 0
-  /** the photo's size is not known yet: `update` starts the load */
-  waiting = false
+  /** the way last gone */
+  way = 1
+  pic = new PictureBox<FileInfo>(
+    this.stage,
+    'v',
+    {
+      ...pictureEnv,
+      need: () => neededPx(this.stage.clientWidth, this.stage.clientHeight, 4096),
+      // (While thumbnails are still made, only the one that comes next.)
+      ahead: (f) => (this.isOpen() ? neighbours(files.filter((x) => !x.video), f, this.way).slice(0, opBusy || !files.some((x) => x.state === 0) ? 3 : 1) : []),
+      name: (f) => f.name,
+      failed: () => 'この写真は表示できません（「OSのアプリで開く」で開けることがあります）',
+      shown: () => this.seen(),
+    },
+    false,
+  )
 
-  /** The data of a photo changed (thumbnail result): start a load that waited. */
+  /** Its first picture is there: the large view takes the place of the list. */
+  seen() {
+    this.el.classList.remove('opening')
+  }
+
+  /** The data of a photo changed (thumbnail result): a read that waited for its size starts. */
   update(path: string) {
-    if (this.isOpen() && this.waiting && path === this.path) this.go(path)
-    else if (this.isOpen() && path === this.path) this.refreshMeta()
+    const f = path === this.path ? fileOf(path) : undefined
+    if (!f || !this.isOpen()) return
+    this.refreshMeta()
+    if (curSec === sectionOf(parentOf(path)) && !switching) this.pic.show(f)
   }
 
   refreshMeta() {
@@ -2201,31 +2156,28 @@ const viewer = new (class {
     return seek(d, true)
   }
 
+  /** Opened, but its first picture is not there yet: the list is still seen. */
+  opening() {
+    return this.isOpen() && this.el.classList.contains('opening')
+  }
+
   open(path: string) {
+    if (!findFile(path)) return
     hideMenu()
+    preview.pause()
+    // The list stays on screen until the picture is there, however long that takes (a
+    // small note says so): never black first and then the photo.
+    this.el.classList.add('opening')
     this.el.hidden = false
     this.go(path)
   }
 
-  go(path: string) {
+  go(path: string, gone = false) {
     const at = findFile(path)
     if (!at) return
     const f = at.sec.files[at.i]
     this.path = path
-    if (at.sec !== curSec || switching) {
-      // On into the next folder: the backend moves there first (pictures are only
-      // read from the current folder). Also for the next photo while it is moving:
-      // asked for now, its picture would be refused.
-      this.cancel()
-      this.msg.textContent = ''
-      switchCurrent(at.sec, { pin: true }).then(() => this.isOpen() && this.path === path && curSec === at.sec && this.go(path))
-      return
-    }
-    this.cancel()
-    const t = this.token
-    // Only the picture on screen is kept: big ones are tens of MB decoded.
-    this.stage.querySelectorAll('img').forEach((e) => e.remove())
-    this.msg.textContent = ''
+    // Which photo it is, at once (its picture comes when it is ready).
     const list = this.photos()
     const k = list.findIndex((p) => p.path === path)
     // Counted in its folder (named when the list goes on into other folders).
@@ -2236,59 +2188,20 @@ const viewer = new (class {
     $<HTMLButtonElement>('vw-next').disabled = k < 0 || (k >= list.length - 1 && !this.more(1))
     $('vw-name').textContent = f.name
     $('vw-name').title = f.path
-    this.waiting = false
-    readTaken(f)
     this.refreshMeta()
-    // The thumbnail, enlarged, until the real picture is ready.
-    if (f.state === 1) {
-      const th = new Image()
-      th.draggable = false
-      th.className = 'vw-thumb'
-      th.src = thumbUrl(f)
-      this.stage.prepend(th)
-    }
-    if (f.size === null) {
-      // Not opened yet (new folder): started again when its thumbnail result comes.
-      this.msg.textContent = '読み込み待ち…'
-      this.waiting = true
+    if (at.sec !== curSec || switching) {
+      // On into the next folder: the backend moves there first (pictures are only
+      // read from the current folder). Also for the next photo while it is moving:
+      // asked for now, its picture would be refused.
+      // (It waits for that by itself, see `busy`.)
+      const moved = switchCurrent(at.sec, { pin: true })
+      this.pic.show(f, gone)
+      moved.then(() => this.isOpen() && this.path === path && curSec === at.sec && this.go(path))
       return
     }
-    const max = neededPx(this.stage.clientWidth, this.stage.clientHeight, 4096)
-    const img = new Image()
-    img.draggable = false
-    img.decoding = 'async'
-    this.loading = img
-    const slow = window.setTimeout(() => t === this.token && (this.msg.textContent = '読み込み中…'), 400)
-    const t0 = performance.now()
-    img.onload = () => {
-      clearTimeout(slow)
-      if (t !== this.token) return
-      this.loadMs = Math.round(performance.now() - t0)
-      this.loading = null
-      this.msg.textContent = ''
-      this.stage.querySelectorAll('img').forEach((e) => e.remove())
-      this.stage.prepend(img)
-    }
-    img.onerror = () => {
-      clearTimeout(slow)
-      if (t !== this.token) return
-      this.loading = null
-      this.msg.textContent = 'この写真は表示できません（「OSのアプリで開く」で開けることがあります）'
-    }
-    img.src = viewUrl(f, max, 'v')
-  }
-
-  /** stopRead: nothing replaces it (closing), so tell the backend to stop the
-   * read; a newer request does that by itself (and a late cancel could hit it). */
-  cancel(stopRead = false) {
-    this.token++
-    this.waiting = false
-    if (this.loading) {
-      this.loading.onload = this.loading.onerror = null
-      this.loading.src = ''
-      this.loading = null
-      if (stopRead) invoke('cancel_view', { ch: 'v' }).catch(() => {})
-    }
+    readTaken(f)
+    this.refreshMeta()
+    this.pic.show(f, gone)
   }
 
   step(d: number, again = true) {
@@ -2296,6 +2209,7 @@ const viewer = new (class {
     const k = list.findIndex((p) => p.path === this.path)
     if (k < 0) return
     const next = list[k + d]
+    this.way = d
     if (next) {
       this.go(next.path)
       return
@@ -2315,9 +2229,8 @@ const viewer = new (class {
   /** reselect: the last photo seen becomes the selection (and is scrolled to). */
   close(reselect = true) {
     if (!this.isOpen()) return
-    this.cancel(true)
+    this.pic.clear()
     this.el.hidden = true
-    this.stage.querySelectorAll('img').forEach((e) => e.remove())
     if (reselect && this.path) select(this.path, true)
     preview.resume()
     scroller.focus({ preventScroll: true })
@@ -2336,20 +2249,25 @@ $('vw-close').addEventListener('click', () => viewer.close())
 $('vw-prev').addEventListener('click', () => viewer.step(-1))
 $('vw-next').addEventListener('click', () => viewer.step(1))
 $('vw-os').addEventListener('click', () => {
-  const f = fileOf(viewer.path)
-  if (f) openInOs(f)
+  withFace(viewer.pic, openInOs)
 })
 $('vw-stage').addEventListener('contextmenu', (e) => {
   e.preventDefault()
-  const f = fileOf(viewer.path)
-  if (f) showMenu(e.clientX, e.clientY, f, true)
+  withFace(viewer.pic, (f) => showMenu(e.clientX, e.clientY, f, true))
 })
+// While it opens, the list is what is seen: pressing anything there is meant for the
+// list, and the large view does not come up later over it.
+window.addEventListener('pointerdown', (e) => {
+  if (!viewer.opening()) return
+  const tile = (e.target as HTMLElement).closest?.<HTMLElement>('.tile')
+  if (e.button !== 0 || tile?.dataset.path !== viewer.path) viewer.close(false)
+}, true)
 // Resized window: a sharper picture if the stage grew past it.
 let resizeViewTimer = 0
 window.addEventListener('resize', () => {
   if (viewer.isOpen() && viewer.path) {
     clearTimeout(resizeViewTimer)
-    resizeViewTimer = window.setTimeout(() => viewer.isOpen() && viewer.path && viewer.go(viewer.path), 300)
+    resizeViewTimer = window.setTimeout(() => viewer.isOpen() && viewer.pic.resized(), 300)
   }
 })
 
@@ -2376,12 +2294,13 @@ const QUIET = 700
 
 /** A question on top of everything. Resolves true only by its button. */
 let question: { key(e: KeyboardEvent): void } | null = null
-function askUser(q: Question, forever = false): Promise<boolean> {
+function askUser(q: Question, f: FileInfo, forever = false): Promise<boolean> {
   hideMenu()
   const el = $<HTMLDivElement>('ask')
   const ok = $<HTMLButtonElement>('ask-ok')
   const no = $<HTMLButtonElement>('ask-no')
   $('ask-title').textContent = q.title
+  $('ask-pic').replaceChildren(faceOf(f))
   $('ask-lines').replaceChildren(
     ...q.lines.map((t) => {
       const p = document.createElement('p')
@@ -2493,6 +2412,8 @@ async function oneOp(run: () => Promise<void>) {
   if (opBusy) return toast(troubleText({ code: 'busy', names: [], detail: '' }), { bad: true })
   opBusy = true
   hideToast() // (what was said about the last one)
+  // The one that would be shown next is read while the question is on screen.
+  ;(viewer.isOpen() ? viewer.pic : preview.pic).readAhead()
   try {
     await rootSet
     await run()
@@ -2530,7 +2451,7 @@ function movePhoto(f: FileInfo, dest: string) {
     } catch (e) {
       return refused('move', asTrouble(e), f, dest)
     }
-    if (!(await askUser(moveQuestion(plan, baseName(dest), placeText(dest, tree.root))))) return
+    if (!(await askUser(moveQuestion(plan, baseName(dest), placeText(dest, tree.root)), f))) return
     try {
       const done = await running('移動しています', 'run_plan', { id: plan.id })
       canUndo = done.undo || (canUndo && !done.moved.length && !done.both.length)
@@ -2560,7 +2481,7 @@ function deletePhoto(f: FileInfo) {
         say(notDone('delete', asTrouble(e)), true)
         return stale(asTrouble(e), f)
       }
-      if (!(await askUser(deleteQuestion(plan, again, trashed), plan.forever))) {
+      if (!(await askUser(deleteQuestion(plan, again, trashed), f, plan.forever))) {
         if (trashed.length) say(stayText(plan), true)
         return
       }
@@ -2618,6 +2539,8 @@ async function refreshFolder(path: string, photo?: string) {
   }
 }
 
+/** A photo that went is being replaced by the next one (see `finished`). */
+let nextComes = false
 /** The lists after something was moved or deleted. */
 function finished(done: OpDone) {
   const gone = new Set([...done.moved.map((m) => m[0]), ...done.removed])
@@ -2629,11 +2552,16 @@ function finished(done: OpDone) {
   }
   const inView = viewer.isOpen() ? next(viewer.photos(), viewer.path) : undefined
   const selected = next(sectionOf(sel === null ? null : parentOf(sel))?.files ?? [], sel)
+  nextComes = !!selected && inView === undefined
   for (const l of done.folders) folderNow(l)
+  nextComes = false
   // Folders the cache does not know: read now.
   for (const p of done.touched) if (!done.folders.some((l) => l.path === p)) refreshFolder(p)
-  if (selected !== undefined && inView === undefined) select(selected)
-  if (inView) viewer.go(inView)
+  if (selected !== undefined && inView === undefined) {
+    select(selected, false, true)
+    if (sel === null) preview.show(null) // (the next one is not in the list after all)
+  }
+  if (inView) viewer.go(inView, true)
   else if (inView === null) viewer.close(false)
 }
 
@@ -2643,7 +2571,7 @@ function folderNow(l: ListingOut) {
   if (s && s === curSec && l.gen === gen) applyListing(l)
   else if (s && s.state === 'ready') {
     fillSection(s, l.dirs, l.files)
-    if (sel !== null && parentOf(sel) === l.path && !s.index.has(sel)) select(null)
+    if (sel !== null && parentOf(sel) === l.path && !s.index.has(sel)) nextComes ? (sel = null) : select(null)
   } else if (!s) {
     remember({ path: l.path, dirs: l.dirs, files: l.files, read: false })
     ends.clear()
@@ -2782,9 +2710,24 @@ function endDrag(drop: boolean) {
 
 // ------------------------------------------------------------------ right-click menu
 
+/** A photo's small picture, for the menu and the questions (or its kind of file). */
+function faceOf(f: FileInfo): HTMLElement {
+  const i = document.createElement('i')
+  if (f.state === 1) i.style.backgroundImage = `url("${thumbUrl(f)}")`
+  else i.textContent = (f.name.split('.').pop() || '?').toUpperCase()
+  return i
+}
+
 function showMenu(x: number, y: number, f: FileInfo, inViewer = false) {
   const m = $<HTMLDivElement>('menu')
-  m.replaceChildren()
+  // Which photo it is about: always said, with its picture.
+  const head = document.createElement('div')
+  head.className = 'menu-head'
+  const name = document.createElement('span')
+  name.className = 'nm'
+  name.textContent = f.name
+  head.append(faceOf(f), name)
+  m.replaceChildren(head)
   const item = (text: string, run: () => void) => {
     const b = document.createElement('button')
     b.textContent = text
@@ -3017,14 +2960,14 @@ async function selectionTest(log: (m: string) => Promise<unknown>, wait: (ms: nu
   tile(k0)?.click()
   tile(k0)?.click()
   tile(k0)?.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
-  const vImg = () => viewer.stage.querySelector('img:not(.vw-thumb)') as HTMLImageElement | null
-  const tView = await until(() => !!vImg()?.complete && (vImg()?.naturalWidth ?? 0) > 0 && vImg()!.src.includes('ch=v'), 15000)
-  log(`viewer: open=${viewer.isOpen()} img=${vImg() ? vImg()!.naturalWidth + 'x' + vImg()!.naturalHeight : '-'} in ${tView} ms (load ${viewer.loadMs} ms) count="${$('vw-count').textContent}" date="${$('vw-date').textContent}" msg="${viewer.msg.textContent}"`)
+  const vImg = () => viewer.stage.querySelector('img') as HTMLImageElement | null
+  const tView = await until(() => !!vImg()?.complete && (vImg()?.naturalWidth ?? 0) > 0 && vImg()!.src.includes('ch='), 15000)
+  log(`viewer: open=${viewer.isOpen()} img=${vImg() ? vImg()!.naturalWidth + 'x' + vImg()!.naturalHeight : '-'} in ${tView} ms (shown after ${viewer.pic.tookMs} ms) count="${$('vw-count').textContent}" date="${$('vw-date').textContent}" msg="${viewer.stage.querySelector('.pic-text')?.textContent ?? ''}"`)
   key('ArrowRight')
   key('ArrowRight')
   await until(() => !!vImg()?.complete && (vImg()?.naturalWidth ?? 0) > 0, 15000)
   const last = viewer.path
-  log(`viewer next: load ${viewer.loadMs} ms count="${$('vw-count').textContent}" name="${$('vw-name').textContent}" img=${vImg() ? vImg()!.naturalWidth + 'x' + vImg()!.naturalHeight : '-'}`)
+  log(`viewer next: shown after ${viewer.pic.tookMs} ms count="${$('vw-count').textContent}" name="${$('vw-name').textContent}" img=${vImg() ? vImg()!.naturalWidth + 'x' + vImg()!.naturalHeight : '-'}`)
   key('Escape')
   await wait(100)
   log(`viewer closed: open=${viewer.isOpen()} selIsLastSeen=${sel === last} tileSel=${!!(sel && scroller.querySelector(`.tile.sel[data-path="${CSS.escape(sel)}"]`))}`)

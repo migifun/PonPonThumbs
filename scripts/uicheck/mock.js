@@ -50,7 +50,7 @@
     },
     set(v) {
       const s = String(v)
-      if (s.includes('slow') && /ch=[pv]/.test(s)) {
+      if (s.includes('slow') && /ch=[pvn]/.test(s)) {
         this.__wanted = s
         setTimeout(() => this.__wanted === s && srcDesc.set.call(this, s), 1500)
       } else {
@@ -195,14 +195,15 @@
     click(w)
     dbl(w)
     await wait(300)
-    const waitingText = $('vw-msg').textContent
+    const note = $('vw-stage').querySelector('.pic-note')
+    const waitingText = note.hidden ? '' : note.textContent
     emit('thumbs', { gen, items: [[`${SUB}/w.jpg`, 1, 99, 5000, Date.UTC(2025, 0, 1), null, '2025-03-03 10:00:00']], done: 5, total: 5, elapsed_ms: 1 })
     await wait(1500)
-    const full = [...$('vw-stage').querySelectorAll('img')].find((i) => i.src.includes('ch=v'))
+    const full = [...$('vw-stage').querySelectorAll('img')].find((i) => /ch=[vn]/.test(i.src))
     check(
       'large view loads once the thumbnail result comes',
       viewerOpen() && full && full.complete && full.naturalWidth > 0,
-      `before="${waitingText}" img=${full ? full.src.slice(-60) : '-'} msg="${$('vw-msg').textContent}"`,
+      `before="${waitingText}" img=${full ? full.src.slice(-60) : '-'} msg="${$('vw-stage').querySelector('.pic-text')?.textContent}"`,
     )
     key('Escape')
     await wait(100)
@@ -320,7 +321,7 @@
     // A photo in the preview, sharp picture loaded.
     click(tileByName('s1.jpg'))
     await wait(800)
-    const pvSrcs = () => [...$('pv-box').querySelectorAll('img')].map((i) => i.src).filter((s) => s.includes('ch=p'))
+    const pvSrcs = () => [...$('pv-box').querySelectorAll('img')].map((i) => i.src).filter((s) => /ch=[pn]/.test(s))
     const maxOf = (s) => Number(new URL(s, location.href).searchParams.get('max'))
     const before = pvSrcs()
     const views0 = before.length
@@ -359,7 +360,7 @@
     // Must fix (4th review): a wider column makes the preview's picture bigger,
     // landscape and portrait alike (the preview grows in height with the width).
     const shown = () => {
-      const img = [...$('pv-box').querySelectorAll('img')].find((i) => i.src.includes('ch=p') && i.complete && i.naturalWidth)
+      const img = [...$('pv-box').querySelectorAll('img')].find((i) => /ch=[pn]/.test(i.src) && i.complete && i.naturalWidth)
       if (!img) return [0, 0]
       const b = $('pv-box').getBoundingClientRect()
       const k = Math.min(b.width / img.naturalWidth, b.height / img.naturalHeight)
@@ -426,7 +427,7 @@
     await wait(400) // (its read has started: it takes 1.5 s)
     await drag(300)
     await wait(3500)
-    const slowImg = [...$('pv-box').querySelectorAll('img')].find((i) => i.src.includes('ch=p'))
+    const slowImg = [...$('pv-box').querySelectorAll('img')].find((i) => /ch=[pn]/.test(i.src))
     const b = $('pv-box').getBoundingClientRect()
     const need = Math.max(b.width, b.height) * (devicePixelRatio || 1)
     const got = slowImg ? Number(new URL(slowImg.src).searchParams.get('max')) : 0

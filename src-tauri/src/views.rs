@@ -1,9 +1,14 @@
-//! Pictures for viewing (`view://`): the preview ("p") and the large view ("v").
+//! Pictures for viewing (`view://`): the preview ("p"), the large view ("v") and the
+//! photos next to the one shown, read ahead ("n").
 //!
 //! - Per channel, one request is alive: a newer one cancels the older one's read.
 //!   Asking for the large view also cancels the preview (the same file would
 //!   otherwise be read twice). The UI cancels a channel when its picture is no
 //!   longer wanted (folder changed, large view closed, selection cleared).
+//! - Reading ahead gives way: any other request stops it.
+//! - The files read last are kept for a while (`Recent`), also those whose read was
+//!   stopped: the large view of the photo in the preview, or a photo asked for while it
+//!   was being read ahead, does not start from the beginning again.
 //! - Pictures are made one at a time (one whole file and one decoded picture in
 //!   memory). A request does not wait for one that was cancelled or for one of an
 //!   earlier folder, and never longer than `SLOT_WAIT`: a read that never returns
@@ -14,7 +19,7 @@
 
 use crate::cache::Cache;
 use crate::listing;
-use crate::reader::Source;
+use crate::reader::{Held, Source};
 use crate::scheduler::Scheduler;
 use crate::thumb;
 use std::collections::HashMap;
@@ -26,10 +31,43 @@ use std::time::{Duration, Instant};
 /// Longest a request waits for the picture before it (not cancelled, same folder).
 const SLOT_WAIT: Duration = Duration::from_secs(3);
 
+/// Bytes of files kept for the next picture of the same photo, and how many files.
+const RECENT_BYTES: u64 = 96 * 1024 * 1024;
+const RECENT_FILES: usize = 6;
+
 #[derive(Default)]
 pub struct Views {
     state: Mutex<State>,
     cv: Condvar,
+    recent: Recent,
+}
+
+/// The files read last, newest first.
+#[derive(Default)]
+struct Recent(Mutex<Vec<(String, Arc<Held>)>>);
+
+impl Recent {
+    /// The place for the bytes of this version of the file. None: too big to keep.
+    fn of(&self, path: &str, size: u64, mtime: i64) -> Option<Arc<Held>> {
+        let mut l = self.0.lock().unwrap();
+        let old = l.iter().position(|(p, _)| p == path).map(|k| l.remove(k).1);
+        if size > RECENT_BYTES {
+            return None;
+        }
+        let h = old.filter(|h| (h.size, h.mtime) == (size, mtime)).unwrap_or_else(|| Arc::new(Held::new(size, mtime)));
+        l.insert(0, (path.to_string(), h.clone()));
+        // (Counted by their full size: they may still be growing.)
+        let mut sum = 0;
+        l.retain(|(_, h)| {
+            sum += h.size;
+            sum <= RECENT_BYTES
+        });
+        l.truncate(RECENT_FILES);
+        Some(h)
+    }
+    fn clear(&self) {
+        self.0.lock().unwrap().clear();
+    }
 }
 
 #[derive(Default)]
@@ -83,9 +121,14 @@ impl Views {
         if let Some(old) = s.current.insert(ch.to_string(), cancel.clone()) {
             old.store(true, Ordering::Relaxed);
         }
-        if ch == "v" {
-            if let Some(p) = s.current.remove("p") {
-                p.store(true, Ordering::Relaxed);
+        // (The large view stops the preview's read; both stop reading ahead.)
+        for other in ["n", "p"].iter().take(match ch {
+            "v" => 2,
+            "p" => 1,
+            _ => 0,
+        }) {
+            if let Some(f) = s.current.remove(*other) {
+                f.store(true, Ordering::Relaxed);
             }
         }
         drop(s);
@@ -98,7 +141,10 @@ impl Views {
         let mut s = self.state.lock().unwrap();
         let flags: Vec<_> = match ch {
             Some(c) => s.current.remove(c).into_iter().collect(),
-            None => s.current.drain().map(|(_, f)| f).collect(),
+            None => {
+                self.recent.clear(); // (another folder)
+                s.current.drain().map(|(_, f)| f).collect()
+            }
         };
         for f in flags {
             f.store(true, Ordering::Relaxed);
@@ -145,6 +191,9 @@ impl Views {
         // No new thumbnail job of this folder starts until this picture is done.
         let _hold = sched.hold(gen, cancel.clone()).ok_or(ViewError::Gone)?;
         let mut src = Source::open(p, cancel.clone()).map_err(|e| ViewError::Refused(e.to_string()))?;
+        if let Some(h) = self.recent.of(path, src.size, src.mtime) {
+            src.hold(h);
+        }
         // A decoder bug (or hostile file) must not take the app down.
         let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| thumb::view(&mut src, kind, max)));
         let img = match made {
@@ -438,6 +487,51 @@ mod tests {
         std::fs::remove_dir_all(b).ok();
     }
 
+    /// The large view of the photo in the preview does not read the file again, nor does
+    /// one whose read was stopped start from the beginning; a changed file is read anew.
+    #[test]
+    fn a_photo_is_read_once() {
+        let d = tmp("recent");
+        let cache = Arc::new(Cache::open(&d.join("cache")).unwrap());
+        let sched = Scheduler::new(cache, |_| {});
+        let views = Views::default();
+        let g = sched.begin(&d.to_string_lossy());
+        photos(&d, 1);
+        let p = d.join("p0.jpg");
+        let ps = p.to_string_lossy().to_string();
+        let size = std::fs::metadata(&p).unwrap().len();
+        assert_eq!(views.make(&sched, g, "p", &ps, 256).unwrap().bytes_read, size);
+        let large = views.make(&sched, g, "v", &ps, 4096).unwrap();
+        assert_eq!((large.bytes_read, large.w), (0, 400));
+        // A read stopped half way.
+        let mut noise = 1u32;
+        let big: Vec<u8> = (0..3 * 1024 * 1024 + 5).map(|_| ({ noise = noise.wrapping_mul(1664525).wrapping_add(1013904223); noise } >> 24) as u8).collect();
+        let f = d.join("big.bin");
+        std::fs::write(&f, &big).unwrap();
+        let m = Source::open(&f, Arc::default()).unwrap();
+        let part = Arc::new(Held::new(m.size, m.mtime));
+        part.add(0, &big[..2 * 1024 * 1024]);
+        let mut again = Source::open(&f, Arc::default()).unwrap();
+        again.hold(part);
+        assert!(again.read_all().unwrap() == big, "the same bytes");
+        assert_eq!(again.bytes_read, big.len() as u64 - 2 * 1024 * 1024, "only the rest");
+        // Changed since: read again from the start.
+        std::thread::sleep(Duration::from_millis(20));
+        image::RgbImage::from_pixel(300, 200, image::Rgb([1, 2, 3])).save(&p).unwrap();
+        let size = std::fs::metadata(&p).unwrap().len();
+        let new = views.make(&sched, g, "v", &ps, 4096).unwrap();
+        assert_eq!((new.bytes_read, new.w), (size, 300));
+        // Not without end: the oldest go, and what is too big is not kept.
+        for k in 0..20 {
+            views.recent.of(&format!("f{k}"), 30 * 1024 * 1024, 1);
+        }
+        assert_eq!(views.recent.0.lock().unwrap().iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), ["f19", "f18", "f17"]);
+        assert!(views.recent.of("huge", RECENT_BYTES + 1, 1).is_none());
+        views.cancel(None);
+        assert!(views.recent.0.lock().unwrap().is_empty(), "another folder: let go");
+        std::fs::remove_dir_all(d).ok();
+    }
+
     /// A newer request on a channel cancels the older one; the large view cancels the
     /// preview (one read of the file, not two); other folders' files are not served.
     #[test]
@@ -453,6 +547,10 @@ mod tests {
         assert!(p2.load(Ordering::Relaxed), "the large view stops the preview's read");
         let p3 = views.request("p");
         assert!(!v1.load(Ordering::Relaxed), "a preview does not stop the large view");
+        let n1 = views.request("n");
+        assert!(!p3.load(Ordering::Relaxed) && !v1.load(Ordering::Relaxed), "reading ahead stops nothing");
+        let p3 = views.request("p");
+        assert!(n1.load(Ordering::Relaxed), "...and gives way");
         views.cancel(None);
         assert!(v1.load(Ordering::Relaxed) && p3.load(Ordering::Relaxed));
 

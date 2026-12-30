@@ -115,6 +115,20 @@
     filesnames: { folders: { '2023/trip': 12, '2024/trip': 1 }, start: '2023/trip', made: 'all', bin: 'yes' },
     filesslow: { folders: { c: 40, d: 30 }, start: 'c', made: 'all', bin: 'yes', copyMs: 1500 },
   })
+  // The preview and the large view (pictures.mjs). pic<ms>: how long a picture takes to be read.
+  Object.assign(cases, {
+    pics: { folders: { pic120: 40 }, start: 'pic120', made: 'all' },
+    picslow: { folders: { pic1200: 40 }, start: 'pic1200', made: 'all' },
+    // one after the good ones that was never opened (no size known, and none will come)
+    picunread: { folders: { pic50: 3 }, start: 'pic50', made: 'all', states: [1, 2, 1], sizes: [1000, null, 1000], bin: 'yes' },
+    picwho: { folders: { pic1500: 20 }, start: 'pic1500', made: 'all', bin: 'yes' },
+    picopen: { folders: { pic700: 20 }, start: 'pic700', made: 'all' },
+    piccross: { folders: { pic300: 6, pic301: 30 }, start: 'pic300', made: 'all', openMs: 200 },
+    piclocked: { folders: { pic50: 3, pic51: 3 }, start: 'pic50', made: 'all', openMs: 50, broken: 'pic51/pic51-p000.jpg' },
+    picdel: { folders: { pic400: 30 }, start: 'pic400', made: 'all', pairs: ['pic400'], bin: 'yes' },
+    picsize: { folders: { pic400: 20 }, start: 'pic400', made: 'all' },
+    picbad: { folders: { picbad: 2 }, start: 'picbad', made: 'all', states: [2, 1] },
+  })
   const c = cases[which]
   const file = (dir, name, made) => ({ path: `${dir}/${name}`, name, size: 1000, mtime: Date.UTC(2025, 0, 15), state: made ? 1 : 0, video: name.endsWith('.mov'), dur: null, taken: made ? taken : null })
   /** capture time of a photo by its path */
@@ -318,7 +332,9 @@
         case 'heic_support':
           return { status: 'ok', detail: '', code: '' }
         case 'read_taken':
-          return takenOf(args.path)
+          // (as the backend: only of the folder it is in by now)
+          if (args.path.slice(0, args.path.lastIndexOf('/')) !== session?.dir) throw 'not in the current folder'
+          return isBroken(args.path) ? null : takenOf(args.path)
         case 'fill_dates': {
           const g = args.gen
           const items = (listings[args.path]?.files || []).filter((f) => madeSet.has(f.path) && !isBroken(f.path)).map((f) => [f.path, takenOf(f.path)])
@@ -428,11 +444,21 @@
     toast: () => (document.getElementById('toast').hidden ? null : document.getElementById('toast-text').textContent),
     lit: () => [...document.querySelectorAll('.node.drop')].map((e) => e.title.slice(LIB.length + 1)),
     ghost: () => document.querySelector('#ghost span')?.textContent ?? null,
-    menuAt(text) {
-      const b = [...document.querySelectorAll('#menu:not([hidden]) button')].find((e) => e.textContent.includes(text))
-      if (!b) return null
-      const r = b.getBoundingClientRect()
-      return { x: Math.round(r.left + 20), y: Math.round(r.top + r.height / 2) }
+    /** The large view is there (it takes the place of the list once its picture has come). */
+    async viewerUp() {
+      const v = document.getElementById('viewer')
+      for (let k = 0; k < 500 && (v.hidden || v.classList.contains('opening')); k++) await new Promise((f) => setTimeout(f, 20))
+      return !v.hidden && !v.classList.contains('opening')
+    },
+    /** (The menu comes once the photo it is about is on screen, see `withFace`.) */
+    async menuAt(text) {
+      for (let k = 0; k < 100; k++) {
+        const b = [...document.querySelectorAll('#menu:not([hidden]) button')].find((e) => e.textContent.includes(text))
+        const r = b?.getBoundingClientRect()
+        if (r) return { x: Math.round(r.left + 20), y: Math.round(r.top + r.height / 2) }
+        await new Promise((f) => setTimeout(f, 20))
+      }
+      return null
     },
     count: (rel) => [...document.querySelectorAll('.sec-head')].find((e) => e.dataset.folder === `${LIB}/${rel}`)?.querySelector('.n')?.textContent ?? null,
     /** the drive back (null) or gone */

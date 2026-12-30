@@ -9,7 +9,7 @@ use std::fs::File;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 const BLOCK: u64 = 16 * 1024;
 
@@ -21,6 +21,36 @@ pub struct Source {
     pub bytes_read: u64,
     blocks: HashMap<u64, Vec<u8>>,
     cancel: Arc<AtomicBool>,
+    held: Option<Arc<Held>>,
+}
+
+/// The bytes read of one file so far, kept after the read (also one that was stopped),
+/// so that the next picture of the same photo goes on from there (see `views`).
+pub struct Held {
+    pub size: u64,
+    pub mtime: i64,
+    /// from the start of the file, without gaps
+    data: Mutex<Vec<u8>>,
+}
+
+impl Held {
+    pub fn new(size: u64, mtime: i64) -> Self {
+        Self { size, mtime, data: Default::default() }
+    }
+    pub fn len(&self) -> usize {
+        self.data.lock().unwrap().len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// Bytes just read at `off`: kept if they follow what is there.
+    pub(crate) fn add(&self, off: usize, bytes: &[u8]) {
+        let mut d = self.data.lock().unwrap();
+        if off <= d.len() && off + bytes.len() > d.len() {
+            let from = d.len() - off;
+            d.extend_from_slice(&bytes[from..]);
+        }
+    }
 }
 
 /// Largest file we will read whole to make a thumbnail. Bigger ones are skipped
@@ -56,7 +86,15 @@ impl Source {
         let file = File::open(path)?; // read-only
         let md = file.metadata()?;
         let mtime = crate::listing::system_time_ms(md.modified());
-        Ok(Self { file, size: md.len(), mtime, bytes_read: 0, blocks: HashMap::new(), cancel })
+        Ok(Self { file, size: md.len(), mtime, bytes_read: 0, blocks: HashMap::new(), cancel, held: None })
+    }
+
+    /// `read_all` starts with what `held` has, and leaves there what it reads. Only for
+    /// the same version of the file.
+    pub fn hold(&mut self, held: Arc<Held>) {
+        if (held.size, held.mtime) == (self.size, self.mtime) {
+            self.held = Some(held);
+        }
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -141,12 +179,23 @@ impl Source {
         }
         let mut out = vec![0u8; self.size as usize];
         let mut off = 0usize;
+        if let Some(h) = &self.held {
+            let d = h.data.lock().unwrap();
+            off = d.len().min(out.len());
+            out[..off].copy_from_slice(&d[..off]);
+            if off == out.len() {
+                return Ok(out); // (all of it: nothing to ask the drive for)
+            }
+        }
         while off < out.len() {
             let end = (off + CHUNK).min(out.len());
             let n = self.raw_read(off as u64, &mut out[off..end])?;
             if n == 0 {
                 out.truncate(off);
                 break;
+            }
+            if let Some(h) = &self.held {
+                h.add(off, &out[off..off + n]);
             }
             off += n;
         }
