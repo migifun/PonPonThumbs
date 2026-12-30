@@ -45,6 +45,24 @@ const settle = async (p, name, box = 'pv-box') => {
   }
   return false
 }
+/** Before a check: its first picture is there, however long this computer takes. If it does
+ * not come at all, what happened on the way is said. */
+const ready = async (p, name, box = 'pv-box') => {
+  const t = Date.now()
+  while (Date.now() - t < 15000) if (await settle(p, name, box)) return
+  throw new Error(`no picture of ${name} after ${Date.now() - t} ms: ${j(await onTheWay(p))}`)
+}
+/** Requests for pictures [start, sent, answered], and what the app asked the backend for. */
+const onTheWay = (p) =>
+  p.ev(`({ now: Math.round(performance.now()), net: performance.getEntriesByType('resource').filter((r) => r.name.includes('/view/')).map((r) => [decodeURIComponent(r.name).split('?')[0].split('/').pop(), Math.round(r.startTime), Math.round(r.requestStart), Math.round(r.responseEnd)]), calls: __rv.calls.filter((c) => /view|open_folder/.test(c[0])).map((c) => [c[0], Math.round(c[2])]), box: document.getElementById('pv-box').innerText, sel: document.querySelector('.tile.sel')?.dataset.i ?? null })`)
+/** The photos before and after this one were read ahead. */
+const readAhead = async (p, names) => {
+  for (let k = 0; k < 200; k++, await sleep(50)) {
+    const net = (await onTheWay(p)).net.filter((x) => x[3] > 0).map((x) => x[0])
+    if (names.every((n) => net.includes(`${n}.jpg`))) return sleep(100) // (decoded)
+  }
+  throw new Error(`not read ahead: ${j(names)} ${j(await onTheWay(p))}`)
+}
 const nm = (f, i) => `${f}-p${String(i).padStart(3, '0')}`
 
 export const pictureCases = {
@@ -162,13 +180,13 @@ export const pictureCases = {
     await sleep(500)
     await watch(p)
     await p.click(await at(p, 0))
-    await settle(p, nm('pic50', 0))
+    await ready(p, nm('pic50', 0))
     await p.click(await at(p, 1))
     await sleep(700)
     let s = (await seen(p)).at(-1)
     out.push({ name: 'pictures: preview: one that could never be opened: said so, not the photo before', ok: s[1] === 'text' && s[3] === `${nm('pic50', 1)}.jpg`, detail: j(s) })
     await p.click(await at(p, 0), 2)
-    await settle(p, nm('pic50', 0), 'vw-stage')
+    await ready(p, nm('pic50', 0), 'vw-stage')
     await p.key('ArrowRight')
     await sleep(700)
     s = (await seen(p)).at(-1)
@@ -185,7 +203,7 @@ export const pictureCases = {
     const menu = `(() => { const m = document.getElementById('menu'); return m.hidden ? null : { text: m.innerText, img: decodeURIComponent(m.querySelector('.menu-head i')?.style.backgroundImage ?? '') } })()`
     await sleep(500)
     await p.click(await at(p, 0))
-    await settle(p, nm(f, 0))
+    await ready(p, nm(f, 0))
     await p.click(await at(p, 7))
     await sleep(60)
     const before = await p.ev(face)
@@ -204,7 +222,7 @@ export const pictureCases = {
     out.push({ name: 'pictures: ...the sharp one comes all the same', ok: came, detail: '' })
     // The large view.
     await p.click(await at(p, 7), 2)
-    await settle(p, nm(f, 7), 'vw-stage')
+    await ready(p, nm(f, 7), 'vw-stage')
     await p.key('ArrowRight')
     await p.key('ArrowRight')
     await p.key('ArrowRight')
@@ -253,7 +271,7 @@ export const pictureCases = {
     const out = []
     await sleep(500)
     await p.click(await at(p, 5))
-    await settle(p, nm('pic300', 5))
+    await ready(p, nm('pic300', 5))
     await watch(p)
     await mark(p, 'cross')
     await p.key('ArrowRight')
@@ -274,10 +292,11 @@ export const pictureCases = {
   async picdel(p) {
     const out = []
     const f = 'pic400'
-    const del = async (k) => {
+    const del = async (k, next) => {
       await p.rightClick(await at(p, k))
       await p.click(await p.ev('__rv.menuAt("削除")'))
       for (let n = 0; n < 100 && (await p.ev('document.getElementById("ask").classList.contains("wait")')); n++) await sleep(50)
+      await readAhead(p, [next]) // (while the question is on screen)
       await mark(p, `del${k}`)
       await p.click(await p.ev('__rv.btnAt("ask-ok")'))
       await sleep(900)
@@ -285,17 +304,20 @@ export const pictureCases = {
     }
     await sleep(500)
     await watch(p)
+    // (p000 to p004, a film of p000 and one of p005 between: place 8 is p006.)
     await p.click(await at(p, 8))
-    await sleep(700)
-    let s = await del(8)
+    await ready(p, nm(f, 6))
+    await readAhead(p, [nm(f, 7)])
+    let s = await del(8, nm(f, 7))
     const who = async () => p.ev(`document.querySelector('.tile.sel')?.dataset.path.split('/').pop()`)
     let sel = await who()
     out.push({ name: 'pictures: after deleting: the next photo at once, nothing empty or coarse', ok: s.every((x) => x[1].startsWith('sharp')) && !!sel && s.at(-1)[1] === `sharp ${sel.replace('.jpg', '')}`, detail: j({ sel, s }) })
     // A Live Photo (photo and video go together): the one after both.
     const live = await p.ev(`[...document.querySelectorAll('.tile')].find((t) => t.dataset.path?.endsWith('-p010.jpg')).dataset.i`)
     await p.click(await at(p, live))
-    await sleep(700)
-    s = await del(live)
+    await ready(p, nm(f, 10))
+    await readAhead(p, [nm(f, 9)])
+    s = await del(live, nm(f, 11))
     sel = await who()
     out.push({ name: 'pictures: ...a Live Photo too', ok: s.every((x) => x[1].startsWith('sharp')) && sel === `${nm(f, 11)}.jpg` && s.at(-1)[1] === `sharp ${nm(f, 11)}`, detail: j({ sel, s }) })
     return out
@@ -306,7 +328,7 @@ export const pictureCases = {
   async picsize(p) {
     await sleep(500)
     await p.click(await at(p, 5), 2)
-    await settle(p, nm('pic400', 5), 'vw-stage')
+    await ready(p, nm('pic400', 5), 'vw-stage')
     await sleep(900)
     for (let k = 0; k < 3; k++) await p.key('ArrowRight')
     await sleep(60)

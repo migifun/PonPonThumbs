@@ -441,11 +441,15 @@
     toast: () => (document.getElementById('toast').hidden ? null : document.getElementById('toast-text').textContent),
     lit: () => [...document.querySelectorAll('.node.drop')].map((e) => e.title.slice(LIB.length + 1)),
     ghost: () => document.querySelector('#ghost span')?.textContent ?? null,
-    menuAt(text) {
-      const b = [...document.querySelectorAll('#menu:not([hidden]) button')].find((e) => e.textContent.includes(text))
-      if (!b) return null
-      const r = b.getBoundingClientRect()
-      return { x: Math.round(r.left + 20), y: Math.round(r.top + r.height / 2) }
+    /** (The menu comes once the photo it is about is on screen, see `withFace`.) */
+    async menuAt(text) {
+      for (let k = 0; k < 100; k++) {
+        const b = [...document.querySelectorAll('#menu:not([hidden]) button')].find((e) => e.textContent.includes(text))
+        const r = b?.getBoundingClientRect()
+        if (r) return { x: Math.round(r.left + 20), y: Math.round(r.top + r.height / 2) }
+        await new Promise((f) => setTimeout(f, 20))
+      }
+      return null
     },
     count: (rel) => [...document.querySelectorAll('.sec-head')].find((e) => e.dataset.folder === `${LIB}/${rel}`)?.querySelector('.n')?.textContent ?? null,
     /** the drive back (null) or gone */
