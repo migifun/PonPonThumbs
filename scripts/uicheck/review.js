@@ -115,6 +115,12 @@
     filesnames: { folders: { '2023/trip': 12, '2024/trip': 1 }, start: '2023/trip', made: 'all', bin: 'yes' },
     filesslow: { folders: { c: 40, d: 30 }, start: 'c', made: 'all', bin: 'yes', copyMs: 1500 },
   })
+  // The preview and the large view (pictures.mjs). pic<ms>: how long a picture takes to be read.
+  Object.assign(cases, {
+    pics: { folders: { pic120: 40 }, start: 'pic120', made: 'all' },
+    picslow: { folders: { pic1200: 40 }, start: 'pic1200', made: 'all' },
+    picbad: { folders: { picbad: 2 }, start: 'picbad', made: 'all', states: [2, 1] },
+  })
   const c = cases[which]
   const file = (dir, name, made) => ({ path: `${dir}/${name}`, name, size: 1000, mtime: Date.UTC(2025, 0, 15), state: made ? 1 : 0, video: name.endsWith('.mov'), dur: null, taken: made ? taken : null })
   /** capture time of a photo by its path */

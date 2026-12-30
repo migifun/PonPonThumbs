@@ -508,7 +508,7 @@ fn cache_dir(app: &AppHandle) -> PathBuf {
 
 fn view_response(state: &AppState, uri: &str) -> tauri::http::Response<Vec<u8>> {
     use tauri::http::Response;
-    // view://localhost/<percent-encoded path>?max=<px>&ch=<p|v>&g=<session>&v=<size-mtime>
+    // view://localhost/<percent-encoded path>?max=<px>&ch=<p|v|n>&g=<session>&v=<size-mtime>
     let after_scheme = uri.split_once("://").map(|x| x.1).unwrap_or(uri);
     let rest = after_scheme.split_once('/').map(|x| x.1).unwrap_or("");
     let (path_part, query) = rest.split_once('?').unwrap_or((rest, ""));
@@ -544,7 +544,7 @@ fn view_response(state: &AppState, uri: &str) -> tauri::http::Response<Vec<u8>> 
     }
 }
 
-/// The picture of a channel ("p" preview, "v" large view; none = both) is no
+/// The picture of a channel ("p" preview, "v" large view, "n" read ahead; none = all) is no
 /// longer wanted: its read stops, and thumbnails no longer wait for it.
 #[tauri::command]
 fn cancel_view(app: AppHandle, ch: Option<String>) {

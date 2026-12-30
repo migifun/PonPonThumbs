@@ -45,8 +45,18 @@ const server = createServer((req, res) => {
       res.writeHead(404)
       return res.end()
     }
-    res.writeHead(200, { 'Content-Type': 'image/png' })
-    return res.end(decodeURIComponent(url.pathname).includes('tall') ? tallPng : png)
+    const name = decodeURIComponent(url.pathname)
+    const send = () => {
+      res.writeHead(200, { 'Content-Type': 'image/png' })
+      res.end(name.includes('tall') ? tallPng : png)
+    }
+    // (see pictures.mjs)
+    if (now && name.includes('/picbad')) {
+      res.writeHead(415)
+      return res.end()
+    }
+    const slow = now && /\/pic(\d+)\//.exec(name)
+    return slow ? void setTimeout(send, Number(slow[1])) : send()
   }
   const mocks = { '/uicheck-mock.js': 'mock.js', '/uicheck-chain.js': 'chain.js', '/uicheck-review.js': 'review.js' }
   if (mocks[url.pathname]) {
