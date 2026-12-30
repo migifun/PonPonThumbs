@@ -119,6 +119,13 @@
   Object.assign(cases, {
     pics: { folders: { pic120: 40 }, start: 'pic120', made: 'all' },
     picslow: { folders: { pic1200: 40 }, start: 'pic1200', made: 'all' },
+    // one after the good ones that was never opened (no size known, and none will come)
+    picunread: { folders: { pic50: 3 }, start: 'pic50', made: 'all', states: [1, 2, 1], sizes: [1000, null, 1000], bin: 'yes' },
+    picwho: { folders: { pic1500: 20 }, start: 'pic1500', made: 'all', bin: 'yes' },
+    picopen: { folders: { pic700: 20 }, start: 'pic700', made: 'all' },
+    piccross: { folders: { pic300: 6, pic301: 30 }, start: 'pic300', made: 'all', openMs: 200 },
+    picdel: { folders: { pic400: 30 }, start: 'pic400', made: 'all', pairs: ['pic400'], bin: 'yes' },
+    picsize: { folders: { pic400: 20 }, start: 'pic400', made: 'all' },
     picbad: { folders: { picbad: 2 }, start: 'picbad', made: 'all', states: [2, 1] },
   })
   // Camera RAW files (raw.mjs). raws: every 3rd photo of the folder has a RAW file of the
