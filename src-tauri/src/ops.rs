@@ -64,6 +64,10 @@ pub struct PlanOut {
     pub files: Vec<PlanFile>,
     /// same name, not taken along
     pub left: Vec<String>,
+    /// RAW files of the same name: taken along only if the user says so (`run`)
+    pub raws: Vec<String>,
+    /// ...of these, those whose name is taken at the destination (moving)
+    pub raws_taken: Vec<String>,
     /// Deleting: true = for good, there is no trash here.
     pub forever: bool,
 }
@@ -78,6 +82,15 @@ struct Plan {
     id: u64,
     what: What,
     files: Vec<(PathBuf, Role, Stamp)>,
+    raws: Vec<(PathBuf, Role, Stamp)>,
+}
+
+type Files = Vec<(PathBuf, Role, Stamp)>;
+/// A photo and what goes with it, the names left, and the RAW files of the same name.
+struct Unit {
+    files: Files,
+    left: Vec<String>,
+    raws: Files,
 }
 
 /// What happened, for the message to the user and for the lists.
@@ -224,7 +237,7 @@ impl Ops {
 
     /// The photo and what belongs to it, if it is what the list shows (`seen`: size
     /// and time, where known).
-    fn unit(&self, path: &Path, seen: (Option<u64>, Option<i64>)) -> Result<(Vec<(PathBuf, Role, Stamp)>, Vec<String>), Trouble> {
+    fn unit(&self, path: &Path, seen: (Option<u64>, Option<i64>)) -> Result<Unit, Trouble> {
         let dir = path.parent().filter(|_| path.is_absolute()).ok_or(trouble("outside"))?;
         if path.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::CurDir)) {
             return Err(trouble("outside"));
@@ -239,58 +252,70 @@ impl Ops {
         }
         let u = live::unit_of(path)?;
         let files = u.files.into_iter().map(|(p, r)| fsmove::stamp(&p).map(|s| (p, r, s))).collect::<Result<Vec<_>, _>>()?;
-        Ok((files, u.left))
+        let raws = u.raws.iter().map(|n| dir.join(n)).map(|p| fsmove::stamp(&p).map(|s| (p, Role::Raw, s))).collect::<Result<Vec<_>, _>>()?;
+        Ok(Unit { files, left: u.left, raws })
     }
 
-    fn keep(&self, what: What, files: Vec<(PathBuf, Role, Stamp)>, left: Vec<String>) -> PlanOut {
+    fn keep(&self, what: What, Unit { files, left, raws }: Unit, raws_taken: Vec<String>) -> PlanOut {
         let id = self.next.fetch_add(1, Ordering::SeqCst) + 1;
         let out = PlanOut {
             id,
             files: files.iter().map(|(p, r, _)| PlanFile { name: name_of(p), role: *r }).collect(),
             left,
+            raws: raws.iter().map(|r| name_of(&r.0)).collect(),
+            raws_taken,
             forever: matches!(what, What::Forever),
         };
-        *self.plan.lock().unwrap() = Some(Plan { id, what, files });
+        *self.plan.lock().unwrap() = Some(Plan { id, what, files, raws });
         out
     }
 
     pub fn plan_move(&self, path: &Path, seen: (Option<u64>, Option<i64>), dest: &Path) -> Result<PlanOut, Trouble> {
-        let (files, left) = self.unit(path, seen)?;
+        let unit = self.unit(path, seen)?;
         let to = self.inside(dest)?;
         if path.parent().and_then(|p| p.canonicalize().ok()) == Some(to) {
             return Err(trouble("same"));
         }
-        let mut taken = Vec::new();
-        for (p, _, _) in &files {
-            match fsmove::free(&dest.join(name_of(p))) {
-                Err(Fail::Exists(p)) => taken.push(name_of(&p)),
-                r => r?,
+        let taken_of = |files: &Files| {
+            let mut taken = Vec::new();
+            for (p, _, _) in files {
+                match fsmove::free(&dest.join(name_of(p))) {
+                    Err(Fail::Exists(p)) => taken.push(name_of(&p)),
+                    r => r?,
+                }
             }
-        }
+            Ok::<_, Trouble>(taken)
+        };
+        let taken = taken_of(&unit.files)?;
         if !taken.is_empty() {
             return Err(Trouble { names: taken, ..trouble("exists") });
         }
-        Ok(self.keep(What::Move(dest.to_path_buf()), files, left))
+        let raws_taken = taken_of(&unit.raws)?;
+        Ok(self.keep(What::Move(dest.to_path_buf()), unit, raws_taken))
     }
 
     pub fn plan_delete(&self, path: &Path, seen: (Option<u64>, Option<i64>)) -> Result<PlanOut, Trouble> {
         self.plan_delete_with(path, seen, trash::bin_for)
     }
     fn plan_delete_with(&self, path: &Path, seen: (Option<u64>, Option<i64>), bin_for: impl Fn(&Path) -> Bin) -> Result<PlanOut, Trouble> {
-        let (files, left) = self.unit(path, seen)?;
+        let unit = self.unit(path, seen)?;
         let refused = self.refused.lock().unwrap().clone();
-        let no_bin = bin_for(&files[0].0) == Bin::No || files.iter().any(|(p, _, s)| refused.contains(&(p.clone(), *s)));
-        Ok(self.keep(if no_bin { What::Forever } else { What::Trash }, files, left))
+        let no_bin = bin_for(&unit.files[0].0) == Bin::No || unit.files.iter().chain(&unit.raws).any(|(p, _, s)| refused.contains(&(p.clone(), *s)));
+        Ok(self.keep(if no_bin { What::Forever } else { What::Trash }, unit, vec![]))
     }
 
-    /// Does what was planned. A plan works once.
-    pub fn run(&self, id: u64, progress: &dyn Fn(u64, u64)) -> Result<Outcome, Trouble> {
-        self.run_with(id, None, &trash::put, progress)
+    /// Does what was planned. A plan works once. `raws`: the RAW files of the same name
+    /// too (the user was asked, and said so).
+    pub fn run(&self, id: u64, raws: bool, progress: &dyn Fn(u64, u64)) -> Result<Outcome, Trouble> {
+        self.run_with(id, raws, None, &trash::put, progress)
     }
 
-    fn run_with(&self, id: u64, watch: Option<&dyn Watch>, bin: &dyn Fn(&Path) -> Result<(), Refused>, progress: &dyn Fn(u64, u64)) -> Result<Outcome, Trouble> {
+    fn run_with(&self, id: u64, raws: bool, watch: Option<&dyn Watch>, bin: &dyn Fn(&Path) -> Result<(), Refused>, progress: &dyn Fn(u64, u64)) -> Result<Outcome, Trouble> {
         let _busy = self.start()?;
-        let plan = self.plan.lock().unwrap().take().filter(|p| p.id == id).ok_or(trouble("expired"))?;
+        let mut plan = self.plan.lock().unwrap().take().filter(|p| p.id == id).ok_or(trouble("expired"))?;
+        if raws {
+            plan.files.append(&mut plan.raws);
+        }
         for (p, _, _) in &plan.files {
             self.inside(p.parent().unwrap_or(Path::new("")))?;
         }
@@ -383,7 +408,8 @@ impl Ops {
         order.sort_by_key(|f| match f.1 {
             Role::Video => 0,
             Role::Edits => 1,
-            Role::Photo => 2,
+            Role::Raw => 2,
+            Role::Photo => 3,
         });
         // All must still be what was asked about before the first one goes.
         let mut stop: Option<Trouble> = order.iter().find_map(|(p, _, s)| fsmove::same(p, *s).err()).map(Into::into);

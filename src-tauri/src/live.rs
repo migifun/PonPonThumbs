@@ -5,6 +5,9 @@
 //! must carry Apple's Live Photo identifier, and it must be the same one. If that
 //! cannot be seen, only the file asked for is taken, and the other one is named in
 //! `Unit::left` (also for a photo whose identifier was lost when it was edited).
+//!
+//! A RAW file of the same name (the camera saved both) is a photo of its own: never
+//! taken along by itself, but named (`Unit::raws`), for the user to say.
 
 use crate::fsmove::Fail;
 use crate::listing::{image_kind, Kind};
@@ -21,6 +24,8 @@ pub enum Role {
     Video,
     /// `.AAE`
     Edits,
+    /// a camera RAW file
+    Raw,
 }
 
 #[derive(Debug, PartialEq)]
@@ -29,6 +34,8 @@ pub struct Unit {
     pub files: Vec<(PathBuf, Role)>,
     /// Same name, not taken along (not surely part of it).
     pub left: Vec<String>,
+    /// RAW files of the same name as this photo, not taken along.
+    pub raws: Vec<String>,
 }
 
 /// To compare names: "が" is one letter or two (か and the dots), whoever wrote it.
@@ -67,10 +74,20 @@ pub fn unit_of(path: &Path) -> Result<Unit, Fail> {
         }
     }
     let is_video = |n: &str| image_kind(n) == Some(Kind::Video);
-    let photos: Vec<&String> = near.iter().filter(|n| image_kind(n).is_some() && !is_video(n)).collect();
+    let is_raw = |n: &str| image_kind(n) == Some(Kind::Raw);
+    let photos: Vec<&String> = near.iter().filter(|n| image_kind(n).is_some() && !is_video(n) && !is_raw(n)).collect();
     let videos: Vec<&String> = near.iter().filter(|n| is_video(n)).collect();
     let edits: Vec<&String> = near.iter().filter(|n| n.to_lowercase().ends_with(".aae")).collect();
 
+    if is_raw(&name) {
+        // (The edits are its own only if there is no other photo they could belong to.)
+        let mut files = vec![(path.to_path_buf(), Role::Raw)];
+        if let ([e], true) = (&edits[..], photos.is_empty() && videos.is_empty() && near.iter().filter(|n| is_raw(n)).count() == 1) {
+            files.push((dir.join(e), Role::Edits));
+        }
+        let left = near.iter().filter(|n| !files.iter().any(|f| f.0 == dir.join(n))).cloned().collect();
+        return Ok(Unit { files, left, raws: vec![] });
+    }
     let mut names: Vec<(String, Role)> = vec![(name.clone(), if is_video(&name) { Role::Video } else { Role::Photo })];
     // With two photos of the name (say a HEIC and a JPG made from it) it is not known
     // whose the others are.
@@ -83,8 +100,10 @@ pub fn unit_of(path: &Path) -> Result<Unit, Fail> {
     if let ([e], true) = (&edits[..], (has_photo && photos.len() == 1) || (photos.is_empty() && videos.len() == 1)) {
         names.push((e.to_string(), Role::Edits));
     }
-    let left = near.iter().filter(|n| !names.iter().any(|x| x.0 == **n)).cloned().collect();
-    Ok(Unit { files: names.into_iter().map(|(n, r)| (dir.join(n), r)).collect(), left })
+    let has_photo = names[0].1 == Role::Photo;
+    // (A film of the same name says nothing about whose the RAW file is.)
+    let (raws, left) = near.iter().filter(|n| !names.iter().any(|x| x.0 == **n)).cloned().partition(|n| has_photo && is_raw(n));
+    Ok(Unit { files: names.into_iter().map(|(n, r)| (dir.join(n), r)).collect(), left, raws })
 }
 
 /// Is this video the moving half of this photo?
@@ -268,6 +287,28 @@ pub mod tests {
         // Two photos of the name: whose video and edits they are is not known.
         let two = [("a.HEIC", b"x".to_vec()), ("a.JPG", jpeg(Some(ID))), ("a.MOV", mov(Some(ID))), ("a.AAE", b"x".to_vec())];
         assert_eq!(names(&two, "a.JPG"), (vec!["a.JPG".into()], vec!["a.AAE".into(), "a.HEIC".into(), "a.MOV".into()]));
+    }
+
+    /// A RAW file beside a photo is named, not taken; it does not come between the
+    /// photo and its video either.
+    #[test]
+    fn raw_files_are_named_apart() {
+        let d = D(std::env::temp_dir().join(format!("ppt-live-raw-{}", std::process::id())));
+        std::fs::create_dir_all(&d.0).unwrap();
+        for (n, b) in [("a.JPG", jpeg(Some(ID))), ("a.MOV", mov(Some(ID))), ("a.AAE", b"x".to_vec()), ("A.cr3", b"r".to_vec()), ("a.DNG", b"r".to_vec()), ("b.CR3", b"r".to_vec()), ("b.AAE", b"x".to_vec()), ("c.CR3", b"r".to_vec()), ("c.MOV", mov(None))] {
+            std::fs::write(d.0.join(n), b).unwrap();
+        }
+        let of = |n: &str| {
+            let u = unit_of(&d.0.join(n)).unwrap();
+            (u.files.iter().map(|f| f.0.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>(), u.left, u.raws)
+        };
+        let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(of("a.JPG"), (v(&["a.JPG", "a.MOV", "a.AAE"]), vec![], v(&["A.cr3", "a.DNG"])));
+        assert_eq!(of("a.MOV").2, v(&["A.cr3", "a.DNG"]), "asked for by the video");
+        // The RAW file itself: alone.
+        assert_eq!(of("a.DNG"), (v(&["a.DNG"]), v(&["A.cr3", "a.AAE", "a.JPG", "a.MOV"]), vec![]));
+        assert_eq!(unit_of(&d.0.join("b.CR3")).unwrap().files.iter().map(|f| f.1).collect::<Vec<_>>(), [Role::Raw, Role::Edits]);
+        assert_eq!(of("c.MOV"), (v(&["c.MOV"]), v(&["c.CR3"]), vec![]));
     }
 
     /// Real files, only read: PPT_LIVE is a folder to look through.

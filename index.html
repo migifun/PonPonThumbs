@@ -34,6 +34,7 @@
           <div id="status"></div>
           <button id="reload" title="読み直す">↻</button>
           <div id="group" role="group" aria-label="見出し" title="見出しの分け方（フォルダごと・撮影した月ごと・日ごと）"><span>見出し</span><button data-g="folder">フォルダ</button><button data-g="month">月</button><button data-g="day">日</button></div>
+          <button id="raw" title="RAWファイル（CR3・NEF・ARWなど）を一覧に出すか隠すかを切り替える"></button>
           <button id="label" title="サムネイルの下の文字を切り替える（ファイル名 / 撮影日）"></button>
           <input id="zoom" type="range" min="100" max="280" step="20" title="サムネイルの大きさ" />
         </header>
@@ -59,6 +60,7 @@
         <h2 id="ask-title"></h2>
         <div id="ask-lines"></div>
         <ul id="ask-files"></ul>
+        <div id="ask-choice" hidden><p id="ask-note"></p><label><input id="ask-tick" type="checkbox" /><span id="ask-tick-text"></span></label></div>
         <div id="ask-buttons"><button id="ask-no">やめる</button><button id="ask-ok"></button></div>
       </div>
     </div>

@@ -82,6 +82,8 @@ struct State {
     extra: Vec<(String, Job)>,
     extra_index: HashMap<String, usize>,
     vis: (usize, usize),
+    /// RAW files are shown. Hidden: not made, not counted.
+    raw: bool,
     limit: usize,
     slow_limit: usize,
     running: usize,
@@ -112,6 +114,19 @@ struct HoldEntry {
 /// from a slow drive takes a second or two; past this, a read that never returns
 /// (a drive gone away) must not stop the thumbnails.
 const HOLD_MAX: Duration = Duration::from_secs(3);
+
+impl State {
+    /// The jobs that count: not those of hidden RAW files.
+    fn counted(&self) -> impl Iterator<Item = &Job> {
+        self.jobs.iter().filter(|j| self.shown(j))
+    }
+    fn shown(&self, j: &Job) -> bool {
+        self.raw || j.item.kind != Kind::Raw
+    }
+    fn progress(&self) -> (usize, usize) {
+        self.counted().fold((0, 0), |(d, n), j| (d + (j.st == JobState::Done) as usize, n + 1))
+    }
+}
 
 /// See `Scheduler::hold`.
 pub struct Hold {
@@ -215,6 +230,7 @@ impl Scheduler {
                 extra: vec![],
                 extra_index: HashMap::new(),
                 vis: (0, 40),
+                raw: true,
                 limit: 4,
                 slow_limit: 2,
                 running: 0,
@@ -346,6 +362,15 @@ impl Scheduler {
         Some((seq, states))
     }
 
+    /// Shows or hides RAW files (also for the folders opened later).
+    pub fn set_raw(&self, show: bool) {
+        self.inner.state.lock().unwrap().raw = show;
+        self.inner.cv.notify_all();
+    }
+    pub fn raw(&self) -> bool {
+        self.inner.state.lock().unwrap().raw
+    }
+
     pub fn set_visible(&self, gen: u64, first: usize, last: usize) {
         let mut s = self.inner.state.lock().unwrap();
         if trace() {
@@ -450,7 +475,7 @@ impl Scheduler {
             if s.gen != gen {
                 return false;
             }
-            if s.running == 0 && s.jobs.iter().all(|j| j.st == JobState::Done) {
+            if s.running == 0 && s.counted().all(|j| j.st == JobState::Done) {
                 return true;
             }
             s = self.inner.cv.wait_timeout(s, Duration::from_millis(500)).unwrap().0;
@@ -458,8 +483,7 @@ impl Scheduler {
     }
 
     pub fn progress(&self) -> (usize, usize) {
-        let s = self.inner.state.lock().unwrap();
-        (s.jobs.iter().filter(|j| j.st == JobState::Done).count(), s.jobs.len())
+        self.inner.state.lock().unwrap().progress()
     }
 }
 
@@ -548,11 +572,11 @@ fn pick_main(s: &State) -> Option<usize> {
     let slow_ok = s.running_slow < s.slow_limit;
     // Video frames off screen only once every photo is finished: not while photos wait
     // for a retry, for room in the memory budget or for a whole-file-read slot.
-    let photos_left = s.jobs.iter().any(|j| j.item.kind != Kind::Video && j.st != JobState::Done);
+    let photos_left = s.counted().any(|j| j.item.kind != Kind::Video && j.st != JobState::Done);
     let now = Instant::now();
     let mut best: Option<((u8, usize), usize)> = None;
     for (i, j) in s.jobs.iter().enumerate() {
-        if j.st != JobState::Pending || j.not_before.is_some_and(|t| t > now) {
+        if j.st != JobState::Pending || j.not_before.is_some_and(|t| t > now) || !s.shown(j) {
             continue;
         }
         if photos_left && j.item.kind == Kind::Video && !(s.vis.0..=s.vis.1).contains(&i) {
@@ -898,8 +922,8 @@ fn writer(inner: Arc<Inner>, rx: mpsc::Receiver<Finished>, notify: impl Fn(Updat
 
         let (gen, done, total, elapsed_ms) = {
             let s = inner.state.lock().unwrap();
-            let done = s.jobs.iter().filter(|j| j.st == JobState::Done).count();
-            (s.gen, done, s.jobs.len(), s.started.elapsed().as_millis() as u64)
+            let (done, total) = s.progress();
+            (s.gen, done, total, s.started.elapsed().as_millis() as u64)
         };
         let items: Vec<ThumbUpdate> = batch
             .into_iter()
@@ -1266,6 +1290,26 @@ mod tests {
         assert_eq!(charged.get(), 1 << 20);
         assert_eq!(sched.inner.state.lock().unwrap().slow_bytes, crate::reader::MAX_FULL_READ + (1 << 20));
         assert!(pick(&sched.inner.state.lock().unwrap()).is_some());
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    /// Hidden RAW files are not read and do not count; shown again, they are made.
+    #[test]
+    fn hidden_raw_files_wait() {
+        let (sched, d) = manual("rawhidden");
+        sched.set_raw(false);
+        let gen = sched.begin("/x");
+        sched.set_items(gen, vec![item("/x/a.cr3", 10, 1), item("/x/a.jpg", 10, 1), item("/x/b.mov", 10, 1)]);
+        assert_eq!(sched.progress(), (0, 2));
+        let mut left = vec!["/x/a.jpg", "/x/b.mov"].into_iter();
+        while let Some(want) = left.next() {
+            let (g, token, it, phase) = take(&sched);
+            assert_eq!(it.path, want);
+            finish_job(&sched.inner, g, token, &it, 0, phase, JobResult::Done(Outcome::Thumb(vec![1])));
+        }
+        assert!(pick(&sched.inner.state.lock().unwrap()).is_none() && sched.wait_idle(gen));
+        sched.set_raw(true);
+        assert_eq!((sched.progress(), take(&sched).2.path.as_str()), ((2, 3), "/x/a.cr3"));
         std::fs::remove_dir_all(d).ok();
     }
 

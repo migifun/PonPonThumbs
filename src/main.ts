@@ -12,7 +12,7 @@ import { anchorAt, blockOfCell, blocksOf, blockTops, cellsBetween, cellY, colOf,
 import { groupByDate, settled, type Group, type GroupMode } from './dategroups.ts'
 import { CacheStatusStore, type CacheStatus } from './cachestatus.ts'
 import { baseName, isUnder, join, looksLikeMediaFile, parentOf } from './paths.ts'
-import { deleteQuestion, halfText, moveQuestion, placeText, stayText, notDone, outcomeText, troubleText, type Outcome, type Plan, type Question, type Trouble } from './fileops.ts'
+import { deleteQuestion, halfText, moveQuestion, placeText, stayText, notDone, outcomeText, troubleText, withRaws, type Outcome, type Plan, type Question, type Trouble } from './fileops.ts'
 import { PictureBox } from './picture.ts'
 import { heicNotice, storeFailedText, storeLabel, type HeicSupport } from './heicnotice.ts'
 
@@ -25,6 +25,8 @@ type FileInfo = {
   state: number
   /** mov / mp4 / m4v: state 2 means "no frame", shown as a plain video tile */
   video: boolean
+  /** a camera RAW file */
+  raw: boolean
   /** video duration in ms, once known */
   dur: number | null
   /** capture time (see format.ts parseTaken): null = not known yet, "" = the file records none */
@@ -75,6 +77,10 @@ let sel: string | null = null
 let labelMode: 'name' | 'date' = localStorage.getItem('label') === 'date' ? 'date' : 'name'
 /** what the headings stand for: folders, or the months / days of the photos in them */
 let groupMode: GroupMode = (['month', 'day'] as const).find((m) => m === localStorage.getItem('group')) ?? 'folder'
+/** camera RAW files are in the list. Hidden, they are nowhere in it: not counted, not
+ * selected, not reached with the arrow keys (see `isShown`). */
+let rawShown = localStorage.getItem('raw') !== 'hide'
+const isShown = (f: FileInfo) => rawShown || !f.raw
 /** capture times of old thumbnails are being looked up (see fill_dates) */
 let datesPending = false
 
@@ -125,8 +131,11 @@ type Section = {
   files: FileInfo[]
   /** where each is in `files` */
   index: Map<string, number>
-  /** in the order of the folder (as listed; what the backend counts by) */
+  /** in the order of the folder (as listed; what the backend counts by), with the RAW
+   * files that are hidden */
   list: FileInfo[]
+  /** ...by path */
+  all: Map<string, FileInfo>
   /** headings by month or day; null: one heading for the folder */
   groups: Group[] | null
   /** shown by month or day once (it does not go back while more dates are read) */
@@ -159,7 +168,7 @@ let sections: Section[] = []
 let curSec: Section | null = null
 
 function newSection(path: string, opened = false): Section {
-  return { path, dirs: [], files: [], index: new Map(), list: [], groups: null, grouped: false, looked: false, toLook: true, state: 'pending', message: '', loading: false, cached: null, top: 0, height: 0, opened, triedAt: 0, away: false }
+  return { path, dirs: [], files: [], index: new Map(), list: [], all: new Map(), groups: null, grouped: false, looked: false, toLook: true, state: 'pending', message: '', loading: false, cached: null, top: 0, height: 0, opened, triedAt: 0, away: false }
 }
 
 function sectionOf(folder: string | null): Section | undefined {
@@ -193,7 +202,7 @@ const known = new Map<string, { kids: string[]; photos: number }>()
 const peeked = new Map<string, PeekOut>()
 const knownK: Known = {
   kids: (p) => known.get(p)?.kids ?? tree.nodes.get(p)?.children ?? null,
-  photos: (p) => known.get(p)?.photos ?? null,
+  photos: (p) => (known.has(p) ? (peeked.get(p)?.files.filter(isShown).length ?? known.get(p)!.photos) : null),
 }
 /** Folders that could not be read (drive gone, ...): not taken as "no photos". The
  * list shows them under their heading and does not go on past them; they are read
@@ -295,12 +304,13 @@ function followPhoto(a: Kept) {
  * known, and then changes once: photos do not wander off one by one while someone
  * looks at them. Photos that come later wait under a heading of their own. */
 function arrange(s: Section) {
-  const wait = !s.grouped && !s.list.every((f) => settled(f, s.looked))
+  const list = rawShown ? s.list : s.list.filter(isShown)
+  const wait = !s.grouped && !list.every((f) => settled(f, s.looked))
   if (groupMode === 'folder' || s.state !== 'ready' || wait) {
-    s.files = s.list
+    s.files = list
     s.groups = null
   } else {
-    const r = groupByDate(s.list, groupMode, s.looked)
+    const r = groupByDate(list, groupMode, s.looked)
     s.files = r.files
     s.groups = r.groups
     s.grouped = true
@@ -314,9 +324,10 @@ function arrange(s: Section) {
 
 /** Dates of a folder's photos came in: under their headings now, if that was all. */
 function datesCame(s: Section) {
-  if (groupMode === 'folder' || s.state !== 'ready' || !s.list.every((f) => settled(f, s.looked))) return
+  const list = s.list.filter(isShown)
+  if (groupMode === 'folder' || s.state !== 'ready' || !list.every((f) => settled(f, s.looked))) return
   if (s.groups) {
-    const r = groupByDate(s.list, groupMode, s.looked)
+    const r = groupByDate(list, groupMode, s.looked)
     if (r.files.every((f, i) => f === s.files[i]) && r.groups.map((g) => g.key + g.n).join() === s.groups.map((g) => g.key + g.n).join()) return
   }
   rearrange([s])
@@ -343,6 +354,14 @@ function rearrange(list: Section[]) {
     // view (the one above it is behind the heading).
     const a = keepAt()
     switchAt = a?.cell === null ? a : keepAt(HDR + GAP + (rowH - GAP) / 2)
+  }
+  // The photo there is about to be hidden (a RAW file): the one next to it stays instead.
+  const was = switchAt?.photo === undefined ? undefined : findFile(switchAt.photo)
+  if (switchAt && was && !isShown(was.sec.files[was.i])) {
+    const { files: f, dirs: d } = was.sec
+    const near = f.slice(was.i).find(isShown) ?? f.slice(0, was.i).reverse().find(isShown)
+    switchAt.photo = near?.path
+    if (near) switchAt.cell = f.indexOf(near) + d.length
   }
   relayout(() => {
     for (const s of list) {
@@ -404,7 +423,7 @@ function fillSection(s: Section, dirNames: string[], list: FileInfo[]) {
     // with subfolders (they come between it and the folder below): taken out, and
     // the list goes on from the folder next to it, in the order.
     const first = s === sections[0]
-    if (s !== curSec && sections.length > 1 && (first || s === sections[sections.length - 1]) && (!list.length || (first && all.length))) {
+    if (s !== curSec && sections.length > 1 && (first || s === sections[sections.length - 1]) && (!list.some(isShown) || (first && all.length))) {
       known.set(s.path, { kids: all, photos: list.length })
       peeked.set(s.path, { path: s.path, dirs: dirNames, files: list, read: false })
       relayout(() => {
@@ -420,6 +439,7 @@ function fillSection(s: Section, dirNames: string[], list: FileInfo[]) {
     peeked.set(s.path, { path: s.path, dirs: dirNames, files: list, read: false })
     s.dirs = s.opened ? all : [] // (the others' subfolders follow them in the list)
     s.list = list
+    s.all = new Map(list.map((f) => [f.path, f]))
     s.state = 'ready'
     s.message = ''
     s.cached = true
@@ -703,8 +723,10 @@ function headingParts(s: Section, block: number): Node[] {
   const g = s.groups?.[block - (s.dirs.length ? 1 : 0)]
   if (g) return [span('nm', g.title), span('n', `${g.n}枚`), span('in', baseName(s.path))]
   const out: Node[] = [csMark(s.path), span('nm', baseName(s.path))]
+  const hidden = s.list.length - s.files.length
   if (s.state === 'ready' && s.files.length) {
     out.push(span('n', `${s.files.length}枚`))
+    if (hidden) out.push(span('in', `RAW ${hidden}枚は非表示`))
     if (groupMode !== 'folder' && !s.groups) out.push(span('in', '日付を読んでいます…（終わると日付で分けます）'))
   }
   return out
@@ -723,7 +745,18 @@ function videoPlaceholder(f: FileInfo): HTMLDivElement {
   return el
 }
 
+function rawBadge(): HTMLDivElement {
+  const b = document.createElement('div')
+  b.className = 'rawbadge'
+  b.textContent = 'RAW'
+  return b
+}
+
 function fillBox(el: HTMLDivElement, box: HTMLDivElement, f: FileInfo) {
+  fillPicture(el, box, f)
+  if (f.raw) box.append(rawBadge())
+}
+function fillPicture(el: HTMLDivElement, box: HTMLDivElement, f: FileInfo) {
   box.textContent = ''
   el.classList.toggle('fail', f.state === 2 && !f.video)
   if (f.video) {
@@ -871,7 +904,7 @@ function makeNote(s: Section): HTMLDivElement {
   el.dataset.k = `${s.path}\n#n`
   el.dataset.folder = s.path
   el.textContent =
-    s.state === 'error' ? `フォルダを読めませんでした${s.message ? `（${s.message}）` : ''}` : s.state === 'pending' ? 'フォルダの中身を読んでいます…' : '写真がありません'
+    s.state === 'error' ? `フォルダを読めませんでした${s.message ? `（${s.message}）` : ''}` : s.state === 'pending' ? 'フォルダの中身を読んでいます…' : s.list.length ? `RAW ${s.list.length}枚を隠しています（上の「RAW」のボタンで表示します）` : '写真がありません'
   return el
 }
 
@@ -1191,7 +1224,7 @@ function fillNext() {
   }
   const top = scroller.scrollTop
   const bottom = top + scroller.clientHeight
-  const wants = (s: Section) => s.toLook && s.state === 'ready' && s.list.some((f) => f.taken === null && f.state !== 0)
+  const wants = (s: Section) => s.toLook && s.state === 'ready' && s.files.some((f) => f.taken === null && f.state !== 0)
   const s = wants(curSec) ? curSec : sections.find((s) => s !== curSec && s.top <= bottom && s.top + s.height >= top && wants(s))
   if (!s) return
   s.toLook = false
@@ -1208,8 +1241,7 @@ function fillNext() {
 function handleDates(d: { gen: number; path: string; items: [string, string][]; done?: boolean }) {
   const s = sectionOf(d.path)
   for (const [path, taken] of d.items) {
-    const i = s?.index.get(path)
-    const f = i === undefined ? null : s!.files[i]
+    const f = s?.all.get(path)
     if (f && f.taken === null && f.state !== 0) f.taken = taken // (state 0: its thumbnail brings it)
   }
   if (d.done) {
@@ -1238,6 +1270,47 @@ groupEl.addEventListener('click', (e) => {
   rearrange(sections)
   maybeFillDates()
 })
+
+// Camera RAW files: in the list, or left out of it. Remembered.
+const rawBtn = $<HTMLButtonElement>('raw')
+function updateRawButton() {
+  rawBtn.textContent = rawShown ? 'RAW: 表示中' : 'RAW: 非表示'
+  rawBtn.setAttribute('aria-pressed', String(rawShown))
+}
+updateRawButton()
+rawBtn.addEventListener('click', (e) => {
+  // (pressed with the mouse: Enter next is for the photos, not for this button again)
+  if (e.detail) scroller.focus({ preventScroll: true })
+  hideMenu()
+  clicks.reset()
+  // A RAW file selected goes out of the list: nothing that cannot be seen stays selected.
+  if (rawShown && fileOf(sel)?.raw) select(null)
+  rawShown = !rawShown
+  save('raw', rawShown ? 'show' : 'hide')
+  updateRawButton()
+  invoke('set_raw', { show: rawShown }).then(() => {
+    cs.newRound()
+    for (const s of sections) cs.refresh(s.path)
+  })
+  ends.clear()
+  if (rawShown && files.length !== curSec?.list.length) openedAt = performance.now() // (the time shown is that of what is made now)
+  rearrange(sections)
+  if (rawShown) fillGaps()
+  updateStatus()
+  maybeFillDates()
+})
+/** Folders passed over, between two shown, because they had only RAW files. */
+function fillGaps() {
+  for (let k = 0; k + 1 < sections.length; k++) {
+    const r = nextPhotoFolder(sections[k].path, 1, tree.root, knownK)
+    if (!r || !('path' in r) || sectionOf(r.path)) continue
+    const s = newSection(r.path)
+    relayout(() => sections.splice(k + 1, 0, s))
+    const out = peeked.get(r.path)
+    if (out) fillSection(s, out.dirs, out.files)
+    else peek(s)
+  }
+}
 
 const zoom = $<HTMLInputElement>('zoom')
 zoom.value = String(tileW)
@@ -1365,7 +1438,12 @@ function handleThumbs(t: ThumbsOut) {
     lateStates.set(item[0], item)
     // (also photos of other folders on screen, see tellShown)
     const at = findFile(item[0])
-    if (!at) continue
+    if (!at) {
+      // (a RAW file just hidden: kept for when it is shown again)
+      const f = sectionOf(parentOf(item[0]))?.all.get(item[0])
+      if (f) applyResult(f, item)
+      continue
+    }
     const f = at.sec.files[at.i]
     applyResult(f, item)
     touched.add(at.sec)
@@ -1837,6 +1915,7 @@ const preview = new (class {
       ahead: (f) => (viewer.isOpen() || files.some((x) => x.state === 0) ? [] : neighbours(files, f, this.way)),
       failed: (f) => (f.video ? '▶ この動画の絵は出せません' : 'この写真は表示できません'),
       mark: (f) => {
+        if (f.raw) return rawBadge()
         if (!f.video) return null
         const badge = document.createElement('div')
         badge.className = 'vbadge'
@@ -2259,9 +2338,10 @@ const YES_AFTER = 1000
 const NO_AFTER = 400
 const QUIET = 700
 
-/** A question on top of everything. Resolves true only by its button. */
+/** A question on top of everything. Resolves with something only by its button: what was
+ *  ticked. */
 let question: { key(e: KeyboardEvent): void } | null = null
-function askUser(q: Question, forever = false): Promise<boolean> {
+function askUser(q: Question, forever = false): Promise<{ ticked: boolean } | null> {
   hideMenu()
   const el = $<HTMLDivElement>('ask')
   const ok = $<HTMLButtonElement>('ask-ok')
@@ -2281,6 +2361,25 @@ function askUser(q: Question, forever = false): Promise<boolean> {
       return li
     }),
   )
+  // Something to tick: never ticked beforehand. What it adds is then in the list.
+  const tick = $<HTMLInputElement>('ask-tick')
+  const choice = q.choice
+  const about = $('ask-choice')
+  about.hidden = !choice
+  about.classList.toggle('off', !!choice?.off)
+  $('ask-note').textContent = choice?.note ?? ''
+  $('ask-tick-text').textContent = choice?.text ?? ''
+  tick.checked = false
+  tick.disabled = !choice || choice.off
+  tick.onchange = () => {
+    $('ask-files').replaceChildren(
+      ...[...q.files, ...(tick.checked ? choice!.files : [])].map((t) => {
+        const li = document.createElement('li')
+        li.textContent = t
+        return li
+      }),
+    )
+  }
   ok.textContent = q.ok
   el.classList.toggle('danger', q.danger)
   el.classList.toggle('forever', forever)
@@ -2318,7 +2417,7 @@ function askUser(q: Question, forever = false): Promise<boolean> {
       el.hidden = true
       ok.onclick = no.onclick = null
       if (!viewer.isOpen()) scroller.focus({ preventScroll: true })
-      resolve(yes)
+      resolve(yes ? { ticked: tick.checked && !tick.disabled } : null)
     }
     ok.onclick = () => yesOk && end(true)
     no.onclick = () => noOk && end(false)
@@ -2329,7 +2428,11 @@ function askUser(q: Question, forever = false): Promise<boolean> {
           end(false)
         } else if (e.key === 'Tab' || e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
           e.preventDefault()
-          ;(document.activeElement === no ? ok : no).focus()
+          const stops: HTMLElement[] = tick.disabled ? [no, ok] : [no, ok, tick]
+          const back = e.shiftKey || e.key === 'ArrowLeft'
+          stops[(stops.indexOf(document.activeElement as HTMLElement) + (back ? stops.length - 1 : 1)) % stops.length].focus()
+        } else if (e.key === ' ' && !e.repeat && document.activeElement === tick) {
+          // (ticks it)
         } else if ((e.key !== 'Enter' && e.key !== ' ') || e.repeat || !(document.activeElement === ok ? yesOk : document.activeElement === no && noOk)) {
           e.preventDefault() // (nor does a held Enter press the next question's button)
         }
@@ -2408,6 +2511,7 @@ listen<{ done: number; total: number }>('op-progress', (e) => progress?.(e.paylo
 listen('op-closing', () => toast('写真の移動か削除が終わっていません。もう一度閉じると、途中でも終わります（元の写真は残ります）。', { bad: true }))
 
 function movePhoto(f: FileInfo, dest: string) {
+  if (!isShown(f)) return Promise.resolve()
   return oneOp(async () => {
     let plan: Plan
     try {
@@ -2415,9 +2519,11 @@ function movePhoto(f: FileInfo, dest: string) {
     } catch (e) {
       return refused('move', asTrouble(e), f, dest)
     }
-    if (!(await askUser(moveQuestion(plan, baseName(dest), placeText(dest, tree.root))))) return
+    const yes = await askUser(moveQuestion(plan, baseName(dest), placeText(dest, tree.root)))
+    if (!yes) return
+    if (yes.ticked) plan = withRaws(plan)
     try {
-      const done = await running('移動しています', 'run_plan', { id: plan.id })
+      const done = await running('移動しています', 'run_plan', { id: plan.id, raws: yes.ticked })
       canUndo = done.undo || (canUndo && !done.moved.length && !done.both.length)
       finished(done)
       const text = outcomeText('move', done, plan, baseName(dest))
@@ -2432,6 +2538,7 @@ function movePhoto(f: FileInfo, dest: string) {
 }
 
 function deletePhoto(f: FileInfo) {
+  if (!isShown(f)) return Promise.resolve()
   return oneOp(async () => {
     // (Twice at most: where the trash turns out not to work, the other question.
     // A video may be in the trash by then, and its photo not.)
@@ -2445,12 +2552,14 @@ function deletePhoto(f: FileInfo) {
         say(notDone('delete', asTrouble(e)), true)
         return stale(asTrouble(e), f)
       }
-      if (!(await askUser(deleteQuestion(plan, again, trashed), plan.forever))) {
+      const yes = await askUser(deleteQuestion(plan, again, trashed), plan.forever)
+      if (!yes) {
         if (trashed.length) say(stayText(plan), true)
         return
       }
+      if (yes.ticked) plan = withRaws(plan)
       try {
-        const done = await running('削除しています', 'run_plan', { id: plan.id })
+        const done = await running('削除しています', 'run_plan', { id: plan.id, raws: yes.ticked })
         finished(done)
         if (done.trouble?.code === 'no-bin' && !again) {
           trashed = done.removed.map(baseName)
@@ -2533,7 +2642,7 @@ function folderNow(l: ListingOut) {
     remember({ path: l.path, dirs: l.dirs, files: l.files, read: false })
     ends.clear()
     // It had no photos and was passed over, between two folders shown: there now.
-    const k = l.files.length ? sections.findIndex((x, i) => {
+    const k = l.files.some(isShown) ? sections.findIndex((x, i) => {
       const r = i + 1 < sections.length ? nextPhotoFolder(x.path, 1, tree.root, knownK) : null
       return !!r && 'path' in r && r.path === l.path
     }) : -1
@@ -2701,6 +2810,7 @@ scroller.addEventListener('scroll', hideMenu)
 // ------------------------------------------------------------------ start
 
 ;(async () => {
+  if (!rawShown) await invoke('set_raw', { show: false }).catch(() => {})
   const fromArgs = await invoke<string | null>('initial_folder').catch(() => null)
   const savedRoot = localStorage.getItem('root')
   const last = localStorage.getItem('last')
@@ -2819,12 +2929,13 @@ async function filesTest(root: string, log: (m: string) => Promise<unknown>) {
   await wait(500)
   log(`before: a=${await names(a)} b=${await names(b)}`)
   /** Runs it and presses the button (or not) of every question. */
-  const answer = async (what: string, run: Promise<unknown>, yes: boolean) => {
+  const answer = async (what: string, run: Promise<unknown>, yes: boolean, tick = false) => {
     let done = false
     run.finally(() => (done = true))
     while (!done) {
       if (question && !$('ask').classList.contains('wait')) {
-        log(`${what}: asked "${$('ask-title').textContent}" / ${$('ask-lines').textContent} / ${[...document.querySelectorAll('#ask-files li')].map((e) => e.textContent).join(', ')} / [${$('ask-ok').textContent}] focus=${document.activeElement?.id}`)
+        log(`${what}: asked "${$('ask-title').textContent}" / ${$('ask-lines').textContent} / ${[...document.querySelectorAll('#ask-files li')].map((e) => e.textContent).join(', ')} / [${$('ask-ok').textContent}] focus=${document.activeElement?.id}${$('ask-choice').hidden ? '' : ` choice="${$('ask-tick-text').textContent}" ${$<HTMLInputElement>('ask-tick').checked}`}`)
+        if (tick) $('ask-tick').click()
         $(yes ? 'ask-ok' : 'ask-no').click()
       }
       await wait(30)
@@ -2839,6 +2950,20 @@ async function filesTest(root: string, log: (m: string) => Promise<unknown>) {
   const live = files.find((f) => f.video)
   if (live) await answer('move live', movePhoto(live, b), true)
   if (live) await answer('undo live', undoMove(), true)
+  // A photo with a RAW file of the same name beside it (raw*.jpg, raw*.CR3)
+  const beside = files.find((f) => f.name.startsWith('raw') && !f.raw)
+  if (beside) {
+    await answer('move, RAW beside', movePhoto(beside, b), true)
+    await answer('undo', undoMove(), true)
+    rawBtn.click()
+    await wait(300)
+    log(`RAW hidden: button="${rawBtn.textContent}" shown=${files.map((f) => f.name).join(',')}`)
+    await answer('move, RAW beside, ticked', movePhoto(pick(beside.name), b), true, true)
+    await answer('undo', undoMove(), true)
+    rawBtn.click()
+    await wait(300)
+    log(`RAW shown: shown=${files.map((f) => `${f.name}:${f.state}:${f.taken}`).join(',')}`)
+  }
   const taken = files.find((f) => f.name.startsWith('taken'))
   if (taken) await answer('name taken', movePhoto(pick(taken.name), b), true)
   const f = files.find((x) => x.name.startsWith('delete'))

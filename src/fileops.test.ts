@@ -1,9 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { countText, deleteQuestion, moveQuestion, halfText, notDone, outcomeText, placeText, type Outcome, type Plan } from './fileops.ts'
+import { countText, deleteQuestion, moveQuestion, halfText, notDone, outcomeText, placeText, withRaws, type Outcome, type Plan } from './fileops.ts'
 
-const live: Plan = { id: 1, files: [{ name: 'A.HEIC', role: 'photo' }, { name: 'A.MOV', role: 'video' }], left: [], forever: false }
-const one: Plan = { id: 2, files: [{ name: 'B.JPG', role: 'photo' }], left: ['B.MOV'], forever: false }
+const live: Plan = { id: 1, files: [{ name: 'A.HEIC', role: 'photo' }, { name: 'A.MOV', role: 'video' }], left: [], raws: [], raws_taken: [], forever: false }
+const one: Plan = { id: 2, files: [{ name: 'B.JPG', role: 'photo' }], left: ['B.MOV'], raws: [], raws_taken: [], forever: false }
 const out = (o: Partial<Outcome>): Outcome => ({ trouble: null, moved: [], both: [], removed: [], kept: [], undo: false, ...o })
 
 test('how many files, and that a Live Photo is two', () => {
@@ -49,7 +49,7 @@ test('two folders of the same name can be told apart', () => {
 })
 
 test('half in the trash already: said in the question for the rest', () => {
-  const rest: Plan = { id: 3, files: [live.files[0]], left: [], forever: true }
+  const rest: Plan = { id: 3, files: [live.files[0]], left: [], raws: [], raws_taken: [], forever: true }
   assert.match(deleteQuestion(rest, true, ['A.MOV']).lines[0], /^「A\.MOV」はゴミ箱に入れました。「A\.HEIC」はゴミ箱に入れられませんでした/)
   assert.equal(halfText([]), '')
 })
@@ -57,4 +57,24 @@ test('half in the trash already: said in the question for the rest', () => {
 test('a copy whose original went away is said to be there', () => {
   const o = out({ moved: [['/a/A.HEIC', '/b/A.HEIC']], trouble: { code: 'gone', names: ['A.HEIC'], detail: '' } })
   assert.match(outcomeText('move', o, live, 'x'), /^「A\.HEIC」は移動先にあります。「A\.HEIC」はもうありません/)
+})
+
+test('a RAW file of the same name: named, left where it is unless ticked', () => {
+  const p: Plan = { ...one, left: [], raws: ['B.CR3'] }
+  const q = moveQuestion(p, '旅行', '写真 › 旅行')
+  assert.deepEqual(q.files, ['B.JPG'])
+  assert.match(q.choice!.text, /「B\.CR3」も一緒に移動する/)
+  assert.match(q.choice!.note, /チェックしなければ、RAWは今のフォルダに残ります/)
+  assert.equal(q.choice!.off, false)
+  assert.match(deleteQuestion(p).choice!.text, /一緒にゴミ箱に入れる/)
+  assert.match(deleteQuestion({ ...p, forever: true }).choice!.text, /一緒に完全に消す/)
+  assert.equal(moveQuestion(one, 'x', 'x').choice, undefined)
+  const taken = moveQuestion({ ...p, raws_taken: ['B.CR3'] }, '旅行', '写真 › 旅行').choice!
+  assert.ok(taken.off && /移動先に同じ名前の「B\.CR3」がある/.test(taken.note))
+  assert.equal(countText(withRaws(p).files), '写真1枚（RAWも合わせて2ファイル）')
+  assert.equal(countText(withRaws({ ...live, raws: ['A.CR3'] }).files), 'Live Photos 1枚（写真と動画とRAWの3ファイル）')
+  // The RAW file itself.
+  const raw: Plan = { ...p, files: [{ name: 'B.CR3', role: 'raw' }], raws: [], left: ['B.JPG'] }
+  assert.equal(countText(raw.files), 'RAW 1枚')
+  assert.match(deleteQuestion(raw).lines.join(), /「B\.JPG」は、そのまま残します/)
 })

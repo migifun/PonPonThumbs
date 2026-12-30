@@ -12,6 +12,7 @@ pub mod imageio;
 pub mod listing;
 pub mod live;
 pub mod ops;
+pub mod raw;
 pub mod reader;
 pub mod scheduler;
 pub mod taken;
@@ -60,6 +61,8 @@ struct FileOut {
     /// 0 = not yet, 1 = ready, 2 = failed (for videos: no frame, shown as a video tile)
     state: u8,
     video: bool,
+    /// a camera RAW file
+    raw: bool,
     /// Videos: duration in ms, once known.
     dur: Option<u64>,
     /// Capture time (see `taken`): null = not known yet, "" = the file records none.
@@ -167,7 +170,7 @@ fn files_out(st: &AppState, dir: &str, l: &Listing) -> (Vec<FileOut>, Vec<Item>)
             Some((d, t)) if state != ThumbState::Missing => (d.filter(|_| video), t),
             _ => (None, None),
         };
-        files.push(FileOut { path, name: f.name.clone(), size, mtime, state: state_code(state), video, dur, taken });
+        files.push(FileOut { path, name: f.name.clone(), size, mtime, state: state_code(state), video, raw: kind == listing::Kind::Raw, dur, taken });
     }
     (files, items)
 }
@@ -344,6 +347,13 @@ fn set_shown(state: State<'_, AppState>, gen: u64, parts: Vec<ShownPart>) -> Vec
     known
 }
 
+/// Are RAW files shown? Hidden, no thumbnails are made for them, and they do not count.
+/// (Which files the list shows is decided in the UI.)
+#[tauri::command]
+fn set_raw(state: State<'_, AppState>, show: bool) {
+    state.sched.set_raw(show);
+}
+
 #[tauri::command]
 fn set_visible(state: State<'_, AppState>, gen: u64, first: usize, last: usize) {
     state.sched.set_visible(gen, first, last);
@@ -387,7 +397,8 @@ async fn list_subdirs(app: AppHandle, path: String) -> Result<Vec<String>, Strin
 #[tauri::command]
 async fn folder_status(app: AppHandle, paths: Vec<String>) -> Vec<cache::FolderStatus> {
     let st = app.state::<AppState>();
-    paths.iter().map(|p| st.cache.folder_status(p)).collect()
+    let raw = st.sched.raw();
+    paths.iter().map(|p| st.cache.folder_status(p, raw)).collect()
 }
 
 /// Folder given on the command line (e.g. `PonPonThumbs /Volumes/photos/album`), if any.
@@ -639,10 +650,11 @@ struct Done {
     touched: Vec<String>,
 }
 
-/// Does what was planned and shown to the user (see `ops`).
+/// Does what was planned and shown to the user (see `ops`). `raws`: with the RAW files of
+/// the same name, as the user chose.
 #[tauri::command]
-async fn run_plan(app: AppHandle, id: u64) -> Result<Done, Trouble> {
-    on_own_thread(move || finish(&app, |p| app.state::<AppState>().ops.run(id, p))).await.map_err(crashed)?
+async fn run_plan(app: AppHandle, id: u64, raws: bool) -> Result<Done, Trouble> {
+    on_own_thread(move || finish(&app, |p| app.state::<AppState>().ops.run(id, raws, p))).await.map_err(crashed)?
 }
 
 #[tauri::command]
@@ -872,6 +884,7 @@ pub fn run() {
             selftest_enabled,
             ui_log,
             set_visible,
+            set_raw,
             set_shown,
             list_subdirs,
             folder_status,
@@ -924,7 +937,7 @@ mod tests {
         let gen = st.sched.begin(&sa);
         let then = st.ops.changes();
         let plan = st.ops.plan_move(&a.join("2.jpg"), (Some(was.size), Some(was.mtime)), &b).unwrap();
-        let o = st.ops.run(plan.id, &|_, _| {}).unwrap();
+        let o = st.ops.run(plan.id, false, &|_, _| {}).unwrap();
         let (folders, touched) = after(&st, &o);
         assert_eq!(touched, [sa.clone(), sb.clone()]);
         let names = |l: &ListingOut| l.files.iter().map(|f| f.name.clone()).collect::<Vec<_>>();

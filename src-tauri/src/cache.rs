@@ -291,11 +291,11 @@ impl Cache {
 
     /// How much of a folder's thumbnails are cached, judged only from the cache
     /// (the folder listing and thumbnails as they were when last seen). Never
-    /// touches the folder itself.
-    pub fn folder_status(&self, dir: &str) -> FolderStatus {
+    /// touches the folder itself. `raw`: RAW files count too (they are shown).
+    pub fn folder_status(&self, dir: &str, raw: bool) -> FolderStatus {
         match self.get_listing(dir) {
             None => FolderStatus::None,
-            Some(l) => folder_status_of(dir, &l, &self.rows_for_dir(dir)),
+            Some(l) => folder_status_of(dir, &l, &self.rows_for_dir(dir), raw),
         }
     }
 
@@ -477,13 +477,13 @@ pub enum FolderStatus {
     Empty,
 }
 
-pub fn folder_status_of(dir: &str, l: &Listing, rows: &HashMap<String, (u64, i64, bool)>) -> FolderStatus {
+pub fn folder_status_of(dir: &str, l: &Listing, rows: &HashMap<String, (u64, i64, bool)>, raw: bool) -> FolderStatus {
     let (mut total, mut done) = (0usize, 0usize);
     for f in &l.files {
         let kind = crate::listing::image_kind(&f.name).unwrap_or(crate::listing::Kind::Other);
         // Files we never read (e.g. HEIC on Windows, huge PNG) never get a thumbnail:
         // they count neither way.
-        if crate::thumb::skip_reason(kind, f.size).is_some() {
+        if crate::thumb::skip_reason(kind, f.size).is_some() || (!raw && kind == crate::listing::Kind::Raw) {
             continue;
         }
         total += 1;
@@ -790,45 +790,45 @@ mod tests {
         let dir = tmp("status");
         let c = Cache::open(&dir).unwrap();
         let d = "/nowhere/写真";
-        assert_eq!(c.folder_status(d), FolderStatus::None, "never opened");
+        assert_eq!(c.folder_status(d, true), FolderStatus::None, "never opened");
         let e = |n: &str, s: Option<u64>| FileEntry { name: n.into(), size: s, mtime: s.map(|s| s as i64) };
         let mut l = Listing { dirs: vec!["sub".into()], files: vec![e("a.jpg", Some(1)), e("b.jpg", None), e("c.png", Some(3))] };
         c.put_listing(d, &l);
-        assert_eq!(c.folder_status(d), FolderStatus::None, "nothing cached yet");
+        assert_eq!(c.folder_status(d, true), FolderStatus::None, "nothing cached yet");
         let p = |n: &str| Path::new(d).join(n).to_string_lossy().into_owned();
         let (pa, pb, pc) = (p("a.jpg"), p("b.jpg"), p("c.png"));
         c.put_thumbs(&[NewThumb { path: &pa, dir: d, size: 1, mtime: 1, jpeg: Some(b"a"), dur: None, fver: None, taken: None }]);
-        assert_eq!(c.folder_status(d), FolderStatus::Partial);
+        assert_eq!(c.folder_status(d, true), FolderStatus::Partial);
         // b's size is unknown in the listing: the cached row counts. c "could not be made" counts too.
         c.put_thumbs(&[
             NewThumb { path: &pb, dir: d, size: 2, mtime: 2, jpeg: Some(b"b"), dur: None, fver: None, taken: None },
             NewThumb { path: &pc, dir: d, size: 3, mtime: 3, jpeg: None, dur: None, fver: None, taken: None },
         ]);
-        assert_eq!(c.folder_status(d), FolderStatus::Full);
+        assert_eq!(c.folder_status(d, true), FolderStatus::Full);
         // a changed since its thumbnail was made.
         l.files[0] = e("a.jpg", Some(9));
         c.put_listing(d, &l);
-        assert_eq!(c.folder_status(d), FolderStatus::Partial);
+        assert_eq!(c.folder_status(d, true), FolderStatus::Partial);
         // A huge PNG is never read: it counts neither way.
         l.files[0] = e("a.jpg", Some(1));
         let huge = Some(crate::reader::MAX_FULL_READ + 1);
         l.files.push(e("huge.png", huge));
         c.put_listing(d, &l);
-        assert_eq!(c.folder_status(d), FolderStatus::Full);
+        assert_eq!(c.folder_status(d, true), FolderStatus::Full);
         // ...so a folder of only such files has no mark, even with no thumbnail at all
         // (also what HEIC-only folders look like on Windows).
         let only = Listing { dirs: vec![], files: vec![e("huge.png", huge), e("huge2.tif", huge)] };
         c.put_listing("/nowhere/only-huge", &only);
-        assert_eq!(c.folder_status("/nowhere/only-huge"), FolderStatus::Empty);
+        assert_eq!(c.folder_status("/nowhere/only-huge", true), FolderStatus::Empty);
         let mixed = Listing { dirs: vec![], files: vec![e("huge.png", huge), e("new.jpg", Some(1))] };
         c.put_listing("/nowhere/mixed", &mixed);
-        assert_eq!(c.folder_status("/nowhere/mixed"), FolderStatus::None, "no thumbnail yet: not partial");
+        assert_eq!(c.folder_status("/nowhere/mixed", true), FolderStatus::None, "no thumbnail yet: not partial");
         // Evicted / cleared thumbnails: back to "none".
         c.clear();
         c.put_listing(d, &l);
-        assert_eq!(c.folder_status(d), FolderStatus::None);
+        assert_eq!(c.folder_status(d, true), FolderStatus::None);
         c.put_listing("/nowhere/empty", &Listing { dirs: vec!["x".into()], files: vec![] });
-        assert_eq!(c.folder_status("/nowhere/empty"), FolderStatus::Empty);
+        assert_eq!(c.folder_status("/nowhere/empty", true), FolderStatus::Empty);
         assert_eq!(serde_json::to_string(&FolderStatus::Partial).unwrap(), "\"partial\"");
         std::fs::remove_dir_all(dir).ok();
     }

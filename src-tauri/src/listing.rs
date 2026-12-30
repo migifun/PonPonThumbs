@@ -25,6 +25,8 @@ pub enum Kind {
     Other, // png / gif / webp / bmp / tiff …
     /// mov / mp4 / m4v (incl. the .MOV half of a Live Photo): duration + one frame.
     Video,
+    /// camera RAW: the pictures embedded in it (see `crate::raw`).
+    Raw,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -75,6 +77,7 @@ pub fn image_kind(name: &str) -> Option<Kind> {
         "heic" | "heif" | "hif" => Some(Kind::Heic),
         "png" | "gif" | "webp" | "bmp" | "tif" | "tiff" => Some(Kind::Other),
         "mov" | "mp4" | "m4v" => Some(Kind::Video),
+        e if crate::raw::EXTENSIONS.contains(&e) => Some(Kind::Raw),
         _ => None,
     }
 }

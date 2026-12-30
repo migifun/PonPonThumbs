@@ -65,7 +65,7 @@ pub fn supported(kind: Kind) -> bool {
         #[cfg(not(windows))]
         Kind::Heic => cfg!(target_os = "macos"),
         // Videos: the duration everywhere; the frame needs the OS decoder (macOS for now).
-        Kind::Jpeg | Kind::Other | Kind::Video => true,
+        Kind::Jpeg | Kind::Other | Kind::Video | Kind::Raw => true,
     }
 }
 
@@ -94,6 +94,8 @@ pub fn has_fast_path(kind: Kind) -> bool {
         Kind::Other => false,
         // Never read whole: index + one key frame.
         Kind::Video => true,
+        // The small picture embedded in it.
+        Kind::Raw => true,
     }
 }
 
@@ -102,6 +104,7 @@ pub fn fast(src: &mut Source, kind: Kind) -> Result<Option<Thumb>, Error> {
     match kind {
         Kind::Video => Err(Error::Decode("videos go through thumb::video".into())),
         Kind::Jpeg => jpeg_exif_thumb(src),
+        Kind::Raw => raw_thumb(src),
         #[cfg(target_os = "macos")]
         Kind::Heic => {
             let Some(small) = crate::heif::extract_thumbnail_heic(src)? else { return Ok(None) };
@@ -308,6 +311,10 @@ pub fn full(src: &mut Source, kind: Kind) -> Result<Thumb, Error> {
     if kind == Kind::Video {
         return Err(Error::Decode("videos are never read whole".into()));
     }
+    if kind == Kind::Raw {
+        let (img, taken) = raw_picture(src, MAX_SIZE, false)?;
+        return Ok(Thumb { taken: Some(taken), ..finish(img, "raw") });
+    }
     #[cfg(windows)]
     let heic = if kind == Kind::Heic { Some(heic_decoder()?) } else { None };
     let data = match src.read_all() {
@@ -337,6 +344,9 @@ pub fn view(src: &mut Source, kind: Kind, max: u32) -> Result<RgbImage, Error> {
     }
     if kind == Kind::Video {
         return view_video(src, max);
+    }
+    if kind == Kind::Raw {
+        return raw_picture(src, max, true).map(|r| r.0);
     }
     #[cfg(windows)]
     let heic = if kind == Kind::Heic { Some(heic_decoder()?) } else { None };
@@ -424,8 +434,12 @@ pub fn encode_view(img: &RgbImage) -> Vec<u8> {
 /// Reads just the bytes that hold it (EXIF block, HEIF `meta` + `Exif` item, video
 /// index): usually one or two 16 KB blocks. "" = the file records none.
 pub fn taken_only(src: &mut Source, kind: Kind) -> io::Result<String> {
+    if kind == Kind::Raw {
+        return Ok(raw_info(src)?.and_then(|i| i.taken).unwrap_or_default());
+    }
     let mut read = |o: u64, l: usize| src.read_range(o, l);
     Ok(match kind {
+        Kind::Raw => None,
         Kind::Jpeg => read_exif(&mut read)?.and_then(|i| i.taken),
         Kind::Heic => crate::heif::exif_taken(&mut read)?,
         Kind::Video => return Ok(crate::video::probe(src)?.and_then(|i| i.taken).unwrap_or_default()),
@@ -487,12 +501,12 @@ pub fn decode_scaled(
     let _ = large;
     // PNG/TIFF/… are decoded at full resolution (up to DECODE_LIMIT each); cap how many
     // run at once so the total stays bounded too.
-    let _permit = (kind == Kind::Other || (cfg!(windows) && kind == Kind::Heic)).then(DecodePermit::acquire);
+    let _permit = (matches!(kind, Kind::Other | Kind::Raw) || (cfg!(windows) && kind == Kind::Heic)).then(DecodePermit::acquire);
     #[cfg(target_os = "macos")]
     {
         match crate::imageio::decode_image(data, max, large) {
             Ok(img) => return Ok((img, "imageio")),
-            Err(e) if kind == Kind::Heic => return Err(Error::Decode(e)),
+            Err(e) if matches!(kind, Kind::Heic | Kind::Raw) => return Err(Error::Decode(e)),
             Err(e) => log::debug!("ImageIO failed ({e}); trying Rust decoders"),
         }
     }
@@ -512,6 +526,7 @@ pub fn decode_scaled(
         Kind::Jpeg => jpeg_scaled(data, max).map(|i| (i, "jpeg-scaled")),
         Kind::Heic => Err(Error::Decode("HEIC is not supported on this platform yet".into())),
         Kind::Other => generic(data, max).map(|i| (i, "generic")),
+        Kind::Raw => Err(Error::Decode("no picture in this RAW file".into())),
         Kind::Video => Err(Error::Decode("videos are never read whole".into())),
     }
 }
@@ -744,6 +759,165 @@ fn orient(img: RgbImage, o: u32) -> RgbImage {
         8 => imageops::rotate270(&img),
         _ => img,
     }
+}
+
+// ---------------------------------------------------------------- RAW
+
+/// Small enough to be read for a thumbnail along with the quick ones.
+const RAW_SMALL: u64 = 96 * 1024;
+const RAW_QUICK: u64 = 1024 * 1024;
+/// A picture this large is good enough for the large view (else the RAW data itself is
+/// developed, where the system can).
+const RAW_ENOUGH: u32 = 1000;
+
+/// Where the pictures are, and what the largest one says that the file itself does not.
+fn raw_info(src: &mut Source) -> io::Result<Option<crate::raw::Info>> {
+    let Some(mut i) = crate::raw::info(src)? else { return Ok(None) };
+    if i.taken.is_none() || i.orientation.is_none() {
+        if let Some(e) = raw_exif(src, &i)? {
+            i.taken = i.taken.or(e.taken);
+            i.orientation = i.orientation.or(Some(e.orientation));
+            i.dims = i.dims.or(e.main_dims);
+        }
+    }
+    if i.dims.is_none() {
+        if let Some(p) = i.pics.iter_mut().rev().find(|p| p.form == crate::raw::Form::Jpeg) {
+            if crate::raw::check(src, p)? {
+                i.dims = Some((p.w, p.h));
+            }
+        }
+    }
+    Ok(Some(i))
+}
+
+/// The EXIF part of the largest picture (RAF and RW2 have a whole JPEG file in them).
+fn raw_exif(src: &mut Source, i: &crate::raw::Info) -> io::Result<Option<ExifInfo>> {
+    match i.pics.iter().rev().find(|p| p.form == crate::raw::Form::Jpeg) {
+        Some(p) => read_exif(|o, l| src.read_range(p.off + o, l)),
+        None => Ok(None),
+    }
+}
+
+/// Quick: the smallest embedded picture that will do.
+fn raw_thumb(src: &mut Source) -> Result<Option<Thumb>, Error> {
+    let Some(i) = raw_info(src)? else { return Ok(None) };
+    let small = i.pics.iter().filter(|p| p.len <= RAW_SMALL);
+    let more = i.pics.iter().filter(|p| p.len > RAW_SMALL && p.len <= RAW_QUICK);
+    let mut found = None;
+    for p in small {
+        found = raw_decode(src, &i, p, MAX_SIZE, MIN_EMBEDDED)?;
+        if found.is_some() {
+            break;
+        }
+    }
+    if found.is_none() {
+        // The small one inside the large one.
+        if let Some(ExifInfo { thumb: Some((off, len)), main_dims, .. }) = raw_exif(src, &i)? {
+            let at = i.pics.iter().rev().find(|p| p.form == crate::raw::Form::Jpeg).map_or(0, |p| p.off) + off;
+            let p = crate::raw::Pic { off: at, len: len as u64, w: 0, h: 0, form: crate::raw::Form::Jpeg };
+            let i = crate::raw::Info { dims: main_dims.or(i.dims), orientation: i.orientation, ..Default::default() };
+            found = raw_decode(src, &i, &p, MAX_SIZE, MIN_EMBEDDED)?;
+        }
+    }
+    for p in more {
+        if found.is_some() {
+            break;
+        }
+        found = raw_decode(src, &i, p, MAX_SIZE, MIN_EMBEDDED)?;
+    }
+    Ok(found.map(|img| Thumb { taken: Some(i.taken.unwrap_or_default()), ..finish(img, "raw-embedded") }))
+}
+
+/// One embedded picture, upright, at most `max` pixels. `None`: not usable, or smaller
+/// than `min`.
+fn raw_decode(src: &mut Source, i: &crate::raw::Info, p: &crate::raw::Pic, max: u32, min: u32) -> io::Result<Option<RgbImage>> {
+    let mut p = *p;
+    if !crate::raw::check(src, &mut p)? || p.long() < min {
+        return Ok(None);
+    }
+    let bytes = if p.len <= RAW_SMALL { src.read_range(p.off, p.len as usize)? } else { src.read_part(p.off, p.len as usize)? };
+    let mut own = 1;
+    let img = match p.form {
+        crate::raw::Form::Rgb => RgbImage::from_raw(p.w, p.h, bytes),
+        crate::raw::Form::Jpeg => {
+            own = exif_in(&bytes).map_or(1, |e| e.orientation);
+            #[cfg(windows)]
+            let r = decode_scaled(&bytes, Kind::Jpeg, max, true, None);
+            #[cfg(not(windows))]
+            let r = decode_scaled(&bytes, Kind::Jpeg, max, true);
+            r.ok().map(|r| r.0)
+        }
+    };
+    let Some(mut img) = img else { return Ok(None) };
+    // What the decoder turned by the picture's own word is turned back: the word of the
+    // whole file counts.
+    if own != 1 {
+        img = orient(img, match own {
+            6 => 8,
+            8 => 6,
+            o => o,
+        });
+    }
+    // The small ones are 4:3 with black bars.
+    if p.long() <= 200 {
+        img = crop_letterbox(img, i.dims);
+    }
+    let o = i.orientation.unwrap_or(own);
+    // (Some phones and converters store the picture upright already, and the RAW data
+    // lying: then there is nothing to turn.)
+    let upright = (5..=8).contains(&o) && i.dims.is_some_and(|d| (d.0 > d.1) != (p.w > p.h) && p.w != p.h && d.0 != d.1);
+    Ok(Some(fit(if upright { img } else { orient(img, o) }, max)))
+}
+
+fn exif_in(data: &[u8]) -> Option<ExifInfo> {
+    read_exif(|off, len| {
+        let s = (off as usize).min(data.len());
+        Ok(data[s..s.saturating_add(len).min(data.len())].to_vec())
+    })
+    .ok()
+    .flatten()
+}
+
+/// The embedded picture that fits `max` best, and when the photo was taken. Where there
+/// is none to speak of, the system may know the camera (macOS; reads the whole file).
+fn raw_picture(src: &mut Source, max: u32, large: bool) -> Result<(RgbImage, String), Error> {
+    let i = raw_info(src)?.unwrap_or_default();
+    let mut pics = Vec::new();
+    for p in &i.pics {
+        let mut p = *p;
+        if crate::raw::check(src, &mut p)? {
+            pics.push(p);
+        }
+    }
+    // The smallest that is large enough first, then the larger ones, then the others
+    // from the largest down.
+    pics.sort_by_key(|p| if p.long() >= max { (0, p.long()) } else { (1, u32::MAX - p.long()) });
+    let taken = i.taken.clone().unwrap_or_default();
+    let enough = if large { max.min(RAW_ENOUGH) } else { MIN_EMBEDDED };
+    for p in pics.iter().filter(|p| p.long() >= enough) {
+        if let Some(img) = raw_decode(src, &i, p, max, 0)? {
+            return Ok((img, taken));
+        }
+    }
+    let mut why = Error::Decode("no picture in this RAW file".into());
+    #[cfg(target_os = "macos")]
+    if src.size <= crate::reader::MAX_FULL_READ {
+        let data = src.read_all()?;
+        match decode_scaled(&data, Kind::Raw, max, large) {
+            Ok((img, _)) if img.width().max(img.height()) >= MIN_EMBEDDED => return Ok((img, taken)),
+            Ok(_) => {}
+            Err(e) => why = e,
+        }
+    }
+    // Better a small one than none.
+    for p in pics.iter().filter(|p| p.long() < enough && p.long() >= MIN_EMBEDDED) {
+        if let Some(img) = raw_decode(src, &i, p, max, 0)? {
+            return Ok((img, taken));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = &mut why;
+    Err(why)
 }
 
 /// Decodes a JPEG, optionally letting the decoder shrink by up to 8x (DCT scaling).

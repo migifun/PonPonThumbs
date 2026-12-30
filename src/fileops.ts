@@ -1,12 +1,16 @@
 // What is asked and said when photos are moved or deleted (the work itself is in
 // the backend, ops.rs). Only texts here.
 
-export type Role = 'photo' | 'video' | 'edits'
+export type Role = 'photo' | 'video' | 'edits' | 'raw'
 export type Plan = {
   id: number
   files: { name: string; role: Role }[]
   /** same name, not taken along */
   left: string[]
+  /** RAW files of the same name, taken along only if the user says so */
+  raws: string[]
+  /** ...of these, those whose name is taken at the destination */
+  raws_taken: string[]
   /** deleting: for good, there is no trash here */
   forever: boolean
 }
@@ -27,9 +31,11 @@ export type Question = {
   ok: string
   /** red */
   danger: boolean
+  /** something to tick (never ticked beforehand), and what it is about */
+  choice?: { text: string; note: string; files: string[]; off: boolean }
 }
 
-const ROLE: Record<Role, string> = { photo: '写真', video: '動画', edits: '編集の記録' }
+const ROLE: Record<Role, string> = { photo: '写真', video: '動画', edits: '編集の記録', raw: 'RAW' }
 const base = (p: string) => p.slice(Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\')) + 1)
 const listed = (names: string[]) => names.map((n) => `「${n}」`).join('、')
 
@@ -37,15 +43,30 @@ const listed = (names: string[]) => names.map((n) => `「${n}」`).join('、')
 export function countText(files: Plan['files']): string {
   const has = (r: Role) => files.some((f) => f.role === r)
   if (has('photo') && has('video')) return `Live Photos 1枚（${files.map((f) => ROLE[f.role]).join('と')}の${files.length}ファイル）`
-  const what = has('photo') ? '写真1枚' : '動画1本'
-  return has('edits') ? `${what}（編集の記録も合わせて${files.length}ファイル）` : what
+  const what = has('photo') ? '写真1枚' : has('raw') ? 'RAW 1枚' : '動画1本'
+  const more = [has('edits') && ROLE.edits, has('photo') && has('raw') && ROLE.raw].filter(Boolean)
+  return more.length ? `${what}（${more.join('と')}も合わせて${files.length}ファイル）` : what
+}
+
+/** The plan with the RAW files of the same name, once the user has said so. */
+export const withRaws = (p: Plan): Plan => ({ ...p, files: [...p.files, ...p.raws.map((name) => ({ name, role: 'raw' as const }))], raws: [] })
+
+/** RAW files beside the photo: always said, and never taken along unless ticked. */
+function rawChoice(p: Plan, doing: string): Pick<Question, 'choice'> {
+  if (!p.raws.length) return {}
+  const text = `同じ名前のRAW${listed(p.raws)}も${doing}`
+  const off = p.raws_taken.length > 0
+  const note = off
+    ? `移動先に同じ名前の${listed(p.raws_taken)}があるので、RAWは一緒に移動できません。RAWは今のフォルダに残ります。`
+    : '同じ名前のRAWが横にあります。チェックしなければ、RAWは今のフォルダに残ります。'
+  return { choice: { text, note, files: p.raws.map((n) => `${n}（RAW）`), off } }
 }
 
 function common(p: Plan): Pick<Question, 'files'> & { extra: string[] } {
   const one = p.files.length === 1
   return {
     files: p.files.map((f) => (one ? f.name : `${f.name}（${ROLE[f.role]}）`)),
-    extra: p.left.length ? [`同じ名前の${listed(p.left)}は、組になったファイルと確かめられないので、そのまま残します。`] : [],
+    extra: p.left.length ? p.files[0]?.role === 'raw' ? [`同じ名前の${listed(p.left)}は、そのまま残します。`] : [`同じ名前の${listed(p.left)}は、組になったファイルと確かめられないので、そのまま残します。`] : [],
   }
 }
 
@@ -59,7 +80,7 @@ export function placeText(path: string, root: string | null): string {
 
 export function moveQuestion(p: Plan, dest: string, place: string): Question {
   const { files, extra } = common(p)
-  return { title: `「${dest}」へ移動しますか？`, lines: [`${countText(p.files)}を移動します。実際のファイルが動きます。`, `移動先：${place}`, ...extra], files, ok: '移動する', danger: false }
+  return { title: `「${dest}」へ移動しますか？`, lines: [`${countText(p.files)}を移動します。実際のファイルが動きます。`, `移動先：${place}`, ...extra], files, ok: '移動する', danger: false, ...rawChoice(p, '一緒に移動する') }
 }
 
 /** A part went to the trash before the trash refused the rest. */
@@ -68,7 +89,7 @@ export const stayText = (p: Plan) => `${listed(p.files.map((f) => f.name))}は�
 
 export function deleteQuestion(p: Plan, refused = false, trashed: string[] = []): Question {
   const { files, extra } = common(p)
-  if (!p.forever) return { title: 'ゴミ箱に入れますか？', lines: [`${countText(p.files)}をゴミ箱に入れます。`, ...extra], files, ok: 'ゴミ箱に入れる', danger: true }
+  if (!p.forever) return { title: 'ゴミ箱に入れますか？', lines: [`${countText(p.files)}をゴミ箱に入れます。`, ...extra], files, ok: 'ゴミ箱に入れる', danger: true, ...rawChoice(p, '一緒にゴミ箱に入れる') }
   return {
     title: '完全に消えて、元に戻せません',
     lines: [
@@ -79,6 +100,7 @@ export function deleteQuestion(p: Plan, refused = false, trashed: string[] = [])
     files,
     ok: '完全に消す',
     danger: true,
+    ...rawChoice(p, '一緒に完全に消す'),
   }
 }
 
