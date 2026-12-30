@@ -124,6 +124,7 @@
     picwho: { folders: { pic1500: 20 }, start: 'pic1500', made: 'all', bin: 'yes' },
     picopen: { folders: { pic700: 20 }, start: 'pic700', made: 'all' },
     piccross: { folders: { pic300: 6, pic301: 30 }, start: 'pic300', made: 'all', openMs: 200 },
+    piclocked: { folders: { pic50: 3, pic51: 3 }, start: 'pic50', made: 'all', openMs: 50, broken: 'pic51/pic51-p000.jpg' },
     picdel: { folders: { pic400: 30 }, start: 'pic400', made: 'all', pairs: ['pic400'], bin: 'yes' },
     picsize: { folders: { pic400: 20 }, start: 'pic400', made: 'all' },
     picbad: { folders: { picbad: 2 }, start: 'picbad', made: 'all', states: [2, 1] },
@@ -331,7 +332,9 @@
         case 'heic_support':
           return { status: 'ok', detail: '', code: '' }
         case 'read_taken':
-          return takenOf(args.path)
+          // (as the backend: only of the folder it is in by now)
+          if (args.path.slice(0, args.path.lastIndexOf('/')) !== session?.dir) throw 'not in the current folder'
+          return isBroken(args.path) ? null : takenOf(args.path)
         case 'fill_dates': {
           const g = args.gen
           const items = (listings[args.path]?.files || []).filter((f) => madeSet.has(f.path) && !isBroken(f.path)).map((f) => [f.path, takenOf(f.path)])
