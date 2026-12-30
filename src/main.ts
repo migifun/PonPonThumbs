@@ -3050,7 +3050,7 @@ const album = new (class {
     if (tree.root && isUnder(dest, tree.root) && done.files) await refreshFolder(dest)
     const r = copyResult(done, place)
     if (!r.files.length) return toast(r.text, { bad: r.bad })
-    await askUser({ title: r.bad ? 'コピーできなかった写真があります' : 'コピーしました', lines: [r.text], files: r.files, ok: '', danger: false, only: '閉じる' }, null, false, true)
+    await askUser({ title: r.title, lines: [r.text], files: r.files, ok: '', danger: false, only: '閉じる' }, null, false, true)
   }
 
   /** The last ones ticked are still being looked at: waited for, but not without end (a

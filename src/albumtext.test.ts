@@ -68,7 +68,9 @@ test('what had changed since it was ticked, and a half that stays there', () => 
   // A part that is not there any more: also said if the rest was there already.
   const notes = [{ code: 'gone', names: ['L.MOV'] }, { code: 'apart', names: ['L.AAE'] }, { code: 'raw-gone', names: ['L.CR3'] }]
   for (const [state, rest] of [['copied', '残りをコピーしました'], ['already', '残りは、もうコピー先にあります']] as const) {
-    const f = copyResult({ trouble: null, files: 1, items: [{ ...item(state, [['L.JPG', 'L.JPG']]), notes }] }, 'x').files
+    const r = copyResult({ trouble: null, files: 1, items: [{ ...item(state, [['L.JPG', 'L.JPG']]), notes }] }, 'x')
+    const f = r.files
+    assert.equal(r.title, state === 'copied' ? 'コピーしました' : 'もう同じ物がありました') // (not "copied" if nothing was)
     assert.equal(f.length, 3)
     assert.ok(f[0].includes('「L.MOV」は、アルバムに入れた後でなくなっていました') && f[0].endsWith(rest), f[0])
     assert.match(f[1], /「L\.AAE」は.*組ではなくなっていたので、コピーしていません/)

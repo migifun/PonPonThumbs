@@ -134,7 +134,7 @@ const stopped = (t: Trouble, place: string): string => {
 }
 
 /** The result: a line if all went as said, else a list to read (`files`). */
-export function copyResult(d: CopyDone, place: string): { text: string; files: string[]; bad: boolean } {
+export function copyResult(d: CopyDone, place: string): { title: string; text: string; files: string[]; bad: boolean } {
   const of = (s: CopyState) => d.items.filter((i) => i.state === s)
   const [copied, already, failed, left] = [of('copied'), of('already'), of('failed'), of('left')]
   const parts: string[] = []
@@ -156,7 +156,9 @@ export function copyResult(d: CopyDone, place: string): { text: string; files: s
   ]
   // ("nothing is left" cannot be said of a drive that is not there)
   if (d.trouble?.code === 'dest-away') parts[parts.length - 1] = '作りかけのファイルが残っていれば、つなぎ直してからの次の操作で片付けます。'
-  return { text: parts.join(''), files: some(files), bad: !!d.trouble || failed.length > 0 }
+  const bad = !!d.trouble || failed.length > 0
+  const title = bad ? 'コピーできなかった写真があります' : copied.length ? 'コピーしました' : 'もう同じ物がありました'
+  return { title, text: parts.join(''), files: some(files), bad }
 }
 
 export const notCopied = (t: Trouble): string => {
