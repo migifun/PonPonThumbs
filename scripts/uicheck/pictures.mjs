@@ -287,6 +287,29 @@ export const pictureCases = {
     return out
   },
 
+  // On into the next folder, to a file that cannot be read: said so, not "reading" for ever.
+  async piclocked(p) {
+    const out = []
+    await sleep(500)
+    const text = () => p.ev(`[document.getElementById('pv-name').textContent, document.getElementById('preview').innerText]`)
+    const said = async () => {
+      let t
+      for (let k = 0; k < 60; k++, await sleep(50)) if ((t = await text())[0] === `${nm('pic51', 0)}.jpg` && t[1].includes('撮影日を読めませんでした')) return { ok: true, t }
+      return { ok: false, t }
+    }
+    await p.click(await at(p, 2))
+    await ready(p, nm('pic50', 2))
+    await p.key('ArrowRight')
+    let r = await said()
+    out.push({ name: 'pictures: into the next folder, to a file that cannot be read: its date is not "being read" for ever', ok: r.ok, detail: j(r.t) })
+    await p.key('ArrowRight')
+    await ready(p, nm('pic51', 1))
+    await p.key('ArrowLeft')
+    r = await said()
+    out.push({ name: 'pictures: ...nor when coming back to it', ok: r.ok, detail: j(r.t) })
+    return out
+  },
+
   // The photo selected is deleted: the next one is there at once, never an empty box, nor
   // the one that is gone.
   async picdel(p) {

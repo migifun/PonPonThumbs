@@ -806,6 +806,8 @@ function dateOf(f: FileInfo): DateLabel {
 /** the photo whose capture time is to be read or being read (only one: the latest) */
 let takenWanted: string | null = null
 let takenTicket = 0
+/** the `gen` it was asked with: once another folder is open, that answer does not count */
+let takenGen = 0
 let takenTimer = 0
 
 /** The capture time of one photo shown in the preview or large view, when it is
@@ -814,19 +816,19 @@ let takenTimer = 0
  * are not, and a newer request replaces the older one (also in the backend, so a
  * read that never returns does not pile up). */
 function readTaken(f: FileInfo) {
-  if (f.taken !== null || f.state === 0 || takenWanted === f.path) return
+  if (f.taken !== null || f.state === 0 || (takenWanted === f.path && takenGen === gen)) return
   stopTaken()
   takenWanted = f.path
   takenReading.add(f.path)
   const t = ++takenTicket
-  const g = gen
+  const g = (takenGen = gen)
   const done = (taken: string | null) => {
-    if (g !== gen) return
-    if (taken !== null) f.taken = taken
     if (t === takenTicket) {
       takenWanted = null
       takenReading.delete(f.path)
     }
+    if (g !== gen) return
+    if (taken !== null) f.taken = taken
     const s = sectionOf(parentOf(f.path))
     if (taken !== null && s) datesCame(s)
     refreshLabels()
@@ -2647,9 +2649,9 @@ async function refreshFolder(path: string, photo?: string) {
   }
 }
 
-/** The lists after something was moved or deleted. */
 /** A photo that went is being replaced by the next one (see `finished`). */
 let nextComes = false
+/** The lists after something was moved or deleted. */
 function finished(done: OpDone) {
   const gone = new Set([...done.moved.map((m) => m[0]), ...done.removed])
   // What is shown next, if the photo shown went: the one after it, else before.
