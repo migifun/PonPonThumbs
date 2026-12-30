@@ -36,7 +36,11 @@ const after = (list, m) => list.slice(list.findIndex((x) => x[1] === `MARK ${m}`
 const at = (p, i) => p.ev(`(() => { const r = [...document.querySelectorAll('.tile')].find((t) => t.dataset.i === '${i}').getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } })()`)
 const settle = async (p, name, box = 'pv-box') => {
   for (let k = 0; k < 100; k++) {
-    if (await p.ev(`(() => { const i = document.querySelector('#${box} img'); return !!i && decodeURIComponent(i.src).includes('/view/') && decodeURIComponent(i.src).includes(${j(name)}) })()`)) return
+    if (await p.ev(`(() => { const i = document.querySelector('#${box} img'); return !!i && decodeURIComponent(i.src).includes('/view/') && decodeURIComponent(i.src).includes(${j(name)}) })()`)) {
+      // (written down with the next frame, which may take a moment on a busy computer)
+      await p.ev('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(0))))')
+      return
+    }
     await sleep(30)
   }
 }
