@@ -41,12 +41,12 @@ pub struct FileEntry {
 }
 
 impl Listing {
-    /// Same folders and same file names (sizes/times ignored).
     /// Not by an older version, which left out files that are shown now?
     pub fn complete(&self) -> bool {
         self.kinds >= KINDS
     }
 
+    /// Same folders and same file names (sizes/times ignored).
     pub fn same_names(&self, other: &Listing) -> bool {
         self.dirs == other.dirs
             && self.files.len() == other.files.len()
