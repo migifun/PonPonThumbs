@@ -138,6 +138,8 @@ export function troubleText(t: Trouble): string {
       return 'ほかの移動・削除・コピーが終わるまでお待ちください。'
     case 'full':
       return '移動先の空きが足りません。'
+    case 'date':
+      return `移動先のディスクでは、${n}の日付を残せません（古すぎるか、新しすぎる日付です）。`
     case 'too-big':
       return `${n}は、移動先のディスクには大きすぎます。`
     case 'expired':

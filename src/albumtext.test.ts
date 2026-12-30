@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { copyQuestion, copyResult, sizeText, tooFull, type CopyDone, type CopyPlan } from './albumtext.ts'
 
 const plan = (p: Partial<CopyPlan> = {}): CopyPlan => ({ id: 1, photos: 3, files: 4, bytes: 5 * 1024 ** 2, renamed: [], already: 0, raws: [], raw_bytes: 0, free: 1e12, ...p })
-const item = (state: CopyDone['items'][0]['state'], names: [string, string][], code?: string) => ({ id: 1, state, names, trouble: code ? { code, names: [], detail: '' } : null })
+const item = (state: CopyDone['items'][0]['state'], names: [string, string][], code?: string) => ({ id: 1, state, names, trouble: code ? { code, names: [], detail: '' } : null, stays: [] as string[], notes: [] as { code: string; names: string[] }[] })
 
 test('sizes', () => {
   assert.deepEqual([0, 10, 2048, 5.25 * 1024 ** 2, 345 * 1024 ** 2, 2.5 * 1024 ** 3].map(sizeText), ['0 KB', '1 KB', '2 KB', '5.3 MB', '345 MB', '2.5 GB'])
@@ -49,4 +49,22 @@ test('the result: what was copied, what not and why, new names', () => {
   // Unplugged: not claimed that nothing is left there.
   const off = copyResult({ trouble: { code: 'dest-away', names: [], detail: '' }, files: 0, items: [item('failed', [['c.jpg', 'c.jpg']], 'dest-away')] }, '旅行')
   assert.ok(!off.text.includes('残していません') && off.text.includes('片付けます'))
+})
+
+test('all there by size and date: said as such, and compared if asked', () => {
+  const q = copyQuestion(plan({ photos: 0, files: 0, bytes: 0, already: 3 }), '/x/旅行', '旅行')
+  assert.match(q.title, /あるようです/)
+  assert.match(q.lines.join(), /中身を比べて確かめます.*番号を付けてコピー/)
+  assert.equal(q.ok, '比べて確かめる')
+})
+
+test('what had changed since it was ticked, and a half that stays there', () => {
+  const one = { ...item('copied', [['a.jpg', 'a.jpg']]), notes: [{ code: 'changed', names: ['a.jpg'] }, { code: 'raw', names: ['a.CR3'] }] }
+  const r = copyResult({ trouble: null, files: 1, items: [one] }, 'x')
+  assert.equal(r.bad, false)
+  assert.equal(r.files.length, 2)
+  assert.match(r.files[0], /「a\.jpg」は、アルバムに入れた後で変わっていました/)
+  assert.match(r.files[1], /RAWの「a\.CR3」が.*コピーしていません/)
+  const half = copyResult({ trouble: null, files: 0, items: [{ ...item('failed', [['L.JPG', 'L.JPG'], ['L.MOV', 'L.MOV']], 'gone'), stays: ['L.JPG'] }] }, 'x')
+  assert.match(half.text, /「L\.JPG」は、コピーの途中で元のファイルがなくなったので、コピーした物をコピー先に残しました.*ほかに作りかけ/)
 })

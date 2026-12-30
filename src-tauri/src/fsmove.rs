@@ -54,6 +54,8 @@ pub enum Fail {
     Full(PathBuf),
     /// Larger than a file can be on that drive (FAT: 4 GB).
     TooBig(PathBuf),
+    /// That drive cannot keep the date of this file.
+    Date(PathBuf),
     Cancelled,
     Io(PathBuf, String),
 }
@@ -402,7 +404,10 @@ const TIME_STEP_MS: i64 = 2000;
 /// Reads both from their drives: how many bytes they have, if they are the same.
 pub fn equal(k: usize, one: &Path, other: &Path, w: &dyn Watch) -> Result<Option<u64>, Fail> {
     let (err_a, err_b) = (|e| io_fail(one, e), |e| io_fail(other, e));
-    let mut a = File::open(one).map_err(err_a)?;
+    let mut a = File::open(one).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => Fail::Gone(one.to_path_buf()),
+        _ => err_a(e),
+    })?;
     let mut b = File::open(other).map_err(err_b)?;
     sys::uncached(&a);
     sys::uncached(&b);
@@ -457,7 +462,8 @@ fn copy_checked(k: usize, it: &Item, temp: &Path, w: &dyn Watch) -> Result<Stamp
         n += got as u64;
     }
     sys::extras(&src, &dst);
-    sys::set_times(&dst, &meta).map_err(dst_err)?;
+    // (Some dates cannot be kept everywhere, e.g. before 1980 on FAT: this file's trouble.)
+    sys::set_times(&dst, &meta).map_err(|_| Fail::Date(it.from.clone()))?;
     sys::sync(&dst).map_err(dst_err)?;
     drop(dst);
     drop(src);
@@ -477,7 +483,7 @@ fn copy_checked(k: usize, it: &Item, temp: &Path, w: &dyn Watch) -> Result<Stamp
         s = stamp(temp)?;
     }
     if (s.mtime - it.stamp.mtime).abs() > TIME_STEP_MS {
-        return Err(Fail::Io(temp.to_path_buf(), "the date could not be kept".into()));
+        return Err(Fail::Date(it.from.clone()));
     }
     Ok(s)
 }
@@ -682,6 +688,29 @@ fn copies(items: &[Item], j: &Journal, w: &dyn Watch) -> Result<Vec<Stamp>, Move
         sys::sync_dir(it.to.parent());
     }
     Ok(stamps)
+}
+
+/// Can a small file with a date be put into this folder (and be taken away again)?
+/// To tell trouble with one photo from trouble with the place it is copied to.
+pub fn can_write(dir: &Path, j: &Journal) -> bool {
+    let p = temp_path(dir);
+    let l = Left::Temp(p.clone());
+    let then = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    if j.add(l.clone()).is_err() {
+        return false;
+    }
+    let ok = (|| {
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&p)?;
+        f.write_all(b"PonPonThumbs")?;
+        f.set_modified(then)?;
+        sys::sync(&f)
+    })()
+    .is_ok()
+        && stamp(&p).is_ok_and(|s| (s.mtime - 1_700_000_000_000).abs() <= TIME_STEP_MS);
+    if remove_if(&p, |_| true) {
+        j.done(&l);
+    }
+    ok
 }
 
 // ---------------------------------------------------------------- system calls

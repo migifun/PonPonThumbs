@@ -17,7 +17,16 @@ export type CopyPlan = {
 export type CopyState = 'copied' | 'already' | 'failed' | 'left'
 export type CopyDone = {
   trouble: Trouble | null
-  items: { id: number; state: CopyState; names: [string, string][]; trouble: Trouble | null }[]
+  items: {
+    id: number
+    state: CopyState
+    names: [string, string][]
+    trouble: Trouble | null
+    /** names there that stay although it failed (their original went away meanwhile) */
+    stays: string[]
+    /** what is not as it was when it was ticked */
+    notes: { code: string; names: string[] }[]
+  }[]
   files: number
 }
 
@@ -38,7 +47,17 @@ export const tooFull = (p: CopyPlan, place: string) =>
   p.free !== null && p.bytes > p.free ? `コピーしませんでした：「${place}」の空きが足りません（必要 ${sizeText(p.bytes)}、空き ${sizeText(p.free)}）。空きを作るか、別の場所を選んでください。` : null
 
 export function copyQuestion(p: CopyPlan, dest: string, place: string): Question {
-  const lines = [p.files ? `${count(p.photos, p.files)}、${sizeText(p.bytes)}をコピーします。元の写真はそのまま残ります。` : 'アルバムの写真は、もう全部そこにあります。', `コピー先：${dest}`]
+  if (!p.files && !p.raws.length) {
+    // By size and date only: it is compared before that is said.
+    return {
+      title: `もう全部「${place}」にあるようです`,
+      lines: ['大きさと日付が同じファイルがあります。中身を比べて確かめます。', '中身が違う物があれば、上書きせず、番号を付けてコピーします。元の写真はそのまま残ります。', `コピー先：${dest}`],
+      files: [],
+      ok: '比べて確かめる',
+      danger: false,
+    }
+  }
+  const lines = [p.files ? `${count(p.photos, p.files)}、${sizeText(p.bytes)}をコピーします。元の写真はそのまま残ります。` : 'アルバムの写真は、もう全部そこにあるようです。中身を比べて、違う物があれば番号を付けてコピーします。', `コピー先：${dest}`]
   if (p.files && p.already) lines.push(`${p.already}枚は、もう同じ物がそこにあるようです。中身を比べて、同じならコピーしません。`)
   if (p.renamed.length) lines.push('同じ名前の物があるので、上書きせず、次の名前にします。')
   const q: Question = { title: `「${place}」へコピーしますか？`, lines, files: some(p.renamed.map(([a, b]) => `${a} → ${b}`)), ok: 'コピーする', danger: false }
@@ -67,6 +86,10 @@ function why(t: Trouble): string {
       return 'コピーしている間に、元のファイルが変わりました'
     case 'differs':
       return 'コピーが元と同じになりませんでした'
+    case 'date':
+      return 'コピー先のディスクでは、このファイルの日付を残せません（古すぎるか、新しすぎる日付です）'
+    case 'exists':
+      return 'コピー先で空いている名前が見つかりません'
     case 'too-big':
       return 'コピー先のディスクには大きすぎるファイルです'
     case 'full':
@@ -75,6 +98,21 @@ function why(t: Trouble): string {
       return 'コピー先につながりません'
     default:
       return `エラーが起きました${t.detail ? `（${t.detail}）` : ''}`
+  }
+}
+const list = (names: string[]) => names.map((n) => `「${n}」`).join('、')
+/** What was different from when it was ticked. */
+function noted(n: { code: string; names: string[] }): string {
+  const what = list(n.names)
+  switch (n.code) {
+    case 'changed':
+      return `${what}は、アルバムに入れた後で変わっていました。今の物をコピーしました`
+    case 'added':
+      return `${what}が、アルバムに入れた後で増えていました。一緒にコピーしました`
+    case 'raw':
+      return `RAWの${what}が、アルバムに入れた後で増えていました。RAWはコピーしていません`
+    default:
+      return `RAWの${what}は、もうありませんでした。残りをコピーしました`
   }
 }
 const stopped = (t: Trouble, place: string): string => {
@@ -101,10 +139,14 @@ export function copyResult(d: CopyDone, place: string): { text: string; files: s
   if (already.length) parts.push(`${already.length}枚は、もう同じ物があったのでコピーしていません。`)
   if (failed.length) parts.push(`${failed.length}枚はコピーできませんでした。`)
   if (left.length) parts.push(`${left.length}枚はまだコピーしていません。`)
-  if (failed.length || left.length) parts.push('作りかけのファイルは残していません。もう一度「ダウンロード」で同じフォルダを選ぶと、残りだけをコピーします。')
+  const stays = failed.flatMap((i) => i.stays)
+  if (stays.length) parts.push(`${list(stays)}は、コピーの途中で元のファイルがなくなったので、コピーした物をコピー先に残しました（中身は確かめてあります）。`)
+  if (failed.length || left.length) parts.push(`${stays.length ? 'ほかに' : ''}作りかけのファイルは残していません。もう一度「ダウンロード」で同じフォルダを選ぶと、残りだけをコピーします。`)
   const files = [
     ...failed.map((i) => `✕ ${i.names.map((n) => n[0]).join('、')}：${why(i.trouble!)}`),
     ...left.map((i) => `－ ${i.names.map((n) => n[0]).join('、')}：まだです`),
+    ...copied.flatMap((i) => i.notes.map((n) => `！ ${noted(n)}`)),
+    ...already.flatMap((i) => i.notes.filter((n) => n.code === 'raw').map((n) => `！ ${noted(n)}`)),
     ...copied.flatMap((i) => i.names.filter(([a, b]) => a !== b).map(([a, b]) => `${a} → ${b}`)),
   ]
   // ("nothing is left" cannot be said of a drive that is not there)

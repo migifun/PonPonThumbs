@@ -3028,7 +3028,7 @@ const album = new (class {
   }
 
   async copyTo(dest: string) {
-    await this.queue // (the last ones ticked are being looked at)
+    if (!(await this.looked())) return
     const ids = this.items.flatMap((x) => (x.id === null ? [] : [x.id]))
     if (!ids.length) return
     const place = baseName(dest) || dest
@@ -3037,12 +3037,11 @@ const album = new (class {
     try {
       const plan = await invoke<CopyPlan>('plan_copy', { ids, dest })
       save('copyTo', dest)
-      if (!plan.files && !plan.raws.length) return toast(`アルバムの写真は、もう全部「${place}」にあるようです（コピーしていません）。`)
       const full = tooFull(plan, place)
       if (full) return toast(full, { bad: true })
       const yes = await askUser(copyQuestion(plan, dest, place), null, false, true)
       if (!yes) return
-      done = await this.run(plan.id, yes.ticked, place)
+      done = await this.run(plan.id, yes.ticked, place, plan.files || yes.ticked ? 'コピー中' : '確かめています')
     } catch (e) {
       return toast(notCopied(asTrouble(e)), { bad: true })
     }
@@ -3054,7 +3053,21 @@ const album = new (class {
     await askUser({ title: r.bad ? 'コピーできなかった写真があります' : 'コピーしました', lines: [r.text], files: r.files, ok: '', danger: false, only: '閉じる' }, null, false, true)
   }
 
-  private async run(id: number, raws: boolean, place: string) {
+  /** The last ones ticked are still being looked at: waited for, but not without end (a
+   *  drive that does not answer). False: the user gave up. */
+  private async looked(): Promise<boolean> {
+    const queue = this.queue.then(() => true)
+    let timer = 0
+    const given = new Promise<boolean>((r) => {
+      timer = window.setTimeout(() => toast('アルバムに入れた写真を確かめています…', { stay: true, button: 'やめる', run: () => r(false) }), 400)
+    })
+    const ok = await Promise.race([queue, given])
+    clearTimeout(timer)
+    hideToast()
+    return ok
+  }
+
+  private async run(id: number, raws: boolean, place: string, doing: string) {
     this.busy = true
     $('album').classList.add('busy')
     $('al-run').hidden = false
@@ -3063,7 +3076,7 @@ const album = new (class {
     const bar = $('al-bar').firstElementChild as HTMLElement
     copying = (p) => {
       const part = Math.floor((p.done / Math.max(1, p.total)) * 100)
-      $('al-text').textContent = stop.disabled ? 'やめています…' : `コピー中 ${p.n} / ${p.of}枚・${part}%`
+      $('al-text').textContent = stop.disabled ? 'やめています…' : `${doing} ${p.n} / ${p.of}枚・${part}%`
       $('al-text').title = `「${place}」へコピーして、中身を確かめています`
       bar.style.width = `${part}%`
     }
@@ -3196,6 +3209,8 @@ async function selftest() {
   window.addEventListener('error', (e) => log(`JS error: ${e.message}`))
   window.addEventListener('unhandledrejection', (e) => log(`JS rejection: ${e.reason}`))
   log('selftest started')
+  // (The folder may still be on its way.)
+  for (let k = 0; k < 250 && !tree.root; k++) await new Promise((r) => setTimeout(r, 20))
   if (tree.root && baseName(tree.root).startsWith('ponponthumbs-selftest')) return filesTest(tree.root, log)
   const report = (label: string) => {
     const imgs = [...scroller.querySelectorAll('img')] as HTMLImageElement[]
@@ -3310,6 +3325,8 @@ async function filesTest(root: string, log: (m: string) => Promise<unknown>) {
     log(`${what}: said "${$('toast').hidden ? '' : $('toast-text').textContent}" a=${await names(a)} b=${await names(b)} shown=${sections.map((s) => `${baseName(s.path)}:${s.files.length}(${s.files.filter((f) => f.state === 0).length} waiting)`).join(' ')} sel=${sel ? baseName(sel) : '-'}`)
   }
   const pick = (n: string) => files.find((f) => f.name === n)!
+  if (await names(join(root, 'pictures')).then(() => true, () => false)) await picturesTest(log, wait, until, answer)
+  log(`folders: ${sections.map((s) => `${baseName(s.path)}:${s.files.length}`).join(' ')}`)
   await answer('move, no', movePhoto(files[0], b), false)
   await answer('move', movePhoto(files[0], b), true)
   await answer('undo', undoMove(), true)
@@ -3354,6 +3371,64 @@ async function filesTest(root: string, log: (m: string) => Promise<unknown>) {
     }
   }
   log('files done')
+}
+
+/** What the preview and the large view show, one after another, each with its time:
+ * nothing empty or coarse may come between two photos. In the folder open now. */
+async function picturesTest(
+  log: (m: string) => Promise<unknown>,
+  wait: (ms: number) => Promise<unknown>,
+  until: (ok: () => boolean, ms?: number) => Promise<boolean>,
+  answer: (what: string, run: Promise<unknown>, yes: boolean) => Promise<void>,
+) {
+  let seen: string[] = []
+  let [last, t0] = ['', 0]
+  const look = (box: HTMLElement) => {
+    const i = [...box.querySelectorAll('img')].at(-1)
+    if (!i) return box.querySelector('.pic-text')?.textContent ?? 'EMPTY'
+    const src = decodeURIComponent(i.src)
+    return `${src.includes('view') ? '' : 'small '}${src.split('?')[0].split('/').pop()}${i.complete && i.naturalWidth ? '' : ' NOT READY'}`
+  }
+  const note = () => {
+    const now = `${look(preview.box)} [${preview.nameEl.textContent}]${viewer.isOpen() ? ` | ${viewer.opening() ? 'list' : look(viewer.stage)}` : ''}`
+    if (now !== last) seen.push(`${Math.round(performance.now() - t0)}ms ${now}`)
+    last = now
+  }
+  const watch = new MutationObserver(note)
+  for (const e of [$('preview'), $('viewer')]) watch.observe(e, { subtree: true, childList: true, attributes: true, characterData: true })
+  const step = async (what: string, run: () => unknown, settled: () => boolean) => {
+    ;[seen, last, t0] = [[], '', performance.now()]
+    note()
+    run()
+    const ok = await until(settled, 15000)
+    await wait(300)
+    log(`pictures, ${what}: ${ok ? '' : 'DID NOT SETTLE '}${seen.join(' -> ')}`)
+  }
+  const shown = () => preview.pic.settled && preview.f?.path === sel
+  const list = files.filter((f) => !f.video)
+  await step('first', () => select(list[0].path), shown)
+  await step('next', () => moveSelection('ArrowRight'), shown)
+  await step('large view', () => viewer.open(list[2].path), () => viewer.pic.settled)
+  await step('large view, next', () => viewer.step(1), () => viewer.pic.settled)
+  viewer.close()
+  await until(shown)
+  await until(() => sections.length > 1)
+  await step('last of the folder', () => select(files[files.length - 1].path), shown)
+  await step('into the next folder', () => moveSelection('ArrowRight'), shown)
+  await step('back', () => moveSelection('ArrowLeft'), shown)
+  const broken = list.find((f) => f.name.startsWith('unread'))
+  if (broken) {
+    await step('one that cannot be opened', () => select(broken.path), shown)
+    log(`pictures, not opened: state=${broken.state} size=${broken.size}`)
+  }
+  const doomed = files.find((f) => f.name.startsWith('gone'))
+  if (doomed) {
+    await step('to be deleted', () => select(doomed.path), shown)
+    ;[seen, last, t0] = [[], '', performance.now()]
+    await answer('delete, looked at', deletePhoto(doomed), true)
+    log(`pictures, deleted: ${seen.join(' -> ')}`)
+  }
+  watch.disconnect()
 }
 
 async function selectionTest(log: (m: string) => Promise<unknown>, wait: (ms: number) => Promise<unknown>) {

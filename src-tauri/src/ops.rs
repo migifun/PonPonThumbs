@@ -52,6 +52,7 @@ impl From<Fail> for Trouble {
             Fail::Differs(p) => ("differs", p, String::new()),
             Fail::Full(p) => ("full", p, String::new()),
             Fail::TooBig(p) => ("too-big", p, String::new()),
+            Fail::Date(p) => ("date", p, String::new()),
             Fail::Cancelled => return trouble("cancelled"),
             Fail::Io(p, e) => ("io", p, e),
         };

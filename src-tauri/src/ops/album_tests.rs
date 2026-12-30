@@ -110,12 +110,13 @@ fn names_that_are_taken_get_a_number() {
     assert_eq!((plan.already, plan.files, plan.bytes), (4, 0, 0), "{plan:?}");
     let o = copy_with(&d, &ids, &out, false, None);
     assert_eq!((states(&o), o.files, names(&out).len()), (vec![Already; 4], 0, 8));
-    // Of the same size and date, but not the same: not taken for it.
+    // Of the same size and date, but not the same: said to be there, but not taken for it.
     let was = fsmove::stamp(&out.join("one.CR3")).unwrap();
     std::fs::write(out.join("one.CR3"), b"RAW OF A").unwrap();
     std::fs::File::options().write(true).open(out.join("one.CR3")).unwrap().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(was.mtime as u64)).unwrap();
+    assert_eq!(d.ops.plan_copy(&ids[2..3], &out).unwrap().already, 1);
     let o = copy_with(&d, &ids[2..3], &out, false, None);
-    assert_eq!((states(&o), o.items[0].names[0].1.as_str()), (vec![Copied], "one (2).CR3"));
+    assert_eq!((states(&o), o.items[0].names[0].1.as_str()), (vec![Copied], "one (4).CR3"), "2 and 3 are others' JPEGs");
     assert_eq!(std::fs::read(out.join("one.CR3")).unwrap(), b"RAW OF A");
 }
 
@@ -172,8 +173,8 @@ fn one_that_fails_leaves_nothing_and_the_others_are_copied() {
         Ok(())
     });
     let o = copy_with(&d, &ids, &out, false, Some(&w));
-    // (An error in our temporary file is the destination's: the rest is not tried.)
-    assert_eq!((states(&o), names(&out).len(), o.trouble.unwrap().code), (vec![Failed, Left], 0, "io"));
+    // (The destination itself is well: the others are copied.)
+    assert_eq!((states(&o), names(&out), &o.trouble), (vec![Failed, Copied], vec!["one.jpg".to_string()], &None));
 }
 
 /// Stopped in the middle of the second: the first stays, of the second nothing.
@@ -306,4 +307,170 @@ fn to_other_drives() {
         assert_eq!(there.iter().filter(|n| !n.starts_with("._")).count(), 7, "{base} {there:?}");
     }
     assert!(fsmove::free_space(&std::env::temp_dir()).is_some_and(|n| n > 0) || !cfg!(any(windows, target_os = "macos")));
+}
+
+/// `f` on a thread of its own: it has to end by itself (the copy would else hang the app,
+/// and "stop" with it).
+fn ends<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(f()));
+    rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap_or_else(|_| panic!("{what}: does not end"))
+}
+
+/// Names so long that no number fits behind them: cut, the same for all of one shot.
+#[test]
+fn long_names_get_a_number_too() {
+    for (stem, kind) in [("a".repeat(251), "255 letters"), ("a".repeat(248), "252"), ("あ".repeat(83), "Japanese")] {
+        ends(kind, move || {
+            let (d, out) = album();
+            let (jpg, raw) = (format!("{stem}.jpg"), format!("{stem}.CR3"));
+            std::fs::write(d.p("a").join(&jpg), jpeg(None)).unwrap();
+            std::fs::write(d.p("a").join(&raw), b"raw of it").unwrap();
+            std::fs::write(out.join(&jpg), b"stranger").unwrap();
+            let ids = pick(&d, &[&format!("a/{jpg}"), &format!("a/{raw}")]);
+            let o = copy_with(&d, &ids, &out, false, None);
+            assert_eq!(states(&o), [Copied, Copied], "{kind} {o:?}");
+            let (a, b) = (&o.items[0].names[0].1, &o.items[1].names[0].1);
+            assert!(a.ends_with(" (2).jpg") && b.ends_with(" (2).CR3") && a[..a.len() - 4] == b[..b.len() - 4], "{a} {b}");
+            assert_eq!(std::fs::read(out.join(&jpg)).unwrap(), b"stranger");
+            assert_eq!(states(&copy_with(&d, &ids, &out, false, None)), [Already, Already], "{kind}");
+            assert_eq!(names(&out).len(), 3);
+        });
+    }
+}
+
+/// A folder that lists its names but does not say what they are: said, not tried for ever.
+#[cfg(unix)]
+#[test]
+fn a_destination_that_answers_with_errors() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &Path, m| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+    for (taken, m) in [(false, 0o444), (true, 0o444), (false, 0o555), (true, 0o555)] {
+        ends(&format!("{taken} {m:o}"), move || {
+            let (d, out) = album();
+            if taken {
+                std::fs::write(out.join("one.jpg"), b"stranger").unwrap();
+            }
+            let ids = pick(&d, &["a/one.jpg", "b/r.CR3"]);
+            mode(&out, m);
+            let r = d.ops.plan_copy(&ids, &out).and_then(|p| d.ops.run_copy(p.id, false, &|_, _, _, _| {}));
+            mode(&out, 0o755);
+            let code = match r {
+                Err(t) => t.code,
+                Ok(o) => {
+                    assert_eq!(states(&o), [Failed, Left]);
+                    o.trouble.unwrap().code
+                }
+            };
+            assert_eq!(code, "io");
+            assert_eq!(names(&out).len(), taken as usize);
+        });
+    }
+}
+
+/// Edited since it was picked, and more belongs to it now: all of it is copied, that is
+/// said, and the others follow.
+#[test]
+fn more_files_than_when_it_was_picked() {
+    let (d, out) = album();
+    let ids = pick(&d, &["a/one.jpg", "a/L.JPG"]);
+    std::fs::write(d.p("a/one.jpg"), [jpeg(None), b"edited".to_vec()].concat()).unwrap();
+    std::fs::write(d.p("a/one.AAE"), b"<new/>").unwrap();
+    let plan = d.ops.plan_copy(&ids, &out).unwrap();
+    // (With the real watch: it counts by file.)
+    let (last, on) = (Cell::new(0), Cell::new(true));
+    let o = d.ops.run_copy(plan.id, false, &|a, b, _, _| on.set(on.get() && a <= b && a >= last.replace(a)));
+    let o = o.unwrap();
+    assert!(on.get(), "progress goes on only");
+    assert_eq!((&o.trouble, states(&o)), (&None, vec![Copied, Copied]));
+    assert_eq!(names(&out), ["L.AAE", "L.JPG", "L.MOV", "one.AAE", "one.jpg"]);
+    assert_eq!(note(&o, 0), [("changed", "one.jpg"), ("added", "one.AAE")]);
+    assert!(o.items[1].notes.is_empty());
+}
+fn note(o: &CopyOutcome, k: usize) -> Vec<(&str, &str)> {
+    o.items[k].notes.iter().map(|n| (n.code, n.names[0].as_str())).collect()
+}
+
+/// The same without a change to the photo itself.
+#[test]
+fn files_that_came_after_picking() {
+    let (d, out) = album();
+    let ids = pick(&d, &["a/one.jpg", "b/one.jpg", "b/r.CR3"]);
+    std::fs::write(d.p("a/one.AAE"), b"<new/>").unwrap();
+    std::fs::write(d.p("b/one.CR3"), b"new raw").unwrap();
+    std::fs::write(d.p("b/r.CR3"), b"quite another one").unwrap();
+    let o = copy_with(&d, &ids, &out, false, None);
+    assert_eq!((&o.trouble, states(&o)), (&None, vec![Copied; 3]));
+    assert_eq!((note(&o, 0), note(&o, 1), note(&o, 2)), (vec![("added", "one.AAE")], vec![("raw", "one.CR3")], vec![("changed", "r.CR3")]));
+    assert_eq!(names(&out), ["one (2).jpg", "one.AAE", "one.jpg", "r.CR3"]);
+    // "With the RAW files": then the new one, too. One gone meanwhile is said, and does not
+    // keep its photo from being copied.
+    let (d, out) = album();
+    let ids = pick(&d, &["a/one.jpg", "b/one.jpg"]);
+    std::fs::write(d.p("b/one.CR3"), b"new raw").unwrap();
+    std::fs::remove_file(d.p("a/one.CR3")).unwrap();
+    let o = copy_with(&d, &ids, &out, true, None);
+    assert_eq!((states(&o), note(&o, 0), note(&o, 1)), (vec![Copied; 2], vec![("raw-gone", "one.CR3")], vec![("added", "one.CR3")]));
+    assert_eq!(names(&out), ["one (2).CR3", "one (2).jpg", "one.jpg"]);
+}
+
+/// What is there under the same name with another ending looks like it belongs together:
+/// a number then, unless it does.
+#[test]
+fn not_beside_a_stranger_of_the_same_name() {
+    for other in ["one.CR3", "ONE.aae", "one.mov", "one.heic"] {
+        let (d, out) = album();
+        std::fs::write(out.join(other), b"stranger").unwrap();
+        let ids = pick(&d, &["a/one.jpg"]);
+        assert_eq!(d.ops.plan_copy(&ids, &out).unwrap().renamed, [("one.jpg".to_string(), "one (2).jpg".to_string())], "{other}");
+        copy_with(&d, &ids, &out, false, None);
+        assert_eq!(states(&copy_with(&d, &ids, &out, false, None)), [Already]);
+        assert_eq!(names(&out).len(), 2);
+    }
+    // A text of that name is none of ours; and the RAW file copied after its JPEG (or
+    // before) belongs to it.
+    for order in [["a/one.jpg", "a/one.CR3"], ["a/one.CR3", "a/one.jpg"]] {
+        let (d, out) = album();
+        std::fs::write(out.join("one.txt"), b"notes").unwrap();
+        for n in order {
+            copy_with(&d, &pick(&d, &[n]), &out, false, None);
+        }
+        assert_eq!(names(&out), ["one.CR3", "one.jpg", "one.txt"]);
+    }
+}
+
+#[test]
+fn what_is_said_when_an_original_goes() {
+    // Its copy from before is there: still "gone", not an error in English.
+    let (d, out) = album();
+    let ids = pick(&d, &["a/one.jpg", "b/r.CR3"]);
+    copy_with(&d, &ids, &out, false, None);
+    std::fs::remove_file(d.p("a/one.jpg")).unwrap();
+    let o = copy_with(&d, &ids, &out, false, None);
+    assert_eq!((states(&o), o.items[0].trouble.as_ref().unwrap().code), (vec![Failed, Already], "gone"));
+    // One half goes while the copies get their names: its copy stays, and is named.
+    let (d, out) = album();
+    let ids = pick(&d, &["a/L.JPG"]);
+    let w = At(&|s| {
+        if s == Step::Publish(1) {
+            std::fs::remove_file(d.p("a/L.JPG")).unwrap();
+            return Err(io::Error::other("no"));
+        }
+        Ok(())
+    });
+    let plan = d.ops.plan_copy(&ids, &out).unwrap();
+    let o = d.ops.run_copy_with(plan.id, false, Some(&w), &|_, _, _, _| {}).unwrap();
+    assert_eq!((states(&o), &o.items[0].stays[..], names(&out)), (vec![Failed], &["L.JPG".to_string()][..], vec!["L.JPG".to_string()]));
+}
+
+/// "Stop" also while names are tried.
+#[test]
+fn many_names_taken() {
+    let (d, out) = album();
+    for n in 1..=300 {
+        std::fs::write(out.join(if n == 1 { "one.jpg".into() } else { format!("one ({n}).jpg") }), format!("{n}")).unwrap();
+    }
+    let ids = pick(&d, &["a/one.jpg"]);
+    let o = copy_with(&d, &ids, &out, false, None);
+    assert_eq!(o.items[0].names[0].1, "one (301).jpg");
 }

@@ -139,7 +139,7 @@
   })
   // The album at the bottom (album.mjs): photos ticked, copied together.
   Object.assign(cases, {
-    album: { folders: { a: 12, c: 60, d: 30 }, start: 'c', made: 'all', pairs: ['c'], bin: 'yes', lookMs: 60 },
+    album: { folders: { a: 12, c: 60, d: 30 }, start: 'c', made: 'all', pairs: ['c'], bin: 'yes' },
     albumcopy: { folders: { a: 12, c: 60, d: 30 }, start: 'c', made: 'all', raws: ['c'], bin: 'yes', copyMs: 1500 },
     albumview: { folders: { pic20: 30 }, start: 'pic20', made: 'all' },
   })
@@ -242,6 +242,10 @@
   const copies = {}
   let copyTo = '/copies/trip'
   let free = 1e12
+  /** `album_look` waits until it is let go */
+  let hold = null
+  /** these are at the destination already, by size and date; the number that is not the same */
+  let allThere = null
   let copyPlan = null
   const copied = []
   const numbered = (n, k) => (k < 2 ? n : n.replace(/(\.\w+)$/, ` (${k})$1`))
@@ -439,7 +443,8 @@
         case 'plugin:dialog|open':
           return copyTo
         case 'album_look': {
-          await wait(c.lookMs || 5)
+          await wait(5)
+          while (hold) await hold.p
           if (lost.has(args.path) || !has(args.path)) throw fail('gone', name(args.path))
           const id = ++planId
           looked.set(id, unitOf(args.path))
@@ -451,7 +456,8 @@
           for (const i of items) while (i.files.some((p) => there.includes(numbered(name(p), i.k)))) i.k++
           const all = items.flatMap((i) => i.files)
           const raws = all.filter((p) => p.endsWith('.jpg')).map((p) => p.replace('.jpg', '.CR3')).filter((p) => has(p) && !all.includes(p))
-          copyPlan = { id: ++planId, items, raws, dest: args.dest }
+          copyPlan = { id: ++planId, items, raws, dest: args.dest, allThere }
+          if (allThere) return { id: planId, photos: 0, files: 0, bytes: 0, renamed: [], already: items.length, raws: [], raw_bytes: 0, free }
           return { id: planId, photos: items.length, files: all.length, bytes: all.length * 1024 * 1024, renamed: items.flatMap((i) => (i.k > 1 ? i.files.map((p) => [name(p), numbered(name(p), i.k)]) : [])), already: 0, raws: raws.map(name), raw_bytes: raws.length * 1024 * 1024, free }
         }
         case 'run_copy': {
@@ -469,12 +475,12 @@
             const list = [...i.files, ...(args.raws ? pl.raws.filter((r) => i.files.some((p) => p.replace('.jpg', '.CR3') === r)) : [])]
             const names = list.map((p) => [name(p), numbered(name(p), i.k)])
             const gone = list.find((p) => lost.has(p))
-            const state = cancelled ? 'left' : gone ? 'failed' : 'copied'
+            const state = cancelled ? 'left' : gone ? 'failed' : pl.allThere && n >= pl.allThere.other ? 'already' : 'copied'
             if (state === 'copied') {
               copies[pl.dest].push(...names.map((x) => x[1]))
               files += list.length
             }
-            items.push({ id: i.id, state, names, trouble: gone ? fail('gone', name(gone)) : null })
+            items.push({ id: i.id, state, names, trouble: gone ? fail('gone', name(gone)) : null, stays: [], notes: [] })
           }
           copied.push([pl.dest, items.filter((i) => i.state === 'copied').flatMap((i) => i.names.map((x) => x[1]))])
           return { trouble: cancelled ? fail('cancelled') : null, items, files }
@@ -524,6 +530,18 @@
       height: document.getElementById('album').offsetHeight,
     }),
     copied: () => copied,
+    holdLooks(on) {
+      if (on) {
+        hold = {}
+        hold.p = new Promise((r) => (hold.go = r))
+      } else {
+        const h = hold
+        hold = null
+        h?.go()
+      }
+    },
+    /** all there already, but the first `other` differ when they are compared */
+    setThere: (other) => (allThere = other === null ? null : { other }),
     setCopy: (to, room = 1e12) => ([copyTo, free] = [to, room]),
     /** the tick of a tile, by file name; the × of a photo in the album */
     tickAt(n) {
@@ -537,6 +555,7 @@
     },
     again: () => (refusedOnce = false),
     lose: (rel) => lost.add(`${LIB}/${rel}`),
+    back: (rel) => lost.delete(`${LIB}/${rel}`),
     take: (rel) => taken2.add(`${LIB}/${rel}`),
     has: (rel) => has(`${LIB}/${rel}`),
     inFolder: (rel) => listings[`${LIB}/${rel}`].files.length,
