@@ -34,7 +34,7 @@ test('no room', () => {
 
 test('the result: what was copied, what not and why, new names', () => {
   const good = copyResult({ trouble: null, files: 2, items: [item('copied', [['a.jpg', 'a.jpg']]), item('copied', [['b.jpg', 'b.jpg']])] }, '旅行')
-  assert.deepEqual(good, { text: '2枚を「旅行」へコピーしました。', files: [], bad: false })
+  assert.deepEqual(good, { title: 'コピーしました', text: '2枚を「旅行」へコピーしました。', files: [], bad: false })
   const r = copyResult(
     {
       trouble: { code: 'full', names: [], detail: '' },
